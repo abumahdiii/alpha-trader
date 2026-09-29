@@ -572,6 +572,8 @@ def get_channel(
 ) -> ChannelResponse:
     try:
         tf = Timeframe.parse(timeframe)
+        if tf not in (Timeframe.H1, Timeframe.H4):  # the channel chart is H1/H4-only (generic overlays: wave 2)
+            raise ValueError(f"timeframe {tf.value} is not a channel timeframe")
     except ValueError:
         raise api_error(422, "invalid_timeframe", f"تایم‌فریم «{timeframe}» پشتیبانی نمی‌شود (H1 یا H4).") from None
     name = _check_symbol(service, symbol)

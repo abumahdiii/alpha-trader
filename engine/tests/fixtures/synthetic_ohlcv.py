@@ -1,4 +1,10 @@
-"""Deterministic synthetic OHLCV for XAUUSD.x / BRNUSD.x, H1 and H4 (tests + tgc_testdata).
+"""Deterministic synthetic OHLCV for XAUUSD.x / BRNUSD.x (tests + tgc_testdata).
+
+H1 and H4 are always generated (the default dataset). M1, M5, M15, M30 and D1 are derived from the H1
+series on request (``timeframes=``): the minute frames subdivide each H1 bar along a straight open->close
+path (first bar opens at the H1 open, last closes at the H1 close, one bar touches the H1 high and one the
+H1 low) with a separate seeded generator, so the H1/H4 output never changes; D1 aggregates H1 over
+server-time days (broker style, like H4).
 
 Everything is driven by a seeded ``numpy.random.Generator``: the same ``(symbol, start, end, seed,
 offset_model)`` always gives byte-identical frames.
@@ -60,6 +66,8 @@ HIGH_SPREAD_FACTOR = 8
 HIGH_SPREAD_HOURS = 6
 N_SINGLE_MISSING = 3
 N_BUCKET_MISSING = 2
+BASE_TIMEFRAMES: tuple[Timeframe, ...] = (Timeframe.H1, Timeframe.H4)
+ALL_TIMEFRAMES: tuple[Timeframe, ...] = tuple(Timeframe)
 
 
 @dataclass(frozen=True)
@@ -165,8 +173,10 @@ def generate_symbol(
     seed: int = DEFAULT_SEED,
     offset_model: OffsetModel = DEFAULT_OFFSET_MODEL,
     holidays: Iterable[date] | None = None,
+    timeframes: Iterable[Timeframe | str] = BASE_TIMEFRAMES,
 ) -> dict[Timeframe, SyntheticSeries]:
-    """H1 and H4 series for one symbol over ``[start, end)`` (UTC)."""
+    """Series for one symbol over ``[start, end)`` (UTC): H1 and H4 always, plus any extra ``timeframes``."""
+    wanted = {Timeframe.parse(t) for t in timeframes} | set(BASE_TIMEFRAMES)
     if symbol not in PROFILES:
         raise ValueError(f"no synthetic profile for {symbol!r}; known: {sorted(PROFILES)}")
     profile = PROFILES[symbol]
@@ -349,7 +359,98 @@ def generate_symbol(
         out[tf] = SyntheticSeries(symbol=symbol, timeframe=tf, utc=utc, raw=raw, meta=meta)
     # sanity: H1 conversion must invert the server clock exactly
     assert np.array_equal(offset_model.server_to_utc(out[Timeframe.H1].raw["time"]), h1_utc)
+
+    # --- optional extra timeframes (never touch the RNG state used above)
+    extra = sorted(wanted - set(BASE_TIMEFRAMES), key=lambda t: t.seconds)
+    if extra:
+        sub_rng = np.random.default_rng(_symbol_seed(seed, symbol) ^ 0x5EED)
+        for tf in extra:
+            if tf is Timeframe.D1:
+                frame, expected, miss = _daily_from_h1(h1, server, present_h1, tags, offset_model, _complete_days(server))
+            else:
+                frame, expected, miss = _minutes_from_h1(
+                    h1, tf, utc_epoch, server, present_h1, tags, missing, offset_model, profile.digits, sub_rng)
+            out[tf] = _wrap_series(symbol, tf, frame, expected, miss, base_meta, offset_model)
     return out
+
+
+def _wrap_series(symbol: str, tf: Timeframe, frame: pd.DataFrame, expected: dict[str, Any], miss: list[str],
+                 base_meta: dict[str, Any], offset_model: OffsetModel) -> SyntheticSeries:
+    raw = np.zeros(len(frame), dtype=MT5_RATES_DTYPE)
+    for name in MT5_RATES_DTYPE.names:
+        raw[name] = frame[name].to_numpy()
+    utc = frame.copy()
+    utc["time"] = pd.Series(
+        pd.to_datetime(offset_model.server_to_utc(frame["time"].to_numpy()), unit="s", utc=True),
+        index=frame.index).astype(TIME_DTYPE)
+    utc = normalize_frame(utc)
+    meta = {**base_meta, "timeframe": tf.value, "rows": len(frame), "missing_bars": miss,
+            "expected_gaps": expected["counts"], "expected_gap_list": expected["gaps"]}
+    return SyntheticSeries(symbol=symbol, timeframe=tf, utc=utc, raw=raw, meta=meta)
+
+
+def _complete_days(server: np.ndarray) -> Any:
+    first, last_end = int(server[0]), int(server[-1]) + 3600
+
+    def _c(b: np.ndarray) -> np.ndarray:
+        return np.asarray((b >= first) & (b + 86400 <= last_end))
+    return _c
+
+
+def _daily_from_h1(h1: pd.DataFrame, server: np.ndarray, present_h1: np.ndarray, tags: dict[str, np.ndarray],
+                   offset_model: OffsetModel, complete: Any) -> tuple[pd.DataFrame, dict[str, Any], list[str]]:
+    """D1 = H1 aggregated over server-time days (only days fully inside the span)."""
+    agg = h1.assign(bucket=(h1["time"] // 86400) * 86400).groupby("bucket", sort=True).agg(
+        open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"),
+        tick_volume=("tick_volume", "sum"), spread=("spread", "max"), real_volume=("real_volume", "sum"),
+    ).reset_index().rename(columns={"bucket": "time"})
+    frame = agg.loc[complete(agg["time"]), list(COLUMNS)].reset_index(drop=True)
+    grid_df = pd.DataFrame({"bucket": (server // 86400) * 86400, "present": present_h1, **tags})
+    per_day = grid_df.groupby("bucket", sort=True).any()
+    per_day = per_day.loc[complete(per_day.index.to_numpy(dtype="int64"))]
+    expected = _expected_gaps(offset_model.server_to_utc(per_day.index.to_numpy(dtype="int64")),
+                              per_day["present"].to_numpy(), {k: per_day[k].to_numpy() for k in tags})
+    return frame, expected, []
+
+
+def _minutes_from_h1(h1: pd.DataFrame, tf: Timeframe, utc_epoch: np.ndarray, server: np.ndarray,
+                     present_h1: np.ndarray, tags: dict[str, np.ndarray], missing: np.ndarray,
+                     offset_model: OffsetModel, digits: int, rng: np.random.Generator,
+                     ) -> tuple[pd.DataFrame, dict[str, Any], list[str]]:
+    """Subdivide every H1 bar into ``3600 / tf.seconds`` bars (see module docstring)."""
+    k = 3600 // tf.seconds
+    n = len(h1)
+    o, h, l, c = (h1[col].to_numpy() for col in ("open", "high", "low", "close"))
+    j = np.arange(k)
+    frac0, frac1 = j / k, (j + 1) / k
+    opens = np.round(o[:, None] + (c - o)[:, None] * frac0[None, :], digits)
+    closes = np.round(o[:, None] + (c - o)[:, None] * frac1[None, :], digits)
+    opens[:, 0], closes[:, -1] = o, c
+    highs = np.maximum(opens, closes)
+    lows = np.minimum(opens, closes)
+    hi_at = rng.integers(0, k, size=n)
+    lo_at = (hi_at + 1 + rng.integers(0, max(k - 1, 1), size=n)) % k if k > 1 else hi_at
+    rows = np.arange(n)
+    highs[rows, hi_at] = np.maximum(highs[rows, hi_at], h)
+    lows[rows, lo_at] = np.minimum(lows[rows, lo_at], l)
+    if k == 1:  # degenerate (not used for M1..M30), keep the invariant anyway
+        highs[rows, hi_at], lows[rows, lo_at] = h, l
+    times = h1["time"].to_numpy()[:, None] + (j * tf.seconds)[None, :]
+    vol = np.repeat((h1["tick_volume"].to_numpy() // k)[:, None], k, axis=1)
+    frame = pd.DataFrame({
+        "time": times.ravel().astype("int64"),
+        "open": opens.ravel(), "high": highs.ravel(), "low": lows.ravel(), "close": closes.ravel(),
+        "tick_volume": vol.ravel().astype("int64"),
+        "spread": np.repeat(h1["spread"].to_numpy(), k).astype("int64"),
+        "real_volume": np.zeros(n * k, dtype="int64"),
+    })
+    # oracle on the finer grid: every H1 slot expands to k slots with the same tags
+    fine_grid = (utc_epoch[:, None] + (j * tf.seconds)[None, :]).ravel()
+    fine_present = np.repeat(present_h1, k)
+    fine_tags = {name: np.repeat(arr, k) for name, arr in tags.items()}
+    expected = _expected_gaps(fine_grid, fine_present, fine_tags)
+    miss = [_iso(int(e)) for e in fine_grid[np.repeat(missing, k)]]
+    return frame, expected, miss
 
 
 _KIND_PRIORITY: tuple[str, ...] = ("holiday", "weekend", "missing", "session_break")
@@ -380,9 +481,10 @@ def generate_dataset(
     end: str | date | pd.Timestamp = DEFAULT_END,
     seed: int = DEFAULT_SEED,
     offset_model: OffsetModel = DEFAULT_OFFSET_MODEL,
+    timeframes: Iterable[Timeframe | str] = BASE_TIMEFRAMES,
 ) -> dict[tuple[str, Timeframe], SyntheticSeries]:
     out: dict[tuple[str, Timeframe], SyntheticSeries] = {}
     for symbol in symbols:
-        for tf, series in generate_symbol(symbol, start, end, seed, offset_model).items():
+        for tf, series in generate_symbol(symbol, start, end, seed, offset_model, timeframes=timeframes).items():
             out[(symbol, tf)] = series
     return out

@@ -19,14 +19,28 @@ from alpha_engine.data.schema import Timeframe
 
 from .synthetic_ohlcv import MT5_RATES_DTYPE, SyntheticSeries, symbol_info_dict
 
+TIMEFRAME_M1 = 1
+TIMEFRAME_M5 = 5
+TIMEFRAME_M15 = 15
+TIMEFRAME_M30 = 30
 TIMEFRAME_H1 = 16385
 TIMEFRAME_H4 = 16388
-_TF_BY_CONST = {TIMEFRAME_H1: Timeframe.H1, TIMEFRAME_H4: Timeframe.H4}
+TIMEFRAME_D1 = 16408
+_TF_BY_CONST = {
+    TIMEFRAME_M1: Timeframe.M1, TIMEFRAME_M5: Timeframe.M5, TIMEFRAME_M15: Timeframe.M15,
+    TIMEFRAME_M30: Timeframe.M30, TIMEFRAME_H1: Timeframe.H1, TIMEFRAME_H4: Timeframe.H4,
+    TIMEFRAME_D1: Timeframe.D1,
+}
 
 
 class FakeMt5:
+    TIMEFRAME_M1 = TIMEFRAME_M1
+    TIMEFRAME_M5 = TIMEFRAME_M5
+    TIMEFRAME_M15 = TIMEFRAME_M15
+    TIMEFRAME_M30 = TIMEFRAME_M30
     TIMEFRAME_H1 = TIMEFRAME_H1
     TIMEFRAME_H4 = TIMEFRAME_H4
+    TIMEFRAME_D1 = TIMEFRAME_D1
 
     def __init__(
         self,
