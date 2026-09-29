@@ -62,7 +62,7 @@ def test_fetch_history_exit_codes(setup) -> None:
     assert fetch_history.run([], settings=settings, adapter=adapter, out=out) == 2
     assert "state=error" in out.getvalue()
     settings, _, adapter = setup()
-    assert fetch_history.run(["--timeframes", "M1"], settings=settings, adapter=adapter, out=io.StringIO()) == 2
+    assert fetch_history.run(["--timeframes", "W1"], settings=settings, adapter=adapter, out=io.StringIO()) == 2
     out = io.StringIO()
     assert fetch_history.run(["--symbols", "XAUUSD.x,NOPE.x"], settings=settings, adapter=adapter, out=out) == 1
     assert "spec NOPE.x: FAILED" in out.getvalue()

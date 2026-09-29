@@ -118,3 +118,11 @@ def synthetic():
     from fixtures.synthetic_ohlcv import generate_dataset
 
     return generate_dataset()
+
+
+@pytest.fixture(scope="session")
+def synthetic_all():
+    """Synthetic dataset with all 7 timeframes (M1..D1): {(symbol, Timeframe): SyntheticSeries}. Do not mutate."""
+    from fixtures.synthetic_ohlcv import ALL_TIMEFRAMES, generate_dataset
+
+    return generate_dataset(timeframes=ALL_TIMEFRAMES)
