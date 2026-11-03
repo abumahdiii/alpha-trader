@@ -10,7 +10,7 @@ from alpha_engine.data.cache import OhlcvCache
 from alpha_engine.data.schema import Timeframe, to_epoch_seconds, validate_frame
 from alpha_engine.data.timezone import OffsetModel
 from fixtures.seed_cache import SeedRefused, seed_cache
-from fixtures.synthetic_ohlcv import SYMBOLS, generate_dataset, generate_symbol, good_friday
+from fixtures.synthetic_ohlcv import ALL_TIMEFRAMES, BASE_TIMEFRAMES, SYMBOLS, generate_dataset, generate_symbol, good_friday
 
 
 def test_same_seed_identical_frames() -> None:
@@ -121,7 +121,7 @@ def test_seed_cache_writes_real_layout(tmp_path) -> None:
     report = seed_cache(out, repo_data_dir=fake_repo_data)
     cache = OhlcvCache(out)
     for symbol in SYMBOLS:
-        for tf in Timeframe:
+        for tf in BASE_TIMEFRAMES:
             assert (out / "cache" / "ohlcv" / f"{symbol}_{tf.value}.parquet").is_file()
             frame, meta = cache.read(symbol, tf)
             assert meta.source == "seed" and meta.offset_model == "us_dst(+2)" and meta.extra["synthetic"]
@@ -148,3 +148,37 @@ def test_seed_cache_force_backs_up_first(tmp_path) -> None:
     report = seed_cache(data, repo_data_dir=data, force=True)
     assert report.backup is not None
     assert (report.backup / "ohlcv" / "XAUUSD.x_H1.parquet").read_bytes() == b"user data"
+
+
+# --- all seven timeframes ------------------------------------------------------------------------
+
+def test_default_dataset_is_h1_h4_only_and_unchanged_by_extras(synthetic, synthetic_all) -> None:
+    assert {tf for (_, tf) in synthetic} == set(BASE_TIMEFRAMES)
+    assert {tf for (_, tf) in synthetic_all} == set(ALL_TIMEFRAMES) == set(Timeframe)
+    for key in synthetic:  # requesting extras must not perturb H1/H4 (golden fixtures depend on them)
+        pd.testing.assert_frame_equal(synthetic[key].utc, synthetic_all[key].utc)
+        assert np.array_equal(synthetic[key].raw, synthetic_all[key].raw)
+
+
+@pytest.mark.parametrize("tf", [t for t in Timeframe if t.seconds <= 3600])
+def test_every_timeframe_is_valid_and_consistent_with_h1(synthetic_all, tf: Timeframe) -> None:
+    h1 = synthetic_all[("XAUUSD.x", Timeframe.H1)].utc
+    series = synthetic_all[("XAUUSD.x", tf)]
+    validate_frame(series.utc, tf)
+    assert series.utc["time"].is_unique
+    k = 3600 // tf.seconds
+    assert len(series.utc) == len(h1) * k
+    # worked example: M15 -> 4 bars per hour, the first opens at the H1 open, the last closes at the H1 close
+    first, last = series.utc.iloc[0], series.utc.iloc[k - 1]
+    assert first["time"] == h1["time"].iloc[0] and first["open"] == h1["open"].iloc[0]
+    assert last["close"] == h1["close"].iloc[0]
+    hour = series.utc.iloc[:k]
+    assert hour["high"].max() == h1["high"].iloc[0] and hour["low"].min() == h1["low"].iloc[0]
+
+
+def test_daily_series_is_valid_and_aggregates_h1(synthetic_all) -> None:
+    d1 = synthetic_all[("BRNUSD.x", Timeframe.D1)]
+    validate_frame(d1.utc, Timeframe.D1)
+    assert len(d1.utc) >= 40
+    assert d1.utc["high"].max() <= synthetic_all[("BRNUSD.x", Timeframe.H1)].utc["high"].max()
+    assert (np.diff(to_epoch_seconds(d1.utc["time"])) >= 86400).all()

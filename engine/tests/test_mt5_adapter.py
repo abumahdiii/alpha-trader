@@ -233,7 +233,8 @@ def test_unknown_symbol(make_settings, synthetic) -> None:
 
 # --- rates -----------------------------------------------------------------------------------------
 
-def test_fetch_rates_matches_fixture_exactly(make_settings, synthetic) -> None:
+def test_fetch_rates_matches_fixture_exactly(make_settings, synthetic_all) -> None:
+    synthetic = synthetic_all
     fake = FakeMt5(synthetic.values())
     adapter = _adapter(make_settings(), fake)
     adapter.connect()
@@ -320,3 +321,46 @@ def test_fetch_logs_under_dev_mode_without_secrets(make_settings, synthetic) -> 
     out = stream.getvalue()
     assert "copy_rates_range XAUUSD.x H1 chunk 1" in out and "fetched XAUUSD.x H1" in out
     assert FAKE_PASSWORD not in out and FAKE_LOGIN not in out
+
+
+# --- timeframe mapping / chunking (all seven timeframes) ---------------------------------------------
+
+_EXPECTED_MT5_CONSTANTS = {
+    Timeframe.M1: 1, Timeframe.M5: 5, Timeframe.M15: 15, Timeframe.M30: 30,
+    Timeframe.H1: 16385, Timeframe.H4: 16388, Timeframe.D1: 16408,
+}
+
+
+def test_every_timeframe_maps_to_its_mt5_constant_read_only(make_settings, synthetic_all) -> None:
+    fake = FakeMt5(synthetic_all.values())
+    adapter = _adapter(make_settings(), fake)
+    adapter.connect()
+    for tf, const in _EXPECTED_MT5_CONSTANTS.items():
+        assert adapter._timeframe_constant(tf) == const
+        lo = int(synthetic_all[("XAUUSD.x", tf)].raw["time"][0])
+        frame = adapter.copy_rates_raw("XAUUSD.x", tf.value, lo, lo + 3 * 86400)
+        assert frame is not None and len(frame) > 0
+        assert fake.rate_calls()[-1][1] == const  # copy_rates_range got the right TIMEFRAME_* value
+    assert set(fake.names()) <= ALLOWED_MT5_FUNCTIONS
+    assert not any(name.startswith(("order", "position", "history")) for name in fake.names())
+
+
+def test_chunk_days_defined_for_every_timeframe_and_h1_h4_unchanged() -> None:
+    from alpha_engine.mt5_adapter import CHUNK_DAYS
+
+    assert set(CHUNK_DAYS) == set(Timeframe)
+    assert CHUNK_DAYS[Timeframe.H1] == 180 and CHUNK_DAYS[Timeframe.H4] == 365
+    # each default chunk stays below ~50k bars, e.g. M1: 30 d * 1440 = 43200
+    for tf, days in CHUNK_DAYS.items():
+        assert days * 86400 // tf.seconds <= 50_000, tf
+
+
+def test_fetch_raw_chunks_minute_series_without_loss(make_settings, synthetic_all) -> None:
+    fake = FakeMt5(synthetic_all.values())
+    adapter = _adapter(make_settings(), fake)
+    adapter.connect()
+    expected = synthetic_all[("XAUUSD.x", Timeframe.M15)].raw
+    lo, hi = int(expected["time"][0]), int(expected["time"][-1])
+    result = adapter.fetch_raw("XAUUSD.x", "M15", lo, hi, chunk_days=7)
+    assert np.array_equal(result.frame["time"].to_numpy(), expected["time"])
+    assert result.chunks >= (hi - lo) // (7 * 86400)

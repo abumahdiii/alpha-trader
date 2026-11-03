@@ -170,7 +170,7 @@ def test_rates_offline_no_cache(env) -> None:
 
 @pytest.mark.parametrize(("params", "status"), [
     ({"symbol": "EURUSD", "timeframe": "H1"}, 404),
-    ({"symbol": "XAUUSD.x", "timeframe": "M5"}, 422),
+    ({"symbol": "XAUUSD.x", "timeframe": "X7"}, 422),
     ({"symbol": "../../etc", "timeframe": "H1"}, 422),
     ({"symbol": "XAUUSD.x", "timeframe": "H1", "from": "not-a-date"}, 422),
     ({"symbol": "XAUUSD.x", "timeframe": "H1", "from": "2025-03-02T00:00:00Z", "to": "2025-03-01T00:00:00Z"}, 422),
@@ -285,7 +285,7 @@ def test_rates_gaps_no_cache_and_validation(env) -> None:
     assert body["cached"] is False and body["gaps"] == [] and body["count"] == 0
     assert body["gap_counts"] == {"weekend": 0, "holiday": 0, "session_break": 0, "missing": 0}
     assert e["client"].get("/rates/gaps", params={"symbol": "EURUSD", "timeframe": "H1"}).status_code == 404
-    assert e["client"].get("/rates/gaps", params={"symbol": "XAUUSD.x", "timeframe": "M1"}).status_code == 422
+    assert e["client"].get("/rates/gaps", params={"symbol": "XAUUSD.x", "timeframe": "W1"}).status_code == 422
 
 
 # --- POST /rates/update ----------------------------------------------------------------------------
@@ -379,7 +379,7 @@ def test_rates_update_refuses_offset_model_change(env, synthetic) -> None:
 @pytest.mark.parametrize(("payload", "status"), [
     ({"symbol": "EURUSD"}, 404),
     ({"symbol": "../x"}, 422),
-    ({"symbol": "XAUUSD.x", "timeframe": "M5"}, 422),
+    ({"symbol": "XAUUSD.x", "timeframe": "X7"}, 422),
     ({"timeframe": "H1"}, 422),
     ({"symbol": "XAUUSD.x", "extra": 1}, 422),
 ])

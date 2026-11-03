@@ -39,10 +39,15 @@ _EPOCH = pd.Timestamp(0, tz="UTC")
 
 
 class Timeframe(StrEnum):
-    """Timeframes supported in phase 1 (value == the name used in files and the API)."""
+    """Supported timeframes (value == the name used in files and the API). W1/MN1 are out of scope."""
 
+    M1 = "M1"
+    M5 = "M5"
+    M15 = "M15"
+    M30 = "M30"
     H1 = "H1"
     H4 = "H4"
+    D1 = "D1"
 
     @property
     def seconds(self) -> int:
@@ -65,7 +70,31 @@ class Timeframe(StrEnum):
             raise ValueError(f"unsupported timeframe {value!r}; expected one of: {valid}") from None
 
 
-_TIMEFRAME_SECONDS: dict[Timeframe, int] = {Timeframe.H1: 3600, Timeframe.H4: 4 * 3600}
+_TIMEFRAME_SECONDS: dict[Timeframe, int] = {
+    Timeframe.M1: 60,
+    Timeframe.M5: 5 * 60,
+    Timeframe.M15: 15 * 60,
+    Timeframe.M30: 30 * 60,
+    Timeframe.H1: 3600,
+    Timeframe.H4: 4 * 3600,
+    Timeframe.D1: 86400,
+}
+
+# Download caps in years (enforced by the download route, wave 2): M1 is huge, everything else 5 years.
+MAX_HISTORY_YEARS: dict[Timeframe, int] = {tf: 5 for tf in Timeframe} | {Timeframe.M1: 2}
+
+
+def max_history_years(timeframe: Timeframe | str) -> int:
+    """Maximum years of history to download for ``timeframe`` (M1: 2, others: 5)."""
+    return MAX_HISTORY_YEARS[Timeframe.parse(timeframe)]
+
+
+def is_utc_aligned(timeframe: Timeframe | str) -> bool:
+    """True if bar open times must be multiples of the timeframe on the UTC clock (M1..H1).
+
+    H4 and D1 follow the broker's server-time buckets, which shift in UTC with DST (decision D4).
+    """
+    return Timeframe.parse(timeframe).seconds <= _TIMEFRAME_SECONDS[Timeframe.H1]
 
 
 class OhlcvValidationError(ValueError):
@@ -112,8 +141,8 @@ def validate_frame(frame: pd.DataFrame, timeframe: Timeframe | str | None = None
 
     Checks: exact columns/dtypes, tz-aware UTC ``time``, strictly increasing unique times, no NaN
     prices, ``high >= max(open, close)``, ``low <= min(open, close)``, non-negative volumes/spread and,
-    if ``timeframe`` is given, bar times aligned to the timeframe on the *UTC* clock only for H1
-    (H4 bars follow the broker's server-time buckets, which in UTC shift with DST -- decision D4).
+    if ``timeframe`` is given, bar times aligned to the timeframe on the *UTC* clock only for M1..H1
+    (H4/D1 bars follow the broker's server-time buckets, which in UTC shift with DST -- decision D4).
     """
     if tuple(frame.columns) != COLUMNS:
         raise OhlcvValidationError(f"columns must be {list(COLUMNS)}, got {list(frame.columns)}")
@@ -147,10 +176,15 @@ def validate_frame(frame: pd.DataFrame, timeframe: Timeframe | str | None = None
     for col in INT_COLUMNS:
         if (frame[col] < 0).any():
             raise OhlcvValidationError(f"negative {col}")
-    if timeframe is not None and Timeframe.parse(timeframe) is Timeframe.H1:
-        misaligned = (to_epoch_seconds(times) % 3600) != 0
-        if misaligned.any():
-            raise OhlcvValidationError(f"H1 bar not on the hour: {times[misaligned].iloc[0].isoformat()}")
+    if timeframe is not None:
+        tf = Timeframe.parse(timeframe)
+        if is_utc_aligned(tf):
+            misaligned = (to_epoch_seconds(times) % tf.seconds) != 0
+            if misaligned.any():
+                bad = times[misaligned].iloc[0].isoformat()
+                if tf is Timeframe.H1:
+                    raise OhlcvValidationError(f"H1 bar not on the hour: {bad}")
+                raise OhlcvValidationError(f"{tf.value} bar not aligned to {tf.seconds}s on the UTC clock: {bad}")
 
 
 def to_epoch_seconds(times: pd.Series | pd.DatetimeIndex) -> np.ndarray:

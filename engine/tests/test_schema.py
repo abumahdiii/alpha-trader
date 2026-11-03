@@ -9,6 +9,8 @@ from alpha_engine.data.schema import (
     TIME_DTYPE,
     OhlcvValidationError,
     Timeframe,
+    is_utc_aligned,
+    max_history_years,
     empty_frame,
     from_epoch_seconds,
     iso_z,
@@ -31,8 +33,53 @@ def _frame(times=("2025-01-06T00:00Z", "2025-01-06T01:00Z"), **over) -> pd.DataF
 def test_timeframes() -> None:
     assert Timeframe.H1.seconds == 3600 and Timeframe.H4.seconds == 14400
     assert Timeframe.parse("h4") is Timeframe.H4
-    with pytest.raises(ValueError, match="H1, H4"):
-        Timeframe.parse("M5")
+    for bad in ("W1", "X7", "", "H2"):
+        with pytest.raises(ValueError, match="M1, M5, M15, M30, H1, H4, D1"):
+            Timeframe.parse(bad)
+
+
+@pytest.mark.parametrize(("name", "seconds"), [
+    ("M1", 60), ("M5", 300), ("M15", 900), ("M30", 1800), ("H1", 3600), ("H4", 14400), ("D1", 86400),
+])
+def test_all_timeframes_parse_seconds_delta(name: str, seconds: int) -> None:
+    # worked example: M15 = 15 min * 60 = 900 s, H4 = 4 * 3600 = 14400 s, D1 = 24 * 3600 = 86400 s
+    tf = Timeframe.parse(name.lower())
+    assert tf is Timeframe(name) and tf.value == name
+    assert tf.seconds == seconds
+    assert tf.delta == pd.Timedelta(seconds=seconds)
+    assert Timeframe.parse(tf) is tf
+
+
+def test_timeframe_order_and_history_caps() -> None:
+    assert [t.value for t in Timeframe] == ["M1", "M5", "M15", "M30", "H1", "H4", "D1"]
+    assert [t.seconds for t in Timeframe] == sorted(t.seconds for t in Timeframe)
+    assert max_history_years("M1") == 2
+    assert {max_history_years(t) for t in Timeframe if t is not Timeframe.M1} == {5}
+
+
+def _tf_frame(times: list[str]) -> pd.DataFrame:
+    n = len(times)
+    return normalize_frame(pd.DataFrame({
+        "time": pd.to_datetime(times, utc=True), "open": [10.0] * n, "high": [11.0] * n, "low": [9.0] * n,
+        "close": [10.5] * n, "tick_volume": [5] * n, "spread": [2] * n, "real_volume": [0] * n}))
+
+
+def test_validate_frame_alignment_per_timeframe() -> None:
+    # M15: 10:15 is a multiple of 900 s on the UTC clock, 10:07 is not
+    validate_frame(_tf_frame(["2025-03-03T10:00:00Z", "2025-03-03T10:15:00Z"]), "M15")
+    with pytest.raises(OhlcvValidationError, match="M15 bar not aligned"):
+        validate_frame(_tf_frame(["2025-03-03T10:00:00Z", "2025-03-03T10:07:00Z"]), "M15")
+    validate_frame(_tf_frame(["2025-03-03T10:01:00Z"]), "M1")
+    validate_frame(_tf_frame(["2025-03-03T10:05:00Z"]), "M5")
+    with pytest.raises(OhlcvValidationError):
+        validate_frame(_tf_frame(["2025-03-03T10:15:00Z"]), Timeframe.M30)
+    validate_frame(_tf_frame(["2025-03-03T10:30:00Z"]), Timeframe.M30)
+    with pytest.raises(OhlcvValidationError, match="H1 bar not on the hour"):
+        validate_frame(_tf_frame(["2025-03-03T10:30:00Z"]), "H1")
+    # H4 / D1 follow broker server buckets (DST shifts them in UTC): not alignment-checked
+    validate_frame(_tf_frame(["2025-03-03T09:00:00Z"]), "H4")
+    validate_frame(_tf_frame(["2025-03-03T22:00:00Z"]), "D1")
+    assert [is_utc_aligned(t) for t in Timeframe] == [True, True, True, True, True, False, False]
 
 
 def test_normalize_gives_canonical_dtypes_and_order() -> None:

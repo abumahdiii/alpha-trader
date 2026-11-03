@@ -52,10 +52,28 @@ ALLOWED_MT5_FUNCTIONS = frozenset({
 })
 
 TRADE_MODES = {0: "demo", 1: "contest", 2: "real"}  # ACCOUNT_TRADE_MODE_DEMO/CONTEST/REAL
-_TIMEFRAME_CONSTANTS = {Timeframe.H1: ("TIMEFRAME_H1", 16385), Timeframe.H4: ("TIMEFRAME_H4", 16388)}
+# read-only TIMEFRAME_* enum names (with the documented numeric fallback if the module lacks the attribute)
+_TIMEFRAME_CONSTANTS = {
+    Timeframe.M1: ("TIMEFRAME_M1", 1),
+    Timeframe.M5: ("TIMEFRAME_M5", 5),
+    Timeframe.M15: ("TIMEFRAME_M15", 15),
+    Timeframe.M30: ("TIMEFRAME_M30", 30),
+    Timeframe.H1: ("TIMEFRAME_H1", 16385),
+    Timeframe.H4: ("TIMEFRAME_H4", 16388),
+    Timeframe.D1: ("TIMEFRAME_D1", 16408),
+}
 INIT_TIMEOUT_MS = 15_000  # mt5.initialize waits up to 60 s by default when the terminal is unreachable
 RECONNECT_TIMEOUT_MS = 5_000  # on-demand reconnects run inside an HTTP request: keep them short
-CHUNK_DAYS = {Timeframe.H1: 180, Timeframe.H4: 365}
+# days per copy_rates_range call: roughly <= 45k bars per chunk (H1/H4 values unchanged)
+CHUNK_DAYS = {
+    Timeframe.M1: 30,
+    Timeframe.M5: 90,
+    Timeframe.M15: 180,
+    Timeframe.M30: 365,
+    Timeframe.H1: 180,
+    Timeframe.H4: 365,
+    Timeframe.D1: 1825,
+}
 DEFAULT_YEARS = 5
 
 
@@ -185,7 +203,10 @@ class Mt5Adapter:
 
     def _timeframe_constant(self, tf: Timeframe) -> int:
         name, fallback = _TIMEFRAME_CONSTANTS[tf]
-        return int(getattr(self._module(), name, fallback))
+        value = int(getattr(self._module(), name, fallback))
+        if is_dev_mode():
+            logger.debug("timeframe %s -> %s = %d", tf.value, name, value)
+        return value
 
     # --- connection -------------------------------------------------------------------------------
 
@@ -441,6 +462,9 @@ class Mt5Adapter:
         """
         tf = Timeframe.parse(timeframe)
         span = int(timedelta(days=chunk_days or CHUNK_DAYS[tf]).total_seconds())
+        if is_dev_mode():
+            logger.debug("fetch_raw %s %s: chunk span %d s (%s)", symbol, tf.value, span,
+                         "override" if chunk_days else "default")
         parts: list[pd.DataFrame] = []
         result = FetchResult(frame=pd.DataFrame())
         a = int(server_from)

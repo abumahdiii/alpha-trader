@@ -17,8 +17,8 @@ from fixtures.synthetic_ohlcv import SYMBOLS, generate_symbol
 
 @pytest.mark.parametrize("symbol", SYMBOLS)
 @pytest.mark.parametrize("tf", list(Timeframe))
-def test_counts_match_schedule_oracle(synthetic, symbol: str, tf: Timeframe) -> None:
-    series = synthetic[(symbol, tf)]
+def test_counts_match_schedule_oracle(synthetic_all, symbol: str, tf: Timeframe) -> None:
+    series = synthetic_all[(symbol, tf)]
     report = find_gaps(series.utc, tf)
     assert report.counts == {k: series.meta["expected_gaps"][k] for k in report.counts}
 

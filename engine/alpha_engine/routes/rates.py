@@ -114,8 +114,13 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 def _parse_tf(timeframe: str) -> Timeframe:
     try:
-        return Timeframe.parse(timeframe)
+        tf = Timeframe.parse(timeframe)
+        if is_dev_mode():
+            logger.debug("timeframe %r parsed -> %s (%d s)", timeframe, tf.value, tf.seconds)
+        return tf
     except ValueError as exc:
+        if is_dev_mode():
+            logger.debug("timeframe %r rejected: %s", timeframe, exc)
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
 
@@ -259,7 +264,7 @@ class RatesUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     symbol: str = Field(min_length=1, max_length=32)
-    timeframe: str | None = None  # omitted -> H1 and H4
+    timeframe: str | None = None  # omitted -> H1 and H4 (default kept)
 
 
 class TimeframeUpdate(BaseModel):
@@ -320,7 +325,7 @@ def post_rates_update(
         tf_list = [Timeframe.parse(body.timeframe)] if body.timeframe else [Timeframe.H1, Timeframe.H4]
     except ValueError:
         raise api_error(422, "invalid_timeframe",
-                        f"تایم‌فریم «{body.timeframe}» پشتیبانی نمی‌شود (H1 یا H4).") from None
+                        f"تایم‌فریم «{body.timeframe}» پشتیبانی نمی‌شود (M1، M5، M15، M30، H1، H4 یا D1).") from None
     try:
         name = service.check_symbol(body.symbol)
     except InvalidSymbolName:
