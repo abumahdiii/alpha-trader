@@ -208,7 +208,8 @@ def test_registry_lists_both_systems() -> None:
     desc = pb.describe()
     assert desc["decision_timeframe"] == "M15" and desc["fill_timeframe"] == "M1"
     assert set(desc["variants"]) == {"Base", "A", "B", "C", "D", "E", "F", "U", "U0", "V2-Base", "V2-3R",
-                                     "V2-S2only", "V2-E", "V2-U"}
+                                     "V2-S2only", "V2-E", "V2-U", "XAU-Blocks-Live1"}
+    assert desc["live_presets"] == ["XAU-Blocks-Live1"]
     legacy = registry.get("stddev_channel")
     assert isinstance(legacy, LegacyStrategySystem) and legacy.kind == "legacy"
     from alpha_engine.backtest.runner import run_backtest

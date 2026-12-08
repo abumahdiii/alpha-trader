@@ -1,0 +1,860 @@
+"""Live SUGGESTION runner for order-based trading systems (signal-only: nothing here ever trades).
+
+The live runner drives the very same :class:`~alpha_engine.systems.execution.SystemSession` as the backtest, one
+UTC day at a time, and turns what the session does into Persian suggestions for the user, who trades by hand:
+
+* a new working order (:attr:`SystemSession.placed_log`) -> "پیشنهاد ورود Buy/Sell <symbol>" (Limit price, or
+  "همین الان در قیمت بازار" for a MARKET/confirmation entry, plus the current bid/ask), SL, TP, volume, strategy,
+  block, expiry and the system's reason;
+* ``Cancelled`` / ``Expired`` -> the suggestion is withdrawn; ``Exited`` -> virtual close with its net P&L;
+  ``Filled`` -> journal + console only (the virtual entry the backtest would have made);
+* a daily stop (core account guard or the system's own daily-loss cap) -> "توقف معاملات امروز".
+
+Only the system's :attr:`~alpha_engine.systems.base.TradingSystem.live_presets` may run live, and the system's
+``live_readiness`` hook must accept the inputs (price blocks: at least one block valid today).
+
+Warm-up
+-------
+The session starts at 00:00 UTC of the day and first replays the closed bars up to the start time (rounded down to
+the decision timeframe). Everything produced by that warm-up is journal-only (phase ``warmup``); then ONE start
+notice lists the orders still working and the virtual positions still open, so the user knows the current picture.
+From then on, every newly detected order/event is alerted (phase ``live``/``replay``) -- detection-based: an event
+that happened between the warm-up cut and the first live poll is still alerted (the user never heard of it).
+
+Equality with the backtest: the session is ``RunSpec(start=00:00, end=24:00)`` of the day, the frames are the
+cached bars of that day, and ``sync`` only processes CLOSED decision bars, so warm-up + the live steps + the final
+``finish`` produce exactly the trades of ``run_system_backtest`` over the same day (tested). Positions still open
+at 24:00 are closed virtually at the last price (``END_OF_DATA``) in the session -- in reality the user manages them.
+
+Feeds
+-----
+* :class:`Mt5Feed` (live): per poll, ``MarketDataService.update`` for M1 and M15 (read-only ``copy_rates``,
+  incremental) with ``now_utc`` = the UTC time of the broker's last tick (``symbol_info_tick``) -- never later than
+  the server clock, so a still-forming bar can never look closed; decisions use the bars that closed by the
+  decision boundary at or before that time.
+* :class:`ReplayFeed`: a cached day, revealed one decision close at a time (no MT5 import, no connection).
+
+Scheduling (live): poll at every decision boundary + 5 s, retry at +20 s, +60 s and +180 s while the bar is not in
+yet, otherwise wait for the next boundary. MT5 errors never escape the loop: they are reported once, retried with a
+backoff (10, 20, 30, 60 s) and logged under DEV_MODE; Ctrl+C prints and journals the day summary.
+
+Worked example (V2 confirmation, block 3800/3799, sl_buffer 1.5, rr 2): the 10:15-10:30 M15 bar touches 3800 and
+closes at 3801.50 -> at the 10:30 poll the session places a MARKET buy. Suggestion: "همین الان در قیمت بازار
+(Bid 3801.60 / Ask 3801.90)", SL 3797.50 (3799 - 1.5), TP ~= 3801.60 + 2 x (3801.60 - 3797.50) = 3809.80 (the
+backtest measures 2R from its actual fill, the 10:30 M1 open). If the 10:52 M1 bar trades down to 3797.50 the next
+poll reports "بستن مجازی ... حد ضرر" with net = (3797.50 - fill) x 100 x 0.01 - 0.30 - 0.04.
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+import datetime as dt
+import json
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, TextIO
+from xml.sax.saxutils import escape as xml_escape
+
+import pandas as pd
+
+from ..data.schema import Timeframe, iso_z
+from ..data.symbols import SymbolSpec
+from ..logging_setup import get_logger, is_dev_mode
+from ..strategy.params import params_hash
+from .account import CANCEL_ACCOUNT_GUARD
+from .base import LoadedInput, RunSpec, TradingSystem
+from .execution import SystemSession
+from .orders import (
+    CANCEL_BY_SYSTEM,
+    CANCEL_END_OF_DATA,
+    EXIT_END_OF_DATA,
+    EXIT_MANUAL,
+    EXIT_SL,
+    EXIT_TP,
+    Cancelled,
+    Event,
+    Exited,
+    Expired,
+    Filled,
+    PlaceOrder,
+    side_sign,
+)
+
+logger = get_logger(__name__)
+
+POLL_OFFSETS_S = (5, 20, 60, 180)  # seconds after a decision boundary
+RECONNECT_BACKOFF_S = (10, 20, 30, 60)
+POWERSHELL_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+
+CANCEL_REASONS_FA = {
+    "breakout": "شکست بلوک",
+    "trend_filter": "فیلتر روند",
+    "daily_loss_limit": "سقف ضرر روزانه",
+    CANCEL_ACCOUNT_GUARD: "محافظ روزانه حساب",
+    CANCEL_END_OF_DATA: "پایان روز",
+    CANCEL_BY_SYSTEM: "تصمیم سیستم",
+}
+EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)"}
+
+
+class LiveRefused(ValueError):
+    """The live session cannot start; ``messages_fa`` are shown as-is."""
+
+    def __init__(self, messages_fa: Sequence[str]) -> None:
+        self.messages_fa = list(messages_fa)
+        super().__init__("\n".join(self.messages_fa))
+
+
+class FeedUnavailable(RuntimeError):
+    """The data source is down for this poll (MT5 disconnected, update failed); retried later."""
+
+
+def _ts(value: Any) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def floor_to(ts: pd.Timestamp, tf: Timeframe) -> pd.Timestamp:
+    return _ts(ts).floor(f"{tf.seconds}s")
+
+
+def _fmt_price(value: float | None, digits: int) -> str:
+    return "-" if value is None else f"{value:.{digits}f}"
+
+
+# ------------------------------------------------------------------------------------------- notifier
+
+class Notifier(Protocol):
+    def notify(self, title: str, body: str, *, kind: str) -> None: ...
+
+
+def _default_beep() -> None:
+    try:
+        import winsound
+
+        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+    except Exception:  # not Windows / no sound device
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+
+
+@dataclass
+class ConsoleNotifier:
+    """Prints every alert (and beeps). The fallback of :class:`ToastNotifier`."""
+
+    out: TextIO = field(default_factory=lambda: sys.stdout)
+    beep: Callable[[], None] | None = _default_beep
+
+    def notify(self, title: str, body: str, *, kind: str) -> None:
+        stamp = pd.Timestamp.now(tz="UTC").strftime("%H:%M:%S")
+        print(f"\n[{stamp} UTC] *** {title} ***", file=self.out)
+        for line in body.splitlines():
+            print(f"    {line}", file=self.out)
+        self.out.flush()
+        if self.beep is not None:
+            try:
+                self.beep()
+            except Exception:
+                if is_dev_mode():
+                    logger.debug("beep failed", exc_info=True)
+
+
+def toast_script(title: str, body: str, app_id: str = POWERSHELL_APP_ID) -> str:
+    """PowerShell (5.1, built-in WinRT) that shows one toast. Texts are XML-escaped (no quotes survive), so the
+    single-quoted here-string cannot be broken by the content."""
+    entities = {'"': "&quot;", "'": "&apos;"}
+    xml = ("<toast><visual><binding template=\"ToastGeneric\">"
+           f"<text>{xml_escape(title, entities)}</text><text>{xml_escape(body, entities)}</text>"
+           "</binding></visual><audio src=\"ms-winsoundevent:Notification.Default\"/></toast>")
+    return (
+        "$ErrorActionPreference = 'Stop'\n"
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] "
+        "| Out-Null\n"
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n"
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+        f"$xml.LoadXml(@'\n{xml}\n'@)\n"
+        "$toast = New-Object Windows.UI.Notifications.ToastNotification $xml\n"
+        f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app_id}').Show($toast)\n"
+    )
+
+
+def toast_command(title: str, body: str, app_id: str = POWERSHELL_APP_ID) -> list[str]:
+    encoded = base64.b64encode(toast_script(title, body, app_id).encode("utf-16-le")).decode("ascii")
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+
+
+def _run_hidden(cmd: list[str]) -> int:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    done = subprocess.run(cmd, capture_output=True, timeout=30, creationflags=flags, check=False)  # noqa: S603
+    if done.returncode != 0 and is_dev_mode():
+        logger.debug("toast powershell rc=%s stderr=%s", done.returncode,
+                     done.stderr.decode("utf-8", "replace")[:500] if done.stderr else "")
+    return int(done.returncode)
+
+
+@dataclass
+class ToastNotifier:
+    """Console line + beep always; a Windows toast for the important kinds (background thread, never blocks the
+    loop). Any toast failure is logged under DEV_MODE and answered with an extra beep (the console has the text)."""
+
+    console: ConsoleNotifier = field(default_factory=ConsoleNotifier)
+    runner: Callable[[list[str]], int] = _run_hidden
+    kinds: frozenset[str] = frozenset({"order", "cancel", "exit", "stop", "start"})
+    background: bool = True
+    failures: int = 0
+
+    def notify(self, title: str, body: str, *, kind: str) -> None:
+        self.console.notify(title, body, kind=kind)
+        if kind not in self.kinds:
+            return
+        cmd = toast_command(title, body)
+        if self.background:
+            threading.Thread(target=self._show, args=(cmd,), name="toast", daemon=True).start()
+        else:
+            self._show(cmd)
+
+    def _show(self, cmd: list[str]) -> None:
+        try:
+            rc = self.runner(cmd)
+            ok = rc == 0
+        except Exception:
+            ok = False
+            if is_dev_mode():
+                logger.debug("toast failed", exc_info=True)
+        if not ok:
+            self.failures += 1
+            logger.warning("Windows toast failed; the alert is on the console")
+            if self.console.beep is not None:
+                try:
+                    self.console.beep()
+                except Exception:
+                    pass
+
+
+# -------------------------------------------------------------------------------------------- journal
+
+EVENT_COLUMNS = ("session_id", "logged_utc", "phase", "event", "time_utc", "order_id", "strategy", "block", "side",
+                 "kind", "price", "sl", "tp", "volume", "net_pnl", "reason", "message_fa")
+SUGGESTION_COLUMNS = ("session_id", "logged_utc", "phase", "order_id", "placed_utc", "strategy", "block", "side",
+                      "kind", "entry_price", "market_bid", "market_ask", "ref_price", "ref_source", "sl", "tp",
+                      "tp_note", "volume", "expires_utc", "reason_fa", "preset", "params_hash")
+
+
+class Journal:
+    """``events.csv`` + ``suggestions.csv`` (UTF-8 with BOM, header once, append) + one ``session-<id>.json``.
+
+    Live journals go to ``<data>/systems/<system>/live/<YYYY-MM-DD>/`` and are APPENDED (restarts on the same day
+    add rows with a new ``session_id``). Replays go to ``.../live/replay-<YYYY-MM-DD>/`` and start fresh each run,
+    so a replay can never mix with a real live journal."""
+
+    def __init__(self, directory: Path, session_id: str, *, fresh: bool = False) -> None:
+        self.dir = directory
+        self.session_id = session_id
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.events_path = self.dir / "events.csv"
+        self.suggestions_path = self.dir / "suggestions.csv"
+        if fresh:
+            for path in (self.events_path, self.suggestions_path):
+                if path.exists():
+                    path.unlink()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def dir_for(data_dir: Path, system: str, day: dt.date, replay: bool) -> Path:
+        name = f"replay-{day.isoformat()}" if replay else day.isoformat()
+        return Path(data_dir) / "systems" / system / "live" / name
+
+    def _append(self, path: Path, columns: Sequence[str], row: Mapping[str, Any]) -> None:
+        with self._lock:
+            new = not path.exists() or path.stat().st_size == 0
+            with path.open("a", encoding="utf-8-sig" if new else "utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(columns), extrasaction="ignore")
+                if new:
+                    writer.writeheader()
+                writer.writerow({c: ("" if row.get(c) is None else row.get(c)) for c in columns})
+
+    def event(self, row: Mapping[str, Any]) -> None:
+        self._append(self.events_path, EVENT_COLUMNS, {"session_id": self.session_id, "logged_utc": _now_iso(), **row})
+
+    def suggestion(self, row: Mapping[str, Any]) -> None:
+        self._append(self.suggestions_path, SUGGESTION_COLUMNS,
+                     {"session_id": self.session_id, "logged_utc": _now_iso(), **row})
+
+    def write_session(self, info: Mapping[str, Any]) -> Path:
+        path = self.dir / f"session-{self.session_id}.json"
+        path.write_text(json.dumps(info, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        return path
+
+
+def _now_iso() -> str:
+    return pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------------------------- feeds
+
+@dataclass
+class Snapshot:
+    frames: dict[Timeframe, pd.DataFrame]  # the day's CLOSED bars known now
+    until: pd.Timestamp  # decisions may be taken for bars that closed at or before this
+    bid: float | None = None
+    ask: float | None = None
+    tick_utc: pd.Timestamp | None = None
+    source: str = "mt5"
+
+
+def day_bounds(day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
+    start = pd.Timestamp(day.isoformat(), tz="UTC")
+    return start, start + pd.Timedelta(days=1)
+
+
+def closed_frames(frames: Mapping[Timeframe, pd.DataFrame], at: pd.Timestamp) -> dict[Timeframe, pd.DataFrame]:
+    """Bars of each timeframe that have CLOSED by ``at`` (``open + timeframe <= at``)."""
+    return {tf: f.loc[f["time"] + tf.delta <= at].reset_index(drop=True) for tf, f in frames.items()}
+
+
+class ReplayFeed:
+    """A cached day revealed one decision close at a time (no MT5)."""
+
+    def __init__(self, frames: Mapping[Timeframe, pd.DataFrame], decision_tf: Timeframe, day: dt.date) -> None:
+        start, end = day_bounds(day)
+        self.frames = {tf: f.loc[(f["time"] >= start) & (f["time"] < end)].reset_index(drop=True)
+                       for tf, f in frames.items()}
+        self.decision_tf = decision_tf
+        self.day = day
+
+    def closes(self) -> list[pd.Timestamp]:
+        dec = self.frames[self.decision_tf]
+        return [_ts(t) + self.decision_tf.delta for t in dec["time"]]
+
+    def snapshot(self, at: pd.Timestamp) -> Snapshot:
+        frames = closed_frames(self.frames, at)
+        return Snapshot(frames=frames, until=_ts(at), source="replay")
+
+
+class Mt5Feed:
+    """Live data through :class:`~alpha_engine.market_data.MarketDataService` (read-only, incremental updates)."""
+
+    def __init__(self, market: Any, symbol: str, timeframes: Sequence[Timeframe], decision_tf: Timeframe,
+                 day: dt.date, clock: Callable[[], dt.datetime] | None = None) -> None:
+        self.market = market
+        self.symbol = symbol
+        self.timeframes = tuple(timeframes)
+        self.decision_tf = decision_tf
+        self.day = day
+        self.clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
+
+    def _connected(self) -> bool:
+        adapter = self.market.adapter
+        if adapter is None:
+            return False
+        if adapter.connected:
+            return True
+        ok = bool(adapter.ensure_connected(min_interval=0.0))
+        if is_dev_mode():
+            logger.debug("live feed: MT5 reconnect attempt -> %s", "connected" if ok else "failed")
+        return ok
+
+    def snapshot(self, at: pd.Timestamp) -> Snapshot:
+        from ..data.timezone import OffsetError
+        from ..mt5_adapter import Mt5Error
+
+        if not self._connected():
+            raise FeedUnavailable("MT5 is not connected")
+        try:
+            model = self.market.effective_model()
+            tick = self.market.adapter.tick(self.symbol)
+            bid = ask = None
+            tick_utc: pd.Timestamp | None = None
+            if tick is not None:
+                tick_utc = pd.Timestamp(int(model.server_to_utc([tick.server_time])[0]), unit="s", tz="UTC")
+                bid, ask = (tick.bid or None), (tick.ask or None)
+            pc_now = _ts(at)
+            # The broker's last tick is never later than its clock: bars closed by then ARE closed. Without a tick
+            # (market closed) the PC clock is used; nothing new can close then anyway.
+            server_now = tick_utc if tick_utc is not None else pc_now
+            start, end = day_bounds(self.day)
+            for tf in self.timeframes:
+                meta = self.market.cache.read_meta(self.symbol, tf)
+                since = (pd.Timestamp(meta.requested_start_utc) if meta is not None and meta.requested_start_utc
+                         else start - pd.Timedelta(days=1))
+                result = self.market.update(self.symbol, tf, start=_ts(since).to_pydatetime(),
+                                            now_utc=server_now.to_pydatetime())
+                if is_dev_mode():
+                    logger.debug("live feed: %s %s +%d bar(s) (full=%s, forming dropped %d), last %s", self.symbol,
+                                 tf.value, result.rows_added, result.full, result.dropped_forming,
+                                 result.meta.last_bar_utc)
+            frames: dict[Timeframe, pd.DataFrame] = {}
+            for tf in self.timeframes:
+                cached = self.market.cache.read(self.symbol, tf)
+                if cached is None:
+                    raise FeedUnavailable(f"no cached {tf.value} data after the update")
+                frame = cached[0]
+                frames[tf] = frame.loc[(frame["time"] >= start) & (frame["time"] < end)].reset_index(drop=True)
+        except (Mt5Error, OffsetError, OSError) as exc:
+            raise FeedUnavailable(f"{type(exc).__name__}: {exc}") from exc
+        until = floor_to(server_now, self.decision_tf)
+        if is_dev_mode():
+            logger.debug("live feed snapshot: pc=%s tick_utc=%s server_now=%s until=%s bid=%s ask=%s", pc_now,
+                         tick_utc, server_now, until, bid, ask)
+        return Snapshot(frames=closed_frames(frames, server_now), until=until, bid=bid, ask=ask, tick_utc=tick_utc,
+                        source="mt5")
+
+
+# ------------------------------------------------------------------------------------------- runner
+
+@dataclass
+class Alert:
+    kind: str  # order | cancel | exit | fill | stop | start | summary | error
+    title: str
+    body: str
+    phase: str
+
+
+class LiveSystemRunner:
+    """One system x live preset x symbol x UTC day; see the module docstring."""
+
+    def __init__(self, system: TradingSystem, *, preset: str, symbol: str, inputs: Mapping[str, LoadedInput],
+                 day: dt.date, started_at: pd.Timestamp, journal: Journal, notifier: Notifier,
+                 symbol_spec: SymbolSpec | None = None, replay: bool = False) -> None:
+        if preset not in system.live_presets:
+            allowed = "، ".join(system.live_presets) or "هیچ"
+            raise LiveRefused([f"نسخه «{preset}» برای لایو مجاز نیست؛ فقط پریست‌های لایو اجرا می‌شوند ({allowed})."])
+        params, errors = system.resolve_params(preset)
+        if errors:
+            raise LiveRefused(errors)
+        self.system = system
+        self.preset = preset
+        self.symbol = symbol
+        self.inputs = dict(inputs)
+        self.day = day
+        self.day_start, self.day_end = day_bounds(day)
+        self.started_at = _ts(started_at)
+        self.replay = replay
+        self.phase_live = "replay" if replay else "live"
+        self.journal = journal
+        self.notifier = notifier
+        self.params = params
+        self.params_hash = params_hash(params)
+        problems = system.live_readiness(params, self.inputs, self.day_start if replay else
+                                         max(self.started_at, self.day_start), self.day_end)
+        if problems:
+            raise LiveRefused(problems)
+        self.costs = system.default_costs(params, symbol_spec)
+        self.digits = self.costs.digits
+        self.run = RunSpec(symbol=symbol, start=self.day_start, end=self.day_end, variant=preset, costs=self.costs)
+        self.session = SystemSession(system, params, self.inputs, self.run)
+        self.until: pd.Timestamp | None = None
+        self.warmed_up = False
+        self.finished = False
+        self.alerts: list[Alert] = []
+        self._placed_idx = 0
+        self._event_idx = 0
+        self._stops_seen: set[str] = set()
+        self._announced: set[str] = set()
+        self._closed_net = 0.0  # running net of the exits drained so far (for "جمع امروز")
+        self._prefix = "[بازپخش] " if replay else ""
+
+    # -------------------------------------------------------------------------------- lifecycle
+    def session_info(self) -> dict[str, Any]:
+        return {"system": self.system.name, "system_version": self.system.version, "preset": self.preset,
+                "preset_title_fa": self.system.variant_titles_fa.get(self.preset, self.preset),
+                "symbol": self.symbol, "day": self.day.isoformat(), "mode": self.phase_live,
+                "started_at_utc": iso_z(self.started_at), "session_id": self.journal.session_id,
+                "params": self.params, "params_hash": self.params_hash,
+                "inputs": {k: {"source": v.source, "sha256": v.sha256, "files": list(v.files)}
+                           for k, v in self.inputs.items()},
+                "costs": self.costs.to_dict(), "signal_only": True}
+
+    def warm_up(self, snapshot: Snapshot) -> list[Alert]:
+        """Replay the closed bars up to the start (journal-only), then announce the current picture once."""
+        if self.warmed_up:
+            raise RuntimeError("already warmed up")
+        problems = self.system.preflight(self.params, self.inputs, snapshot.frames, self.run)
+        if problems:
+            raise LiveRefused(problems)
+        self.journal.write_session(self.session_info())
+        cut = min(floor_to(self.started_at, self.system.decision_timeframe), snapshot.until)
+        processed = self.session.sync(snapshot.frames, cut) if cut > self.day_start else 0
+        self.until = cut
+        self._drain("warmup", snapshot)
+        self.warmed_up = True
+        if is_dev_mode():
+            logger.debug("live warm-up %s %s %s: %d decision bar(s) to %s, %d order(s), %d event(s)", self.system.name,
+                         self.preset, self.day, processed, cut, len(self.session.placed_log), len(self.session.events))
+        pending, positions = self.session.pending_views(), self.session.position_views()
+        lines = [f"سیستم {self.system.title_fa} — {self.system.variant_titles_fa.get(self.preset, self.preset)}",
+                 f"نماد {self.symbol}، روز {self.day.isoformat()} (UTC)، شروع {self.started_at:%H:%M} UTC",
+                 f"گرم‌کردن تا {cut:%H:%M} UTC: {len(self.session.trades)} معامله مجازی بسته‌شده، "
+                 f"{len(pending)} سفارش فعال، {len(positions)} پوزیشن مجازی باز."]
+        for o in pending:
+            price = "بازار" if o.kind == "MARKET" else _fmt_price(o.price, self.digits)
+            lines.append(f"سفارش فعال: {o.tag} {o.side.capitalize()} {o.kind} در {price} روی بلوک {o.ref} "
+                         f"(تا {_hm(o.expires_at)})")
+        for p in positions:
+            lines.append(f"پوزیشن مجازی باز: {p.tag} {p.side.capitalize()} از {_fmt_price(p.entry_price, self.digits)} "
+                         f"SL {_fmt_price(p.sl, self.digits)} TP {_fmt_price(p.tp, self.digits)}")
+        lines.append("فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.")
+        alert = Alert("start", f"{self._prefix}شروع پیشنهاددهی لایو {self.symbol}", "\n".join(lines), self.phase_live)
+        self._emit_alert(alert, journal_row={"event": "start", "time_utc": iso_z(self.started_at)})
+        return [alert]
+
+    def step(self, snapshot: Snapshot) -> list[Alert]:
+        """Process every decision bar that closed by ``snapshot.until`` (idempotent) and alert what is new."""
+        if not self.warmed_up:
+            raise RuntimeError("warm_up first")
+        if self.finished:
+            return []
+        until = min(snapshot.until, self.day_end)
+        processed = self.session.sync(snapshot.frames, until)
+        if self.until is None or until > self.until:
+            self.until = until
+        new = self._drain(self.phase_live, snapshot)
+        if is_dev_mode():
+            logger.debug("live step %s until=%s: %d decision bar(s), %d alert(s), balance %.2f", self.preset, until,
+                         processed, len(new), self.session.balance)
+        return new
+
+    def end_of_day(self, frames: Mapping[Timeframe, pd.DataFrame]) -> list[Alert]:
+        """Day over: process the rest, close virtually (END_OF_DATA, as the backtest) and print the summary."""
+        if self.finished:
+            return []
+        self.session.sync(frames, self.day_end)
+        self.session.finish(frames, self.day_end)
+        self.finished = True
+        snapshot = Snapshot(frames=dict(frames), until=self.day_end, source=self.phase_live)
+        out = self._drain(self.phase_live, snapshot)
+        out.append(self.summary(final=True))
+        return out
+
+    def summary(self, *, final: bool) -> Alert:
+        trades = self.session.trades
+        net = sum(t.net_pnl for t in trades)
+        wins = sum(1 for t in trades if t.net_pnl > 0)
+        live_trades = [t for t in trades if t.exit_reason != EXIT_END_OF_DATA]
+        lines = [f"{len(trades)} معامله مجازی بسته‌شده ({wins} سود)، خالص {net:+.2f} دلار "
+                 f"(موجودی مجازی {self.session.balance:,.2f}).",
+                 f"پیشنهادهای ورود امروز: {len(self.session.placed_log)}."]
+        if final and len(live_trades) != len(trades):
+            lines.append(f"{len(trades) - len(live_trades)} پوزیشن تا پایان روز باز ماند و مجازی با آخرین قیمت بسته "
+                         "شد؛ پوزیشن واقعی را خودتان مدیریت کنید.")
+        if not final:
+            pending, positions = self.session.pending_views(), self.session.position_views()
+            lines.append(f"هنوز {len(pending)} سفارش فعال و {len(positions)} پوزیشن مجازی باز است.")
+        stops = sorted(self._stops_seen)
+        if stops:
+            lines.append("توقف روزانه: " + "، ".join(stops))
+        title = f"{self._prefix}خلاصه روز {self.day.isoformat()} — {self.symbol}" + ("" if final else " (توقف با Ctrl+C)")
+        alert = Alert("summary", title, "\n".join(lines), self.phase_live)
+        self._emit_alert(alert, journal_row={"event": "summary", "time_utc": iso_z(self.until or self.day_start),
+                                             "net_pnl": round(net, 2)})
+        return alert
+
+    # ------------------------------------------------------------------------------- detection
+    def _drain(self, phase: str, snapshot: Snapshot) -> list[Alert]:
+        items: list[tuple[pd.Timestamp, int, int, Any]] = []
+        seq = 0
+        for order, placed_at in self.session.placed_log[self._placed_idx:]:
+            items.append((placed_at, 0, seq, ("placed", order, placed_at)))
+            seq += 1
+        self._placed_idx = len(self.session.placed_log)
+        for event in self.session.events[self._event_idx:]:
+            items.append((_ts(event.time), 1, seq, ("event", event)))
+            seq += 1
+        self._event_idx = len(self.session.events)
+        items.sort(key=lambda x: (x[0], x[1], x[2]))
+        out: list[Alert] = []
+        for _, _, _, item in items:
+            alert = (self._on_placed(item[1], item[2], phase, snapshot) if item[0] == "placed"
+                     else self._on_event(item[1], phase))
+            if alert is not None:
+                out.append(alert)
+        out.extend(self._check_stops(phase))
+        return out
+
+    def _orders_by_id(self) -> dict[str, PlaceOrder]:
+        return {o.order_id: o for o, _ in self.session.placed_log}
+
+    def _levels(self, order: PlaceOrder, ref: float | None) -> tuple[float | None, float | None, str]:
+        """Indicative SL/TP for a suggestion: from the limit price, or from ``ref`` for a market entry."""
+        base = order.price if order.kind != "MARKET" else ref
+        sign = side_sign(order.side)
+        sl = order.sl
+        if sl is None and order.sl_distance is not None and base is not None:
+            sl = round(base - sign * order.sl_distance, self.digits)
+        note = ""
+        tp = order.tp
+        if tp is None and base is not None:
+            if order.tp_distance is not None:
+                tp = round(base + sign * order.tp_distance, self.digits)
+            elif order.tp_r_multiple is not None and sl is not None:
+                tp = round(base + sign * order.tp_r_multiple * abs(base - sl), self.digits)
+                note = f"{order.tp_r_multiple:g}R از قیمت ورود"
+        if order.kind == "MARKET" and tp is not None and order.tp is None:
+            note = (note + "؛ " if note else "") + "تقریبی، از قیمت فعلی"
+        return sl, tp, note
+
+    def _on_placed(self, order: PlaceOrder, placed_at: pd.Timestamp, phase: str, snapshot: Snapshot) -> Alert | None:
+        side = order.side.capitalize()
+        bid, ask = snapshot.bid, snapshot.ask
+        if bid is not None:
+            ref, ref_source = float(bid), "bid"
+        else:
+            dec = snapshot.frames.get(self.system.decision_timeframe)
+            fill = snapshot.frames.get(self.system.fill_timeframe)
+            last = fill if fill is not None and len(fill) else dec
+            ref = float(last["close"].iloc[-1]) if last is not None and len(last) else None
+            ref_source = "last_close"
+        sl, tp, tp_note = self._levels(order, ref)
+        late = self.until is not None and placed_at < self.until - self.system.decision_timeframe.delta
+        if order.kind == "MARKET":
+            market = (f"Bid {_fmt_price(bid, self.digits)} / Ask {_fmt_price(ask, self.digits)}" if bid is not None
+                      else f"آخرین close {_fmt_price(ref, self.digits)}")
+            entry_line = f"ورود: همین الان در قیمت بازار ({market})"
+        else:
+            entry_line = f"ورود: {side} {order.kind.capitalize()} در {_fmt_price(order.price, self.digits)}"
+        lines = [entry_line,
+                 f"حد ضرر: {_fmt_price(sl, self.digits)} | حد سود: {_fmt_price(tp, self.digits)}"
+                 + (f" ({tp_note})" if tp_note else ""),
+                 f"حجم: {order.volume:g} لات | استراتژی: {order.tag} | بلوک: {order.ref}",
+                 f"اعتبار تا: {_hm(order.expires_at)} UTC | زمان پیشنهاد: {placed_at:%H:%M} UTC"]
+        if order.reason_fa:
+            lines.append(f"دلیل: {order.reason_fa}")
+        if late:
+            lines.append("توجه: این پیشنهاد با تاخیر رسید (قطعی داده)؛ پیش از ورود وضعیت فعلی بازار را ببینید.")
+        title = f"{self._prefix}پیشنهاد ورود {side} {self.symbol}"
+        alert = Alert("order", title, "\n".join(lines), phase)
+        self._announced.add(order.order_id)
+        self.journal.suggestion({
+            "phase": phase, "order_id": order.order_id, "placed_utc": iso_z(placed_at), "strategy": order.tag,
+            "block": order.ref, "side": order.side, "kind": order.kind, "entry_price": order.price,
+            "market_bid": bid, "market_ask": ask, "ref_price": ref, "ref_source": ref_source, "sl": sl, "tp": tp,
+            "tp_note": tp_note, "volume": order.volume,
+            "expires_utc": iso_z(_ts(order.expires_at)) if order.expires_at is not None else None,
+            "reason_fa": order.reason_fa, "preset": self.preset, "params_hash": self.params_hash})
+        self._emit_alert(alert, journal_row={"event": "order", "time_utc": iso_z(placed_at), "order_id": order.order_id,
+                                             "strategy": order.tag, "block": order.ref, "side": order.side,
+                                             "kind": order.kind, "price": order.price, "sl": sl, "tp": tp,
+                                             "volume": order.volume})
+        return alert if phase != "warmup" else None
+
+    def _on_event(self, event: Event, phase: str) -> Alert | None:
+        orders = self._orders_by_id()
+        order = orders.get(event.order_id)
+        base_row: dict[str, Any] = {"time_utc": iso_z(_ts(event.time)), "order_id": event.order_id,
+                                    "strategy": event.tag, "block": event.ref,
+                                    "side": order.side if order else getattr(event, "side", None),
+                                    "kind": order.kind if order else None,
+                                    "volume": order.volume if order else None}
+        if isinstance(event, Filled):
+            text = (f"ورود مجازی {event.side.capitalize()} {self.symbol} در {_fmt_price(event.price, self.digits)} "
+                    f"({event.time:%H:%M} UTC)، SL {_fmt_price(event.sl, self.digits)}، TP "
+                    f"{_fmt_price(event.tp, self.digits)} — {event.tag} بلوک {event.ref}")
+            alert = Alert("fill", f"{self._prefix}ورود مجازی", text, phase)
+            self._emit_alert(alert, journal_row={**base_row, "event": "fill", "price": event.price, "sl": event.sl,
+                                                 "tp": event.tp, "reason": "gap_fill" if event.gap_fill else ""})
+            return alert if phase != "warmup" else None
+        if isinstance(event, Exited):
+            self._closed_net += event.net_pnl
+            day_net = self._closed_net
+            reason = EXIT_REASONS_FA.get(event.reason, event.reason)
+            title = f"{self._prefix}بستن مجازی {event.side.capitalize()} {self.symbol} — {reason}"
+            body = (f"خروج در {_fmt_price(event.price, self.digits)} ({event.time:%H:%M} UTC)، سود/زیان خالص "
+                    f"{event.net_pnl:+.2f} دلار{' (کندل مبهم)' if event.ambiguous else ''}\n"
+                    f"{event.tag} بلوک {event.ref} | جمع امروز: {day_net:+.2f} دلار")
+            alert = Alert("exit", title, body, phase)
+            self._emit_alert(alert, journal_row={**base_row, "event": "exit", "price": event.price,
+                                                 "net_pnl": round(event.net_pnl, 2), "reason": event.reason},
+                             notify=phase != "warmup")
+            return alert if phase != "warmup" else None
+        if isinstance(event, (Cancelled, Expired)):
+            expired = isinstance(event, Expired)
+            reason = "expired" if expired else event.reason
+            announced = event.order_id in self._announced
+            reason_fa = "پایان اعتبار" if expired else CANCEL_REASONS_FA.get(event.reason, event.reason)
+            if announced:
+                title = f"{self._prefix}{'انقضای' if expired else 'لغو'} پیشنهاد {event.tag} {self.symbol}"
+                body = f"پیشنهاد {event.order_id} (بلوک {event.ref}) {'منقضی' if expired else 'لغو'} شد: {reason_fa}."
+                if order is not None and order.kind != "MARKET":
+                    body += f"\nسفارش {order.kind.capitalize()} در {_fmt_price(order.price, self.digits)} را حذف کنید."
+            else:
+                title = f"{self._prefix}پیشنهاد صادر نشد"
+                body = f"سفارش {event.order_id} (بلوک {event.ref}) پذیرفته نشد: {reason_fa}."
+            # an order refused before it was ever suggested (daily stop) is journal-only
+            notify = phase != "warmup" and announced
+            alert = Alert("cancel", title, body, phase)
+            self._emit_alert(alert, journal_row={**base_row, "event": "expire" if expired else "cancel",
+                                                 "reason": reason}, notify=notify)
+            return alert if notify else None
+        return None
+
+    def _check_stops(self, phase: str) -> list[Alert]:
+        days = {d.isoformat(): r for d, r in self.session.guard.stopped.items()}
+        notes = self.system.state_notes(self.session.state) or {}
+        for d in notes.get("halted_days", []) or []:
+            days.setdefault(str(d), "daily_loss_limit")
+        out: list[Alert] = []
+        for day, reason in sorted(days.items()):
+            if day in self._stops_seen:
+                continue
+            self._stops_seen.add(day)
+            why = {"loss": "حد ضرر روزانه حساب", "profit": "حد سود روزانه حساب",
+                   "daily_loss_limit": "سقف تعداد ضرر روزانه"}.get(reason, reason)
+            body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز UTC ({day}) پیشنهاد جدیدی داده "
+                    "نمی‌شود. پوزیشن‌های باز را خودتان مدیریت کنید.")
+            alert = Alert("stop", f"{self._prefix}توقف معاملات امروز", body, phase)
+            self._emit_alert(alert, journal_row={"event": "daily_stop", "time_utc": iso_z(self.until or self.day_start),
+                                                 "reason": reason}, notify=phase != "warmup")
+            if phase != "warmup":
+                out.append(alert)
+        return out
+
+    def _emit_alert(self, alert: Alert, *, journal_row: Mapping[str, Any], notify: bool | None = None) -> None:
+        do_notify = (alert.phase != "warmup") if notify is None else notify
+        self.journal.event({"phase": alert.phase, **journal_row, "message_fa": f"{alert.title}: {alert.body}"})
+        if is_dev_mode():
+            logger.debug("live alert [%s/%s] notify=%s %s | %s", alert.phase, alert.kind, do_notify, alert.title,
+                         alert.body.replace("\n", " | "))
+        if not do_notify:
+            return
+        self.alerts.append(alert)
+        try:
+            self.notifier.notify(alert.title, alert.body, kind=alert.kind)
+        except Exception:  # a notifier must never break the loop
+            logger.warning("notifier failed for %s", alert.kind)
+            if is_dev_mode():
+                logger.debug("notifier failure", exc_info=True)
+
+
+def _hm(value: Any) -> str:
+    if value is None:
+        return "-"
+    return f"{_ts(value):%H:%M}"
+
+
+# -------------------------------------------------------------------------------------------- drivers
+
+def run_replay(runner: LiveSystemRunner, feed: ReplayFeed, *, speed: float = 0.0,
+               sleep: Callable[[float], None] = time.sleep) -> list[Alert]:
+    """Warm up to ``runner.started_at``, then step through every later decision close, then end the day."""
+    out = runner.warm_up(feed.snapshot(floor_to(runner.started_at, runner.system.decision_timeframe)))
+    for close in feed.closes():
+        if close <= (runner.until or runner.day_start):
+            continue
+        out.extend(runner.step(feed.snapshot(close)))
+        if speed > 0:
+            sleep(speed)
+    out.extend(runner.end_of_day(feed.frames))
+    return out
+
+
+@dataclass
+class LiveLoopState:
+    down_since: pd.Timestamp | None = None
+    attempts: int = 0
+    polls: int = 0
+    errors: int = 0
+
+
+def next_poll_time(now: pd.Timestamp, processed_until: pd.Timestamp | None, tf: Timeframe) -> pd.Timestamp:
+    """First poll time strictly after ``now`` (= the last poll): boundary + 5 s, retries at +20/+60/+180 s while that
+    boundary is not processed yet, else the next boundary + 5 s."""
+    boundary = floor_to(now, tf)
+    if processed_until is None or processed_until < boundary:
+        for offset in POLL_OFFSETS_S:
+            t = boundary + pd.Timedelta(seconds=offset)
+            if t > now:
+                return t
+    return boundary + tf.delta + pd.Timedelta(seconds=POLL_OFFSETS_S[0])
+
+
+def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.Timestamp],
+             sleep: Callable[[float], None] = time.sleep, out: TextIO | None = None,
+             max_polls: int | None = None) -> list[Alert]:
+    """The live loop (module docstring). Returns the alerts; ends at the end of the UTC day (or ``max_polls``)."""
+    out = out or sys.stdout
+    state = LiveLoopState()
+    alerts: list[Alert] = []
+    tf = runner.system.decision_timeframe
+    grace = pd.Timedelta(seconds=POLL_OFFSETS_S[0])
+    last_frames: dict[Timeframe, pd.DataFrame] | None = None
+
+    last_poll_at = clock()
+
+    def poll() -> Snapshot | None:
+        nonlocal last_frames, last_poll_at
+        state.polls += 1
+        last_poll_at = clock()
+        try:
+            snap = feed.snapshot(clock())
+        except FeedUnavailable as exc:
+            state.errors += 1
+            delay = RECONNECT_BACKOFF_S[min(state.attempts, len(RECONNECT_BACKOFF_S) - 1)]
+            state.attempts += 1
+            if state.down_since is None:
+                state.down_since = clock()
+                print(f"اتصال یا داده MT5 در دسترس نیست؛ هر چند ثانیه دوباره تلاش می‌کنم ({exc}).", file=out)
+                runner.journal.event({"phase": runner.phase_live, "event": "error", "time_utc": iso_z(clock()),
+                                      "reason": "mt5_down", "message_fa": str(exc)})
+            logger.warning("live: data unavailable (attempt %d, retry in %d s)", state.attempts, delay)
+            if is_dev_mode():
+                logger.debug("live: feed failure detail: %s", exc, exc_info=True)
+            sleep(delay)
+            return None
+        if state.down_since is not None:
+            print(f"اتصال MT5 برقرار شد (قطعی از {state.down_since:%H:%M:%S} UTC).", file=out)
+            runner.journal.event({"phase": runner.phase_live, "event": "reconnected", "time_utc": iso_z(clock())})
+            state.down_since, state.attempts = None, 0
+        last_frames = snap.frames
+        return snap
+
+    while not runner.warmed_up:
+        if max_polls is not None and state.polls >= max_polls:
+            return alerts
+        snap = poll()
+        if snap is not None:
+            alerts.extend(runner.warm_up(snap))
+    while True:
+        if max_polls is not None and state.polls >= max_polls:
+            break
+        now = clock()
+        if now >= runner.day_end + grace:
+            snap = poll()
+            if snap is None and last_frames is None:
+                continue
+            frames = snap.frames if snap is not None else last_frames
+            assert frames is not None
+            try:
+                alerts.extend(runner.end_of_day(frames))
+            except Exception:
+                logger.exception("live: end-of-day processing failed")
+            break
+        # scheduled from the LAST poll (recomputing from "now" would keep sliding the target ahead)
+        target = next_poll_time(last_poll_at, runner.until, tf)
+        wait = (target - now).total_seconds()
+        if wait > 0:
+            sleep(min(wait, 30.0))
+            continue
+        snap = poll()
+        if snap is None:
+            continue
+        try:
+            alerts.extend(runner.step(snap))
+        except Exception as exc:  # never crash the loop on one bad step
+            state.errors += 1
+            logger.exception("live: step failed")
+            runner.journal.event({"phase": runner.phase_live, "event": "error", "time_utc": iso_z(clock()),
+                                  "reason": type(exc).__name__, "message_fa": str(exc)})
+            sleep(POLL_OFFSETS_S[1])
+    return alerts
+
+
+__all__ = ["Alert", "ConsoleNotifier", "EVENT_COLUMNS", "FeedUnavailable", "Journal", "LiveLoopState", "LiveRefused",
+           "LiveSystemRunner", "Mt5Feed", "Notifier", "ReplayFeed", "SUGGESTION_COLUMNS", "Snapshot", "ToastNotifier",
+           "closed_frames", "day_bounds", "floor_to", "next_poll_time", "run_live", "run_replay", "toast_command",
+           "toast_script"]

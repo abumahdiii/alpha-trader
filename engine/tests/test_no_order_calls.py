@@ -63,6 +63,12 @@ def test_engine_contains_no_order_api_names() -> None:
     for module in ("host.py", "worker.py", "checks.py", "store.py", "template.py", "fixture.py", "__init__.py"):
         assert ENGINE_DIR / "alpha_engine" / "plugins" / module in scanned  # the plugin package IS scanned
     assert ENGINE_DIR / "alpha_engine" / "routes" / "plugins.py" in scanned
+    # the live suggestion runner and the optimiser of the order-based systems (phase 9) are scanned too
+    for rel in (("systems", "live.py"), ("systems", "optimize.py"), ("systems", "execution.py"),
+                ("tools", "live_system.py"), ("tools", "optimize_system.py")):
+        assert ENGINE_DIR.joinpath("alpha_engine", *rel) in scanned, rel
+    for test in ("test_systems_live.py", "test_systems_optimize.py"):
+        assert ENGINE_DIR / "tests" / test in scanned
     assert THIS_FILE not in scanned and VALIDATOR_FILE not in scanned
     assert not any(".venv" in p.relative_to(ENGINE_DIR).parts for p in scanned)
 

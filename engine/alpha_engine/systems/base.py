@@ -129,6 +129,9 @@ class TradingSystem(ABC):
     inputs: ClassVar[tuple[InputSpec, ...]] = ()
     variants: ClassVar[Mapping[str, Mapping[str, ParamValue]]] = {"Base": {}}
     variant_titles_fa: ClassVar[Mapping[str, str]] = {}
+    # Named variants the LIVE suggestion runner may use (``alpha_engine.systems.live``); every other variant is
+    # backtest-only. Empty = the system cannot run live.
+    live_presets: ClassVar[tuple[str, ...]] = ()
 
     # ----------------------------------------------------------------------------------- metadata
     @classmethod
@@ -152,6 +155,12 @@ class TradingSystem(ABC):
             raise TypeError(f"{cls.__name__}: fill_timeframe must not be coarser than decision_timeframe")
         if "Base" not in cls.variants:
             raise TypeError(f"{cls.__name__}.variants must contain 'Base'")
+        presets = getattr(cls, "live_presets", ())
+        if not isinstance(presets, tuple) or not all(isinstance(n, str) for n in presets):
+            raise TypeError(f"{cls.__name__}.live_presets must be a tuple of variant names")
+        unknown = [n for n in presets if n not in cls.variants]
+        if unknown:
+            raise TypeError(f"{cls.__name__}.live_presets are not variants: {unknown}")
         for vname, overrides in cls.variants.items():
             _, errors = cls.param_schema.validate(dict(overrides))
             if errors:
@@ -169,6 +178,7 @@ class TradingSystem(ABC):
                         "required": i.required} for i in self.inputs],
             "variants": {k: dict(v) for k, v in self.variants.items()},
             "variant_titles_fa": dict(self.variant_titles_fa),
+            "live_presets": list(self.live_presets),
         }
 
     # --------------------------------------------------------------------------------- parameters
@@ -207,6 +217,11 @@ class TradingSystem(ABC):
     def preflight(self, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput],
                   frames: Mapping[Timeframe, pd.DataFrame], run: RunSpec) -> list[str]:
         """System-specific sanity checks before a run; return Persian error messages (empty = OK)."""
+        return []
+
+    def live_readiness(self, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput], start: pd.Timestamp,
+                       end: pd.Timestamp) -> list[str]:
+        """Can a LIVE session run on ``[start, end)`` with these inputs? Persian refusal messages (empty = OK)."""
         return []
 
     def assumptions_fa(self, params: Mapping[str, Any]) -> list[str]:
