@@ -470,6 +470,16 @@ class LiveSystemRunner:
         self._prefix = "[بازپخش] " if replay else ""
 
     # -------------------------------------------------------------------------------- lifecycle
+    @property
+    def closed_net(self) -> float:
+        """Net P&L of the virtual exits alerted so far today (the "جمع امروز" of the exit alerts)."""
+        return self._closed_net
+
+    @property
+    def daily_stops(self) -> list[str]:
+        """UTC days on which a daily stop was detected (empty = trading allowed)."""
+        return sorted(self._stops_seen)
+
     def session_info(self) -> dict[str, Any]:
         return {"system": self.system.name, "system_version": self.system.version, "preset": self.preset,
                 "preset_title_fa": self.system.variant_titles_fa.get(self.preset, self.preset),
@@ -765,10 +775,16 @@ def run_replay(runner: LiveSystemRunner, feed: ReplayFeed, *, speed: float = 0.0
 
 @dataclass
 class LiveLoopState:
+    """Progress of :func:`run_live`; pass your own instance to watch it from another thread (the signals UI)."""
+
     down_since: pd.Timestamp | None = None
     attempts: int = 0
     polls: int = 0
     errors: int = 0
+    last_poll_at: pd.Timestamp | None = None
+    next_poll_at: pd.Timestamp | None = None
+    last_error: str | None = None
+    stopped: bool = False  # ended by ``should_stop`` (not by the end of the day)
 
 
 def next_poll_time(now: pd.Timestamp, processed_until: pd.Timestamp | None, tf: Timeframe) -> pd.Timestamp:
@@ -785,10 +801,14 @@ def next_poll_time(now: pd.Timestamp, processed_until: pd.Timestamp | None, tf: 
 
 def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.Timestamp],
              sleep: Callable[[float], None] = time.sleep, out: TextIO | None = None,
-             max_polls: int | None = None) -> list[Alert]:
-    """The live loop (module docstring). Returns the alerts; ends at the end of the UTC day (or ``max_polls``)."""
+             max_polls: int | None = None, state: LiveLoopState | None = None,
+             should_stop: Callable[[], bool] | None = None) -> list[Alert]:
+    """The live loop (module docstring). Returns the alerts; ends at the end of the UTC day (or ``max_polls``, or
+    as soon as ``should_stop()`` is true -- checked before every wait and poll; then ``state.stopped`` is set and
+    the day is NOT finished, the caller prints the interim summary as for Ctrl+C)."""
     out = out or sys.stdout
-    state = LiveLoopState()
+    state = state if state is not None else LiveLoopState()
+    stop_requested = should_stop or (lambda: False)
     alerts: list[Alert] = []
     tf = runner.system.decision_timeframe
     grace = pd.Timedelta(seconds=POLL_OFFSETS_S[0])
@@ -800,10 +820,12 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
         nonlocal last_frames, last_poll_at
         state.polls += 1
         last_poll_at = clock()
+        state.last_poll_at = last_poll_at
         try:
             snap = feed.snapshot(clock())
         except FeedUnavailable as exc:
             state.errors += 1
+            state.last_error = str(exc)
             delay = RECONNECT_BACKOFF_S[min(state.attempts, len(RECONNECT_BACKOFF_S) - 1)]
             state.attempts += 1
             if state.down_since is None:
@@ -820,17 +842,24 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
             print(f"اتصال MT5 برقرار شد (قطعی از {state.down_since:%H:%M:%S} UTC).", file=out)
             runner.journal.event({"phase": runner.phase_live, "event": "reconnected", "time_utc": iso_z(clock())})
             state.down_since, state.attempts = None, 0
+            state.last_error = None  # recovered (the outage stays in the journal and the console)
         last_frames = snap.frames
         return snap
 
     while not runner.warmed_up:
         if max_polls is not None and state.polls >= max_polls:
             return alerts
+        if stop_requested():
+            state.stopped = True
+            return alerts
         snap = poll()
         if snap is not None:
             alerts.extend(runner.warm_up(snap))
     while True:
         if max_polls is not None and state.polls >= max_polls:
+            break
+        if stop_requested():
+            state.stopped = True
             break
         now = clock()
         if now >= runner.day_end + grace:
@@ -846,6 +875,7 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
             break
         # scheduled from the LAST poll (recomputing from "now" would keep sliding the target ahead)
         target = next_poll_time(last_poll_at, runner.until, tf)
+        state.next_poll_at = target
         wait = (target - now).total_seconds()
         if wait > 0:
             sleep(min(wait, 30.0))
@@ -857,6 +887,7 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
             alerts.extend(runner.step(snap))
         except Exception as exc:  # never crash the loop on one bad step
             state.errors += 1
+            state.last_error = f"{type(exc).__name__}: {exc}"
             logger.exception("live: step failed")
             runner.journal.event({"phase": runner.phase_live, "event": "error", "time_utc": iso_z(clock()),
                                   "reason": type(exc).__name__, "message_fa": str(exc)})

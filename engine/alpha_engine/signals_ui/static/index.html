@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>پیشنهادهای لایو بلوک‌های قیمتی — Alpha Trader</title>
+<style>
+  :root {
+    --bg: #f4f6f9; --card: #ffffff; --text: #1d2330; --muted: #6b7486; --line: #dde2ea;
+    --buy: #0f8a4a; --buy-bg: #e6f6ed; --sell: #c62828; --sell-bg: #fdecec;
+    --accent: #2457c5; --warn: #b26a00; --warn-bg: #fff4e0; --ok: #0f8a4a; --err: #c62828;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font-family: Tahoma, "Segoe UI", Vazirmatn, sans-serif; font-size: 15px; }
+  .ltr { direction: ltr; unicode-bidi: embed; display: inline-block; }
+  .safety { background: #102a5c; color: #fff; text-align: center; padding: 6px; font-weight: bold; }
+  header { background: var(--card); border-bottom: 1px solid var(--line); padding: 10px 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill { border-radius: 999px; padding: 3px 10px; background: #eef1f6; font-size: 13px; white-space: nowrap; }
+  .pill.on { background: var(--buy-bg); color: var(--buy); font-weight: bold; }
+  .pill.off { background: #eceff3; color: var(--muted); }
+  .pill.bad { background: var(--sell-bg); color: var(--sell); font-weight: bold; }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); font-weight: bold; }
+  .controls { margin-top: 10px; gap: 10px; }
+  .controls label { font-size: 13px; color: var(--muted); }
+  select, input, button, textarea { font: inherit; }
+  select, input[type=text], input[type=date], input[type=time], input[type=number] {
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; background: #fff; }
+  button { border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: bold; }
+  button.danger { background: var(--sell); border-color: var(--sell); color: #fff; font-weight: bold; }
+  button:disabled { opacity: .5; cursor: default; }
+  .msg { margin: 8px 14px 0; padding: 8px 12px; border-radius: 6px; display: none; white-space: pre-line; }
+  .msg.show { display: block; }
+  .msg.err { background: var(--sell-bg); color: var(--sell); }
+  .msg.ok { background: var(--buy-bg); color: var(--buy); }
+  .msg.info { background: var(--warn-bg); color: var(--warn); font-weight: bold; }
+  nav { display: flex; gap: 4px; padding: 10px 14px 0; }
+  nav button { border-radius: 6px 6px 0 0; border-bottom: none; }
+  nav button.active { background: var(--card); font-weight: bold; border-color: var(--line); }
+  main { padding: 0 14px 14px; }
+  .tab { display: none; background: var(--card); border: 1px solid var(--line); border-radius: 0 6px 6px 6px;
+         padding: 12px; }
+  .tab.active { display: block; }
+  .grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); gap: 14px; }
+  @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
+  .cards { display: flex; flex-direction: column; gap: 10px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: #fff;
+          border-right: 8px solid var(--line); }
+  .card.buy { border-right-color: var(--buy); }
+  .card.sell { border-right-color: var(--sell); }
+  .card .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .side { font-size: 28px; font-weight: bold; letter-spacing: 1px; }
+  .buy .side { color: var(--buy); } .sell .side { color: var(--sell); }
+  .levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px 14px;
+            margin: 8px 0; font-size: 17px; }
+  .levels b { font-size: 19px; }
+  .k { color: var(--muted); font-size: 13px; display: block; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .reason { margin-top: 6px; font-size: 14px; }
+  .vstatus { font-weight: bold; padding: 4px 10px; border-radius: 6px; font-size: 14px; }
+  .v-pending { background: #eef1f6; color: var(--muted); }
+  .v-open { background: #e7eefc; color: var(--accent); }
+  .v-tp { background: var(--buy-bg); color: var(--buy); }
+  .v-sl { background: var(--sell-bg); color: var(--sell); }
+  .v-closed, .v-eod { background: var(--warn-bg); color: var(--warn); }
+  .v-cancelled, .v-expired { background: #eceff3; color: var(--muted); text-decoration: line-through; }
+  .track { margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 8px; }
+  .track form { display: none; margin-top: 8px; gap: 6px; flex-wrap: wrap; align-items: end; }
+  .track form.open { display: flex; }
+  .track form label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); }
+  .track form input { width: 110px; }
+  .track form input.note { width: 220px; }
+  .saved { font-size: 13px; color: var(--ok); margin-inline-start: 8px; }
+  .empty { color: var(--muted); padding: 24px; text-align: center; }
+  .log { height: 70vh; overflow-y: auto; background: #fbfcfe; border: 1px solid var(--line); border-radius: 6px;
+         padding: 6px; font-size: 13px; }
+  .log .ln { border-bottom: 1px solid #eef1f5; padding: 4px 2px; white-space: pre-line; }
+  .log .t { color: var(--muted); font-size: 12px; }
+  .log .order { color: var(--accent); font-weight: bold; }
+  .log .exit, .log .fill { color: var(--buy); }
+  .log .cancel { color: var(--muted); }
+  .log .stop, .log .error { color: var(--err); font-weight: bold; }
+  .log .session, .log .start, .log .summary { color: #5a3ea8; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0 16px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 5px 7px; text-align: center; }
+  th { background: #f0f3f8; }
+  .pos { color: var(--buy); font-weight: bold; } .neg { color: var(--sell); font-weight: bold; }
+  h3 { margin: 6px 0; }
+</style>
+</head>
+<body>
+<div class="safety">فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود</div>
+<header>
+  <div class="row" id="statusRow"><span class="pill off">در حال بارگذاری…</span></div>
+  <div class="row controls">
+    <label>نسخه سیستم <select id="preset"></select></label>
+    <label>فایل بلوک <select id="blocksFile"></select></label>
+    <label>بارگذاری فایل <input type="file" id="upload" accept=".csv,text/csv"></label>
+    <label><input type="checkbox" id="replayMode"> بازپخش آزمایشی</label>
+    <span id="replayOpts" style="display:none" class="row">
+      <label>روز <input type="date" id="replayDate"></label>
+      <label>از ساعت (UTC) <input type="time" id="replayFrom" value="00:00"></label>
+    </span>
+    <button class="primary" id="startBtn">شروع</button>
+    <button class="danger" id="stopBtn">توقف</button>
+    <button id="notifyBtn" title="اعلان و صدای مرورگر برای پیشنهاد جدید">فعال‌سازی اعلان مرورگر</button>
+  </div>
+</header>
+<div class="msg" id="msg"></div>
+<div class="msg info" id="dayEnd"></div>
+<nav>
+  <button class="active" data-tab="signals">پیشنهادها</button>
+  <button data-tab="summary">خلاصه</button>
+</nav>
+<main>
+  <section class="tab active" id="tab-signals">
+    <div class="row" style="margin-bottom:8px">
+      <label>روز <input type="date" id="viewDate"></label>
+      <label>منبع <select id="viewMode"><option value="live">لایو</option><option value="replay">بازپخش</option></select></label>
+      <button id="refreshBtn">به‌روزرسانی</button>
+      <span class="meta" id="cardsInfo"></span>
+    </div>
+    <div class="grid">
+      <div class="cards" id="cards"><div class="empty">پیشنهادی نیست.</div></div>
+      <div>
+        <div class="row" style="margin-bottom:6px">
+          <b>گزارش جلسه</b>
+          <select id="logFilter">
+            <option value="all">همه</option><option value="signals">پیشنهادها</option>
+            <option value="exits">ورود و خروج مجازی</option><option value="errors">خطاها</option>
+          </select>
+          <label><input type="checkbox" id="autoScroll" checked> پیمایش خودکار</label>
+        </div>
+        <div class="log" id="log"></div>
+      </div>
+    </div>
+  </section>
+  <section class="tab" id="tab-summary">
+    <div class="row">
+      <label>از <input type="date" id="sumFrom"></label>
+      <label>تا <input type="date" id="sumTo"></label>
+      <button id="sumBtn">نمایش</button>
+      <button id="csvBtn">خروجی CSV</button>
+    </div>
+    <h3>جمع کل</h3><div id="sumTotal"></div>
+    <h3>روزانه</h3><div id="sumDays"></div>
+    <h3>هفتگی (هفته ISO)</h3><div id="sumWeeks"></div>
+    <p class="meta">«مجازی» = نتیجه شبیه‌سازی همان پیشنهاد با قواعد بک‌تست (با اسپرد و کمیسیون، ۰٫۰۱ لات).
+      «واقعی» = سود/زیانی که خودتان برای پیشنهادهای «وارد شدم» ثبت کرده‌اید. اختلاف = واقعی منهای مجازیِ همان پیشنهادهای واردشده.</p>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const S = { lastSeq: 0, firstEvents: true, status: null, rows: [], drafts: {}, openForms: new Set(),
+            logItems: [], notify: false, audio: null, viewTouched: false, lastSession: null };
+const VSTATUS = { pending: "در انتظار ورود", open: "پوزیشن مجازی باز", tp: "حد سود", sl: "حد ضرر",
+                  closed: "بسته شد", eod: "پایان روز (مجازی)", cancelled: "لغو شد", expired: "منقضی شد" };
+const TRACK = { taken: "وارد شدم", skipped: "رد کردم", pending: "در انتظار" };
+const MT5 = { connected: "MT5 وصل", disconnected: "MT5 قطع", connecting: "اتصال به MT5…", not_used: "بدون MT5 (بازپخش)",
+              error: "خطای MT5" };
+
+function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }
+function fmt(v, d = 2) { return v == null || v === "" || isNaN(v) ? "-" : Number(v).toFixed(d); }
+function money(v) { if (v == null || isNaN(v)) return "-"; const n = Number(v);
+  return `<span class="ltr ${n > 0 ? "pos" : n < 0 ? "neg" : ""}">${n > 0 ? "+" : ""}${n.toFixed(2)}</span>`; }
+function hm(iso) { if (!iso) return "-"; const d = new Date(iso); if (isNaN(d)) return "-";
+  return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0"); }
+function tehran(iso) { if (!iso) return "-"; const d = new Date(iso); if (isNaN(d)) return "-";
+  return hm(new Date(d.getTime() + 210 * 60000).toISOString()); }
+function both(iso) { return iso ? `<span class="ltr">${hm(iso)} UTC</span> (تهران <span class="ltr">${tehran(iso)}</span>)` : "-"; }
+function todayUtc() { return new Date().toISOString().slice(0, 10); }
+function showMsg(text, kind = "err") { const m = $("msg"); m.className = "msg show " + kind; m.textContent = text;
+  clearTimeout(showMsg.t); showMsg.t = setTimeout(() => { m.className = "msg"; }, kind === "err" ? 12000 : 6000); }
+async function api(path, opts = {}) {
+  const r = await fetch(path, opts);
+  let body = null; try { body = await r.json(); } catch (e) { body = null; }
+  if (!r.ok) { const d = body && body.detail; const msgs = d && d.messages_fa ? d.messages_fa :
+      [typeof d === "string" ? d : "خطای " + r.status]; throw new Error(msgs.join("\n")); }
+  return body;
+}
+
+// ------------------------------------------------------------------ status bar
+function renderStatus(st) {
+  const p = [];
+  p.push(st.running ? `<span class="pill on">در حال اجرا${st.mode === "replay" ? " (بازپخش)" : ""}</span>`
+                    : `<span class="pill off">متوقف</span>`);
+  const m = st.mt5 || {}; const mcls = m.state === "connected" ? "on" : m.state === "not_used" ? "off" :
+    m.state === "connecting" ? "warn" : "bad";
+  p.push(`<span class="pill ${mcls}">${esc(MT5[m.state] || m.state)}${m.login_masked ? ` <span class="ltr">${esc(m.login_masked)}</span>` : ""}</span>`);
+  if (st.day) p.push(`<span class="pill">روز <span class="ltr">${esc(st.day)}</span> UTC</span>`);
+  if (st.preset) p.push(`<span class="pill" title="${esc(st.preset)}">${esc(st.preset_title_fa || st.preset)}</span>`);
+  if (st.symbol) p.push(`<span class="pill ltr">${esc(st.symbol)}</span>`);
+  if (st.daily_stop) p.push(`<span class="pill bad">توقف معاملات امروز</span>`);
+  if (st.preset) p.push(`<span class="pill">سود/زیان مجازی امروز ${money(st.virtual_pnl_today)} $</span>`);
+  if (st.preset) p.push(`<span class="pill">پیشنهادها ${st.suggestions_today}</span>`);
+  if (st.last_poll_utc) p.push(`<span class="pill">آخرین بررسی ${both(st.last_poll_utc)}</span>`);
+  if (st.next_check_utc) p.push(`<span class="pill">بررسی بعدی ${both(st.next_check_utc)}</span>`);
+  if (st.last_error) p.push(`<span class="pill bad" title="${esc(st.last_error)}">خطا: ${esc(st.last_error.slice(0, 80))}</span>`);
+  $("statusRow").innerHTML = p.join("");
+  $("startBtn").disabled = st.running; $("stopBtn").disabled = !st.running;
+  const de = $("dayEnd");
+  if (!st.running && st.ended_reason === "day_end" && st.mode === "live") {
+    de.textContent = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید"; de.className = "msg info show";
+  } else if (!st.running && st.message_fa && st.ended_reason && st.ended_reason !== "stopped") {
+    de.textContent = st.message_fa; de.className = "msg info show";
+  } else { de.className = "msg info"; }
+  const presetSel = $("preset");
+  if (!presetSel.options.length) {
+    for (const k of st.live_presets) { const o = document.createElement("option"); o.value = k;
+      o.textContent = (st.preset_titles_fa[k] || k) + " (" + k + ")"; presetSel.appendChild(o); }
+  }
+  if (st.session_id && st.session_id !== S.lastSession) {
+    S.lastSession = st.session_id;
+    if (!S.viewTouched) { $("viewDate").value = st.day; $("viewMode").value = st.mode === "replay" ? "replay" : "live";
+      loadSuggestions(); }
+  }
+}
+async function pollStatus() {
+  try { S.status = await api("/api/status"); renderStatus(S.status); }
+  catch (e) { $("statusRow").innerHTML = `<span class="pill bad">سرور در دسترس نیست</span>`; }
+}
+
+// ------------------------------------------------------------------ blocks
+async function loadBlocks(select) {
+  try {
+    const files = await api("/api/blocks"); const sel = $("blocksFile"); const prev = select || sel.value;
+    sel.innerHTML = "";
+    if (!files.length) { const o = document.createElement("option"); o.value = ""; o.textContent = "— فایلی نیست؛ بارگذاری کنید —"; sel.appendChild(o); }
+    for (const f of files) { const o = document.createElement("option"); o.value = f.name;
+      const span = f.ok ? (f.first_day === f.last_day ? f.first_day : `${f.first_day} تا ${f.last_day}`) : "نامعتبر";
+      o.textContent = `${f.name} — ${span}${f.blocks_today ? ` — امروز ${f.blocks_today} بلوک` : ""}`; sel.appendChild(o); }
+    if (prev && files.some((f) => f.name === prev)) sel.value = prev;
+  } catch (e) { showMsg(e.message); }
+}
+$("upload").addEventListener("change", async (ev) => {
+  const f = ev.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("file", f, f.name);
+  try { const r = await api("/api/blocks", { method: "POST", body: fd });
+    showMsg(`فایل «${r.name}» ذخیره شد.\n` + r.messages_fa.join("\n"), r.blocks_today ? "ok" : "info");
+    await loadBlocks(r.name);
+  } catch (e) { showMsg("فایل پذیرفته نشد:\n" + e.message); }
+  ev.target.value = "";
+});
+
+// ------------------------------------------------------------------ session
+$("replayMode").addEventListener("change", () => { $("replayOpts").style.display = $("replayMode").checked ? "" : "none"; });
+function unlockSound() {
+  try { if (!S.audio) S.audio = new (window.AudioContext || window.webkitAudioContext)();
+        if (S.audio.state === "suspended") S.audio.resume(); } catch (e) { S.audio = null; }
+}
+function beep() {
+  if (!S.audio) return;
+  try { const t = S.audio.currentTime;
+    for (const [i, f] of [[0, 880], [1, 1175]]) { const o = S.audio.createOscillator(); const g = S.audio.createGain();
+      o.frequency.value = f; o.connect(g); g.connect(S.audio.destination);
+      g.gain.setValueAtTime(0.25, t + i * 0.22); g.gain.exponentialRampToValueAtTime(0.001, t + i * 0.22 + 0.2);
+      o.start(t + i * 0.22); o.stop(t + i * 0.22 + 0.21); } } catch (e) { /* no sound device */ }
+}
+async function enableNotify() {
+  unlockSound();
+  if ("Notification" in window && Notification.permission !== "granted") {
+    try { await Notification.requestPermission(); } catch (e) { /* ignore */ } }
+  S.notify = true; $("notifyBtn").textContent = "اعلان مرورگر فعال است";
+}
+$("notifyBtn").addEventListener("click", enableNotify);
+$("startBtn").addEventListener("click", async () => {
+  enableNotify();
+  const body = { preset: $("preset").value, blocks_file: $("blocksFile").value,
+                 mode: $("replayMode").checked ? "replay" : "live" };
+  if (!body.blocks_file) { showMsg("اول فایل بلوک را بارگذاری یا انتخاب کنید."); return; }
+  if (body.mode === "replay") { body.replay_date = $("replayDate").value; body.from = $("replayFrom").value || "00:00";
+    if (!body.replay_date) { showMsg("روز بازپخش را انتخاب کنید."); return; } }
+  $("startBtn").disabled = true;
+  try { const st = await api("/api/session/start", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                   body: JSON.stringify(body) });
+    S.viewTouched = false; renderStatus(st); showMsg("جلسه شروع شد.", "ok"); }
+  catch (e) { showMsg("شروع نشد:\n" + e.message); $("startBtn").disabled = false; }
+});
+$("stopBtn").addEventListener("click", async () => {
+  $("stopBtn").disabled = true;
+  try { renderStatus(await api("/api/session/stop", { method: "POST" })); showMsg("جلسه متوقف شد.", "ok"); }
+  catch (e) { showMsg(e.message); }
+});
+
+// ------------------------------------------------------------------ events / log
+const FILTERS = { all: null, signals: ["order", "cancel"], exits: ["exit", "fill"], errors: ["error", "stop"] };
+function logLine(ev) {
+  return `<div class="ln ${esc(ev.kind)}"><span class="t ltr">${hm(ev.time_utc)} UTC · ${tehran(ev.time_utc)} تهران</span> ` +
+         `${esc(ev.title)}${ev.body ? "\n" + esc(ev.body) : ""}</div>`;
+}
+function renderLog() {
+  const f = FILTERS[$("logFilter").value]; const box = $("log");
+  const items = f ? S.logItems.filter((e) => f.includes(e.kind)) : S.logItems;
+  box.innerHTML = items.slice(-800).map(logLine).join("");
+  if ($("autoScroll").checked) box.scrollTop = box.scrollHeight;
+}
+$("logFilter").addEventListener("change", renderLog);
+async function pollEvents() {
+  let r; try { r = await api("/api/events?after=" + S.lastSeq); } catch (e) { return; }
+  if (r.last_seq < S.lastSeq) { S.lastSeq = 0; S.logItems = []; return; }  // server restarted
+  if (!r.events.length) { S.firstEvents = false; return; }
+  S.lastSeq = r.events[r.events.length - 1].seq;
+  S.logItems.push(...r.events); if (S.logItems.length > 3000) S.logItems = S.logItems.slice(-3000);
+  renderLog();
+  const changes = r.events.some((e) => ["order", "exit", "fill", "cancel", "stop", "start", "summary", "session"].includes(e.kind));
+  if (!S.firstEvents) {
+    for (const e of r.events.filter((x) => x.kind === "order" || x.kind === "stop")) {
+      beep();
+      if (S.notify && "Notification" in window && Notification.permission === "granted") {
+        try { new Notification(e.title, { body: e.body, tag: "alpha-" + e.seq }); } catch (err) { /* ignore */ }
+      }
+    }
+  }
+  S.firstEvents = false;
+  if (changes) loadSuggestions();
+}
+
+// ------------------------------------------------------------------ suggestions
+function vstatus(s) {
+  let t = VSTATUS[s.virtual_status] || s.virtual_status;
+  if (s.virtual_status === "open" && s.fill_price != null) t += ` از ${fmt(s.fill_price)}`;
+  if (s.exit_utc) t += ` در ${fmt(s.exit_price)} · ${money(s.virtual_pnl)} $`;
+  return `<span class="vstatus v-${esc(s.virtual_status)}">${t}</span>`;
+}
+function key(s) { return `${s.date}|${s.session_id}|${s.order_id}`; }
+function card(s) {
+  const k = key(s); const side = (s.side || "").toLowerCase(); const d = S.drafts[k] || {};
+  const entry = s.kind === "MARKET"
+    ? `بازار <span class="meta ltr">(Bid ${fmt(s.market_bid)} / Ask ${fmt(s.market_ask)})</span>`
+    : `<span class="ltr">${esc(s.kind)} ${fmt(s.entry_price)}</span>`;
+  const val = (f) => esc(d[f] != null ? d[f] : (s[f] != null ? s[f] : ""));
+  const saved = s.track_status ? `<span class="saved">ثبت‌شده: ${esc(TRACK[s.track_status] || s.track_status)}` +
+      `${s.actual_pnl_usd != null ? " · " + money(s.actual_pnl_usd) + " $" : ""} <span class="ltr">(${hm(s.track_updated_utc)} UTC)</span></span>` : "";
+  return `<div class="card ${side}" data-key="${esc(k)}">
+    <div class="top"><div><span class="side ltr">${esc(s.side ? s.side[0].toUpperCase() + s.side.slice(1).toLowerCase() : "")}</span>
+      <span class="meta">${both(s.placed_utc)}${s.mode === "replay" ? " · بازپخش" : ""}${s.phase === "warmup" ? " · گرم‌کردن" : ""}</span></div>
+      ${vstatus(s)}</div>
+    <div class="levels">
+      <div><span class="k">ورود</span><b>${entry}</b></div>
+      <div><span class="k">حد ضرر (SL)</span><b class="ltr">${fmt(s.sl)}</b></div>
+      <div><span class="k">حد سود (TP)</span><b class="ltr">${fmt(s.tp)}</b>${s.tp_note ? `<span class="meta"> ${esc(s.tp_note)}</span>` : ""}</div>
+      <div><span class="k">ریسک / سود در ۰٫۰۱ لات</span><b><span class="ltr">${fmt(s.risk_usd_001)} $</span> / <span class="ltr">${fmt(s.reward_usd_001)} $</span></b></div>
+    </div>
+    <div class="meta">استراتژی ${esc(s.strategy)} · بلوک <span class="ltr">${esc(s.block)}</span> · حجم <span class="ltr">${fmt(s.volume)}</span> لات ·
+      اعتبار تا ${both(s.expires_utc)} · شناسه <span class="ltr">${esc(s.order_id)}</span></div>
+    ${s.reason_fa ? `<div class="reason">دلیل: ${esc(s.reason_fa)}</div>` : ""}
+    <div class="track">
+      <button data-act="taken">وارد شدم</button> <button data-act="skipped">رد کردم</button>
+      <button data-act="form">ثبت جزئیات</button>${saved}
+      <form class="${S.openForms.has(k) ? "open" : ""}" onsubmit="return false">
+        <label>ورود واقعی<input type="number" step="0.01" data-f="actual_entry" value="${val("actual_entry")}"></label>
+        <label>SL واقعی<input type="number" step="0.01" data-f="actual_sl" value="${val("actual_sl")}"></label>
+        <label>TP واقعی<input type="number" step="0.01" data-f="actual_tp" value="${val("actual_tp")}"></label>
+        <label>خروج واقعی<input type="number" step="0.01" data-f="actual_exit" value="${val("actual_exit")}"></label>
+        <label>سود/زیان واقعی ($)<input type="number" step="0.01" data-f="actual_pnl_usd" value="${val("actual_pnl_usd")}"></label>
+        <label>یادداشت<input type="text" class="note" maxlength="500" data-f="note" value="${val("note")}"></label>
+        <button data-act="save" class="primary">ذخیره (وارد شدم)</button>
+        <button data-act="close">بستن</button>
+      </form>
+    </div></div>`;
+}
+function renderCards() {
+  const box = $("cards");
+  if (box.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return; // user is typing
+  box.innerHTML = S.rows.length ? S.rows.map(card).join("") : `<div class="empty">برای این روز پیشنهادی نیست.</div>`;
+  const taken = S.rows.filter((r) => r.track_status === "taken").length;
+  $("cardsInfo").textContent = `${S.rows.length} پیشنهاد، ${taken} ورود ثبت‌شده`;
+}
+async function loadSuggestions() {
+  const date = $("viewDate").value || todayUtc(); const mode = $("viewMode").value;
+  try { const r = await api(`/api/suggestions?date=${encodeURIComponent(date)}&mode=${mode}`);
+        S.rows = r.suggestions; renderCards(); }
+  catch (e) { showMsg(e.message); }
+}
+$("viewDate").addEventListener("change", () => { S.viewTouched = true; loadSuggestions(); });
+$("viewMode").addEventListener("change", () => { S.viewTouched = true; loadSuggestions(); });
+$("refreshBtn").addEventListener("click", loadSuggestions);
+$("cards").addEventListener("input", (ev) => {
+  const c = ev.target.closest(".card"); const f = ev.target.dataset.f; if (!c || !f) return;
+  (S.drafts[c.dataset.key] = S.drafts[c.dataset.key] || {})[f] = ev.target.value;
+});
+async function sendTrack(k, status) {
+  const s = S.rows.find((r) => key(r) === k); if (!s) return;
+  const body = { date: s.date, session_id: s.session_id, order_id: s.order_id, status };
+  const c = document.querySelector(`.card[data-key="${CSS.escape(k)}"]`);
+  if (c && status === "taken") {
+    for (const inp of c.querySelectorAll("input[data-f]")) {
+      const v = inp.value.trim(); if (v === "") continue; body[inp.dataset.f] = inp.dataset.f === "note" ? v : Number(v); }
+  }
+  try { await api("/api/track", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        delete S.drafts[k]; S.openForms.delete(k); if (document.activeElement) document.activeElement.blur();
+        showMsg("ثبت شد.", "ok"); await loadSuggestions(); }
+  catch (e) { showMsg("ثبت نشد:\n" + e.message); }
+}
+$("cards").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button"); const c = ev.target.closest(".card"); if (!b || !c) return;
+  const k = c.dataset.key; const act = b.dataset.act;
+  if (act === "form") { S.openForms.add(k); c.querySelector("form").classList.add("open"); }
+  else if (act === "close") { S.openForms.delete(k); c.querySelector("form").classList.remove("open"); }
+  else if (act === "taken" || act === "save") sendTrack(k, "taken");
+  else if (act === "skipped") sendTrack(k, "skipped");
+});
+
+// ------------------------------------------------------------------ summary
+function sumTable(rows, label) {
+  if (!rows.length) return `<div class="empty">داده‌ای نیست.</div>`;
+  const head = `<tr><th>${label}</th><th>پیشنهاد</th><th>وارد شدم</th><th>رد کردم</th><th>ثبت‌نشده</th>
+    <th>برد مجازی</th><th>باخت مجازی</th><th>درصد برد مجازی</th><th>خالص مجازی $</th><th>مجازیِ واردشده‌ها $</th>
+    <th>خالص واقعی $</th><th>اختلاف واقعی − مجازی $</th></tr>`;
+  const body = rows.map((r) => `<tr><td class="ltr">${esc(r.key === "total" ? "کل" : r.key)}</td><td>${r.suggestions}</td>
+    <td>${r.taken}</td><td>${r.skipped}</td><td>${r.untracked}</td><td>${r.virtual_wins}</td><td>${r.virtual_losses}</td>
+    <td>${r.win_rate == null ? "-" : (r.win_rate * 100).toFixed(1) + "٪"}</td><td>${money(r.virtual_net)}</td>
+    <td>${money(r.virtual_net_taken)}</td><td>${money(r.actual_net)}</td><td>${money(r.diff_actual_vs_virtual)}</td></tr>`).join("");
+  return `<table>${head}${body}</table>`;
+}
+async function loadSummary() {
+  const q = `from=${encodeURIComponent($("sumFrom").value)}&to=${encodeURIComponent($("sumTo").value)}`;
+  try { const r = await api("/api/summary?" + q);
+    $("sumTotal").innerHTML = sumTable([r.total], "بازه"); $("sumDays").innerHTML = sumTable(r.days, "روز");
+    $("sumWeeks").innerHTML = sumTable(r.weeks, "هفته"); }
+  catch (e) { showMsg(e.message); }
+}
+$("sumBtn").addEventListener("click", loadSummary);
+$("csvBtn").addEventListener("click", () => {
+  window.location.href = `/api/export.csv?from=${encodeURIComponent($("sumFrom").value)}&to=${encodeURIComponent($("sumTo").value)}`;
+});
+for (const b of document.querySelectorAll("nav button")) {
+  b.addEventListener("click", () => {
+    for (const x of document.querySelectorAll("nav button")) x.classList.toggle("active", x === b);
+    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t.id === "tab-" + b.dataset.tab);
+    if (b.dataset.tab === "summary") loadSummary();
+  });
+}
+
+// ------------------------------------------------------------------ boot
+(function boot() {
+  const today = todayUtc(); $("viewDate").value = today; $("replayDate").value = today; $("sumTo").value = today;
+  const d = new Date(); d.setUTCDate(d.getUTCDate() - 30); $("sumFrom").value = d.toISOString().slice(0, 10);
+  if ("Notification" in window && Notification.permission === "granted") { S.notify = true; $("notifyBtn").textContent = "اعلان مرورگر فعال است"; }
+  pollStatus().then(loadSuggestions); loadBlocks(); pollEvents();
+  setInterval(pollStatus, 3000); setInterval(pollEvents, 3000); setInterval(loadSuggestions, 20000);
+})();
+</script>
+</body>
+</html>

@@ -125,21 +125,11 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
     console = ConsoleNotifier(out=out)
     notifier = notifier or (console if args.no_toast else ToastNotifier(console=console))
     cache = OhlcvCache(settings.data_dir)
-    spec_entry = cache.read_spec(symbol)
-    symbol_spec = spec_entry[0] if spec_entry else None
-    now = pd.Timestamp.now(tz="UTC")
-    day = replay_day or now.date()
-    day_start, day_end = day_bounds(day)
-    started_at = day_start + from_offset if replay_day else now
-    session_id = (pd.Timestamp.now(tz="UTC").strftime("%H%M%S") if not replay_day
-                  else f"replay-{from_offset.components.hours:02d}{from_offset.components.minutes:02d}")
-    journal = Journal(Journal.dir_for(settings.data_dir, system.name, day, replay=replay_day is not None), session_id,
-                      fresh=replay_day is not None)
     try:
-        runner = LiveSystemRunner(system, preset=args.preset, symbol=symbol, inputs=loaded, day=day,
-                                  started_at=started_at, journal=journal, notifier=notifier, symbol_spec=symbol_spec,
-                                  replay=replay_day is not None,
-                                  start_mode="day" if args.from_day_start else "now")
+        runner, symbol_spec = build_live_runner(system, preset=args.preset, symbol=symbol, inputs=loaded,
+                                                settings=settings, notifier=notifier, replay_day=replay_day,
+                                                from_offset=from_offset,
+                                                start_mode="day" if args.from_day_start else "now")
     except LiveRefused as exc:
         print("اجرای لایو انجام نشد:", file=out)
         for message in exc.messages_fa:
@@ -149,21 +139,75 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
         print(f"هشدار: مشخصات نماد {symbol} در کش نیست؛ point=0.01 و digits=2 فرض شد.", file=out)
 
     if replay_day is not None:
-        return _replay(runner, system, cache, symbol, day, day_start, day_end, args.speed, out)
-    return _live(runner, system, settings, symbol, day, out, adapter)
+        return _replay(runner, system, cache, symbol, runner.day, args.speed, out)
+    return _live(runner, system, settings, symbol, runner.day, out, adapter)
+
+
+def build_live_runner(system: TradingSystem, *, preset: str, symbol: str, inputs: Any, settings: Settings,
+                      notifier: Notifier, replay_day: dt.date | None = None,
+                      from_offset: pd.Timedelta = pd.Timedelta(0), start_mode: str = "now",
+                      now: pd.Timestamp | None = None) -> tuple[LiveSystemRunner, Any]:
+    """The runner + journal of one session, exactly as the CLI builds it (shared with the signals UI).
+
+    Live: today's UTC day, started now, journal ``live/<day>/`` appended with session id ``HHMMSS``. Replay: the
+    given day from ``00:00 + from_offset``, fresh journal ``live/replay-<day>/``, session id ``replay-HHMM``.
+    Raises :class:`LiveRefused`. Returns ``(runner, symbol_spec or None)``."""
+    cache = OhlcvCache(settings.data_dir)
+    spec_entry = cache.read_spec(symbol)
+    symbol_spec = spec_entry[0] if spec_entry else None
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    day = replay_day or now.date()
+    day_start, _ = day_bounds(day)
+    started_at = day_start + from_offset if replay_day else now
+    session_id = (now.strftime("%H%M%S") if not replay_day
+                  else f"replay-{from_offset.components.hours:02d}{from_offset.components.minutes:02d}")
+    journal = Journal(Journal.dir_for(settings.data_dir, system.name, day, replay=replay_day is not None), session_id,
+                      fresh=replay_day is not None)
+    runner = LiveSystemRunner(system, preset=preset, symbol=symbol, inputs=inputs, day=day, started_at=started_at,
+                              journal=journal, notifier=notifier, symbol_spec=symbol_spec,
+                              replay=replay_day is not None, start_mode=start_mode)
+    return runner, symbol_spec
+
+
+def load_replay_frames(cache: OhlcvCache, system: TradingSystem, symbol: str, day: dt.date) -> Any:
+    """Cached bars of ``day`` for a replay; raises :class:`SystemRunError` (Persian) when absent."""
+    day_start, day_end = day_bounds(day)
+    frames = load_frames(cache, symbol, system.timeframes, day_start, day_end)
+    if frames[system.decision_timeframe].empty:
+        raise SystemRunError([f"داده {symbol} برای روز {day.isoformat()} در کش نیست (تعطیل یا کش به‌روز نیست)."])
+    return frames
+
+
+def connect_live_feed(settings: Settings, system: TradingSystem, symbol: str, day: dt.date,
+                      adapter: Any = None) -> tuple[Any, Any, Mt5Feed | None]:
+    """Attach to the logged-in MT5 terminal (read-only) and build the live feed.
+
+    Returns ``(adapter, status, feed)``; ``feed`` is None when the terminal is not connected (the caller reports
+    ``status`` and must still call ``adapter.shutdown()``)."""
+    from ..market_data import MarketDataService
+    from ..mt5_adapter import Mt5Adapter, Mt5Error
+
+    adapter = adapter or Mt5Adapter(settings)
+    status = adapter.connect()
+    if status.state != "connected":
+        return adapter, status, None
+    market = MarketDataService.create(settings, adapter, clock=adapter.clock)
+    try:
+        spec = adapter.symbol_spec(symbol)
+        market.cache.write_spec(spec, "mt5")
+    except Mt5Error as exc:
+        logger.warning("symbol spec %s unavailable: %s", symbol, exc)
+    return adapter, status, Mt5Feed(market, symbol, system.timeframes, system.decision_timeframe, day)
 
 
 def _replay(runner: LiveSystemRunner, system: TradingSystem, cache: OhlcvCache, symbol: str, day: dt.date,
-            day_start: pd.Timestamp, day_end: pd.Timestamp, speed: float, out: TextIO) -> int:
+            speed: float, out: TextIO) -> int:
     try:
-        frames = load_frames(cache, symbol, system.timeframes, day_start, day_end)
+        frames = load_replay_frames(cache, system, symbol, day)
     except SystemRunError as exc:
         print("بازپخش انجام نشد:", file=out)
         for message in exc.messages_fa:
             print(f"  - {message}", file=out)
-        return 1
-    if frames[system.decision_timeframe].empty:
-        print(f"داده {symbol} برای روز {day.isoformat()} در کش نیست (تعطیل یا کش به‌روز نیست).", file=out)
         return 1
     print(f"بازپخش {system.name} / {runner.preset} روی {symbol} روز {day.isoformat()} از "
           f"{runner.started_at:%H:%M} UTC (فقط پیشنهاد؛ بدون اتصال به MT5).", file=out)
@@ -182,24 +226,16 @@ def _replay(runner: LiveSystemRunner, system: TradingSystem, cache: OhlcvCache, 
 
 def _live(runner: LiveSystemRunner, system: TradingSystem, settings: Settings, symbol: str, day: dt.date,
           out: TextIO, adapter: Any) -> int:
-    from ..market_data import MarketDataService
-    from ..mt5_adapter import Mt5Adapter, Mt5Error
+    from ..mt5_adapter import Mt5Adapter
 
     adapter = adapter or Mt5Adapter(settings)
     try:
-        status = adapter.connect()
+        adapter, status, feed = connect_live_feed(settings, system, symbol, day, adapter)
         print(f"MT5: state={status.state} server={status.server} login={status.login_masked} ({status.message})",
               file=out)
-        if status.state != "connected":
+        if feed is None:
             print("اتصال به ترمینال MT5 برقرار نشد؛ ترمینال را باز و لاگین کنید و دوباره اجرا کنید.", file=out)
             return 2
-        market = MarketDataService.create(settings, adapter, clock=adapter.clock)
-        try:
-            spec = adapter.symbol_spec(symbol)
-            market.cache.write_spec(spec, "mt5")
-        except Mt5Error as exc:
-            logger.warning("symbol spec %s unavailable: %s", symbol, exc)
-        feed = Mt5Feed(market, symbol, system.timeframes, system.decision_timeframe, day)
         print(f"پیشنهاددهی لایو {system.name} / {runner.preset} روی {symbol} برای {day.isoformat()} شروع شد "
               "(فقط پیشنهاد؛ هیچ سفارشی ارسال نمی‌شود). توقف: Ctrl+C", file=out)
         try:
