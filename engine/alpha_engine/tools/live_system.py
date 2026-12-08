@@ -63,6 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--replay", default=None, metavar="YYYY-MM-DD", help="replay a cached UTC day (no MT5)")
     parser.add_argument("--from", dest="from_time", default="00:00", metavar="HH:MM",
                         help="replay only: simulated start time (UTC); earlier bars are the warm-up")
+    parser.add_argument("--from-day-start", action="store_true",
+                        help="count the whole UTC day from 00:00 (old behaviour); default: start fresh at the start time")
     parser.add_argument("--speed", type=float, default=0.0, help="replay only: seconds to wait per M15 bar (0 = none)")
     parser.add_argument("--no-toast", action="store_true", help="console + beep only")
     return parser
@@ -136,7 +138,8 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
     try:
         runner = LiveSystemRunner(system, preset=args.preset, symbol=symbol, inputs=loaded, day=day,
                                   started_at=started_at, journal=journal, notifier=notifier, symbol_spec=symbol_spec,
-                                  replay=replay_day is not None)
+                                  replay=replay_day is not None,
+                                  start_mode="day" if args.from_day_start else "now")
     except LiveRefused as exc:
         print("اجرای لایو انجام نشد:", file=out)
         for message in exc.messages_fa:

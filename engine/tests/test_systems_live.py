@@ -458,3 +458,29 @@ def test_cli_live_refuses_cleanly_when_mt5_is_not_connected(tmp_path, make_setti
                             "--input", f"blocks={blocks}", "--no-toast"], settings=settings, out=out,
                            notifier=Recorder(), adapter=DownAdapter())
     assert code == 2 and "اتصال به ترمینال MT5 برقرار نشد" in out.getvalue() and DownAdapter.shut
+
+
+# ------------------------------------------------------------------------------ fresh start ("now")
+
+@pytest.mark.parametrize("start", ["03:00", "09:07", "15:37"])
+def test_fresh_start_ignores_the_morning_and_equals_backtest_from_start(tmp_path, start: str) -> None:
+    frames = day_frames()
+    started = pd.Timestamp(f"{DAY} {start}", tz="UTC")
+    run_start = started.floor("15min")
+    expected = run_system_backtest(GUARD, "XAUUSD.x", run_start, DAY_END, inputs={"blocks": BLOCKS},
+                                   variant="V2-E", frames=frames)
+    inputs = load_inputs(GUARD, {"blocks": BLOCKS})
+    journal = Journal(Journal.dir_for(tmp_path, GUARD.name, DAY_DATE, replay=True), "t1", fresh=True)
+    rec = Recorder()
+    runner = LiveSystemRunner(GUARD, preset="V2-E", symbol="XAUUSD.x", inputs=inputs, day=DAY_DATE,
+                              started_at=started, journal=journal, notifier=rec, replay=True, start_mode="now")
+    run_replay(runner, ReplayFeed(frames, Timeframe.M15, DAY_DATE))
+    assert runner.session.trades == expected.trades
+    assert all(t.placed_at >= run_start for t in runner.session.trades)
+    start_alert = next(c for c in rec.calls if c[0] == "start")
+    assert "شروع تازه" in start_alert[2]
+
+
+def test_cli_default_is_fresh_start() -> None:
+    import inspect
+    assert 'start_mode="day" if args.from_day_start else "now"' in inspect.getsource(live_system)

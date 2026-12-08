@@ -421,7 +421,9 @@ class LiveSystemRunner:
 
     def __init__(self, system: TradingSystem, *, preset: str, symbol: str, inputs: Mapping[str, LoadedInput],
                  day: dt.date, started_at: pd.Timestamp, journal: Journal, notifier: Notifier,
-                 symbol_spec: SymbolSpec | None = None, replay: bool = False) -> None:
+                 symbol_spec: SymbolSpec | None = None, replay: bool = False, start_mode: str = "day") -> None:
+        if start_mode not in ("day", "now"):
+            raise ValueError(f"unknown start_mode {start_mode!r}")
         if preset not in system.live_presets:
             allowed = "، ".join(system.live_presets) or "هیچ"
             raise LiveRefused([f"نسخه «{preset}» برای لایو مجاز نیست؛ فقط پریست‌های لایو اجرا می‌شوند ({allowed})."])
@@ -447,7 +449,14 @@ class LiveSystemRunner:
             raise LiveRefused(problems)
         self.costs = system.default_costs(params, symbol_spec)
         self.digits = self.costs.digits
-        self.run = RunSpec(symbol=symbol, start=self.day_start, end=self.day_end, variant=preset, costs=self.costs)
+        # start_mode "day": the session is the whole UTC day (warm-up replays 00:00 -> start; equals the backtest of
+        # the day). start_mode "now" (user decision 2026-12-08, the CLI default): the session starts at the start
+        # time rounded down to the decision timeframe -- trades, losses and the daily guard before the user pressed
+        # start do not count; it equals a backtest from that time to the end of the day.
+        self.start_mode = start_mode
+        run_start = self.day_start if start_mode == "day" else max(
+            self.day_start, floor_to(self.started_at, system.decision_timeframe))
+        self.run = RunSpec(symbol=symbol, start=run_start, end=self.day_end, variant=preset, costs=self.costs)
         self.session = SystemSession(system, params, self.inputs, self.run)
         self.until: pd.Timestamp | None = None
         self.warmed_up = False
@@ -480,7 +489,7 @@ class LiveSystemRunner:
             raise LiveRefused(problems)
         self.journal.write_session(self.session_info())
         cut = min(floor_to(self.started_at, self.system.decision_timeframe), snapshot.until)
-        processed = self.session.sync(snapshot.frames, cut) if cut > self.day_start else 0
+        processed = self.session.sync(snapshot.frames, cut) if cut > self.run.start else 0
         self.until = cut
         self._drain("warmup", snapshot)
         self.warmed_up = True
@@ -490,8 +499,9 @@ class LiveSystemRunner:
         pending, positions = self.session.pending_views(), self.session.position_views()
         lines = [f"سیستم {self.system.title_fa} — {self.system.variant_titles_fa.get(self.preset, self.preset)}",
                  f"نماد {self.symbol}، روز {self.day.isoformat()} (UTC)، شروع {self.started_at:%H:%M} UTC",
-                 f"گرم‌کردن تا {cut:%H:%M} UTC: {len(self.session.trades)} معامله مجازی بسته‌شده، "
-                 f"{len(pending)} سفارش فعال، {len(positions)} پوزیشن مجازی باز."]
+                 (f"گرم‌کردن تا {cut:%H:%M} UTC: {len(self.session.trades)} معامله مجازی بسته‌شده، "
+                  f"{len(pending)} سفارش فعال، {len(positions)} پوزیشن مجازی باز." if self.start_mode == "day" else
+                  f"شروع تازه از {self.run.start:%H:%M} UTC: معاملات و ضررهای پیش از شروع حساب نمی‌شوند.")]
         for o in pending:
             price = "بازار" if o.kind == "MARKET" else _fmt_price(o.price, self.digits)
             lines.append(f"سفارش فعال: {o.tag} {o.side.capitalize()} {o.kind} در {price} روی بلوک {o.ref} "
