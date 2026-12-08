@@ -1,0 +1,307 @@
+"""FastAPI app of the local signals UI (127.0.0.1 only; signal-only: no endpoint can place, modify or check an order).
+
+Endpoints (JSON unless noted):
+
+* ``GET /`` -- the single offline page (``static/index.html``: HTML + CSS + vanilla JS, no CDN);
+* ``GET /api/status`` -- session state, MT5 state (masked login only), daily stop, virtual P&L today, next check;
+* ``POST /api/blocks`` -- upload a blocks CSV (``multipart/form-data`` field ``file``, or the raw body with
+  ``?filename=``); validated by the system's input loader, saved to ``data/systems/price_blocks/blocks/``;
+  ``GET /api/blocks`` -- saved files with their day coverage;
+* ``POST /api/session/start`` / ``POST /api/session/stop`` -- one session at a time (409 when busy);
+* ``GET /api/events?after=<seq>`` -- new alerts and console lines;
+* ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
+* ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
+* ``GET /api/summary?from=&to=`` -- per day / per ISO week, virtual vs actual;
+* ``GET /api/export.csv?from=&to=`` -- one CSV joining suggestions, outcome and tracking.
+
+POST requests that carry a browser ``Origin`` other than this local host are refused (403), so a web page open in
+the same browser cannot start/stop sessions or write tracking rows behind the user's back.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import email.parser
+import email.policy
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
+
+from ..config import Settings, get_settings
+from ..logging_setup import get_logger, is_dev_mode
+from . import store
+from .worker import SessionManager, StartRefused, today_utc
+
+logger = get_logger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+MAX_UPLOAD = 5 * 1024 * 1024
+
+
+# ------------------------------------------------------------------------------------------------ models
+
+class StartRequest(BaseModel):
+    preset: str
+    blocks_file: str
+    mode: Literal["live", "replay"] = "live"
+    replay_date: str | None = None
+    from_: str | None = Field(default=None, alias="from")
+    symbol: str | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class TrackRequest(BaseModel):
+    date: str
+    session_id: str
+    order_id: str
+    status: Literal["taken", "skipped", "pending"]
+    actual_entry: float | None = None
+    actual_sl: float | None = None
+    actual_tp: float | None = None
+    actual_exit: float | None = None
+    actual_pnl_usd: float | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class Mt5State(BaseModel):
+    state: str
+    login_masked: str | None = None
+
+
+class StatusResponse(BaseModel):
+    running: bool
+    system: str
+    signal_only: bool
+    live_presets: list[str]
+    preset_titles_fa: dict[str, str]
+    default_symbol: str
+    now_utc: str
+    mt5: Mt5State
+    last_seq: int
+    mode: str | None = None
+    preset: str | None = None
+    preset_title_fa: str | None = None
+    symbol: str | None = None
+    day: str | None = None
+    blocks_file: str | None = None
+    session_id: str | None = None
+    started_at_utc: str | None = None
+    ended_at_utc: str | None = None
+    ended_reason: str | None = None
+    message_fa: str | None = None
+    last_poll_utc: str | None = None
+    next_check_utc: str | None = None
+    last_error: str | None = None
+    polls: int = 0
+    daily_stop: bool = False
+    daily_stop_days: list[str] = []
+    virtual_pnl_today: float = 0.0
+    suggestions_today: int = 0
+    processed_until_utc: str | None = None
+
+
+class BlocksUploadResponse(BaseModel):
+    ok: bool
+    name: str
+    replaced: bool
+    blocks_total: int
+    blocks_today: int
+    days: list[str]
+    messages_fa: list[str]
+
+
+class BlocksFile(BaseModel):
+    name: str
+    size: int
+    modified_utc: str
+    ok: bool
+    blocks_total: int
+    blocks_today: int
+    days: list[str]
+    first_day: str | None = None
+    last_day: str | None = None
+    messages_fa: list[str]
+
+
+class EventsResponse(BaseModel):
+    last_seq: int
+    events: list[dict[str, Any]]
+
+
+class SuggestionsResponse(BaseModel):
+    date: str
+    mode: str
+    suggestions: list[dict[str, Any]]
+
+
+class TrackResponse(BaseModel):
+    ok: bool
+    replaced: bool
+    row: dict[str, Any]
+
+
+class SummaryResponse(BaseModel):
+    from_: str = Field(alias="from")
+    to: str
+    days: list[dict[str, Any]]
+    weeks: list[dict[str, Any]]
+    total: dict[str, Any]
+
+    model_config = {"populate_by_name": True}
+
+
+# ----------------------------------------------------------------------------------------------- helpers
+
+def _bad(messages: list[str], code: int = 400) -> HTTPException:
+    return HTTPException(status_code=code, detail={"messages_fa": messages})
+
+
+def _origin_ok(request: Request) -> bool:
+    origin = request.headers.get("origin")
+    if not origin or origin == "null":
+        return origin is None
+    host = urlsplit(origin).hostname or ""
+    return host in LOCAL_HOSTS
+
+
+def _parse_multipart(content_type: str, body: bytes) -> tuple[str | None, bytes] | None:
+    """The first file part of a ``multipart/form-data`` body (stdlib only: no python-multipart needed)."""
+    head = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+    msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(head + body)
+    if not msg.is_multipart():
+        return None
+    for part in msg.iter_parts():
+        if part.get_param("name", header="content-disposition") in ("file", "blocks") or part.get_filename():
+            payload = part.get_payload(decode=True)
+            return part.get_filename(), payload if isinstance(payload, bytes) else b""
+    return None
+
+
+def _range(from_: str | None, to: str | None) -> tuple[dt.date, dt.date]:
+    end = store.parse_day(to, default=today_utc())
+    start = store.parse_day(from_, default=end - dt.timedelta(days=30))
+    return start, end
+
+
+# ------------------------------------------------------------------------------------------------- app
+
+def create_app(settings: Settings | None = None, manager: SessionManager | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    mgr = manager or SessionManager(settings)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        mgr.stop(timeout=10.0)
+
+    app = FastAPI(title="Alpha Trader — signals UI", version="1.0", lifespan=lifespan, docs_url=None,
+                  redoc_url=None, openapi_url="/api/openapi.json")
+    app.state.manager = mgr
+    data_dir = Path(settings.data_dir)
+    system = mgr.system
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next: Any) -> Response:
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not _origin_ok(request):
+            return JSONResponse({"detail": {"messages_fa": ["درخواست از مبدأ غیرمحلی پذیرفته نمی‌شود."]}},
+                                status_code=403)
+        response = await call_next(request)
+        if is_dev_mode() and request.url.path.startswith("/api/") and request.url.path != "/api/events":
+            logger.debug("signals ui %s %s -> %s", request.method, request.url.path, response.status_code)
+        return response
+
+    @app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/status", response_model=StatusResponse)
+    def status() -> dict[str, Any]:
+        return mgr.status()
+
+    @app.post("/api/blocks", response_model=BlocksUploadResponse)
+    async def upload_blocks(request: Request, filename: str | None = Query(default=None)) -> dict[str, Any]:
+        body = await request.body()
+        if len(body) > MAX_UPLOAD + 64 * 1024:
+            raise _bad(["فایل بلوک‌ها بزرگ‌تر از ۵ مگابایت است."], 413)
+        ctype = request.headers.get("content-type", "")
+        name, data = filename, body
+        if ctype.startswith("multipart/form-data"):
+            part = _parse_multipart(ctype, body)
+            if part is None:
+                raise _bad(["فایلی در درخواست نیست (فیلد file)."])
+            name, data = part[0] or filename, part[1]
+        try:
+            return store.save_blocks(data_dir, system, data, name, today_utc())
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+
+    @app.get("/api/blocks", response_model=list[BlocksFile])
+    def blocks() -> list[dict[str, Any]]:
+        return store.list_blocks(data_dir, system, today_utc())
+
+    @app.post("/api/session/start", response_model=StatusResponse)
+    def start(req: StartRequest) -> dict[str, Any]:
+        try:
+            return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
+                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol)
+        except StartRefused as exc:
+            raise _bad(exc.messages_fa, exc.status_code) from None
+
+    @app.post("/api/session/stop", response_model=StatusResponse)
+    def stop() -> dict[str, Any]:
+        return mgr.stop()
+
+    @app.get("/api/events", response_model=EventsResponse)
+    def events(after: int = Query(default=0, ge=0)) -> dict[str, Any]:
+        return {"last_seq": mgr.log.last_seq, "events": mgr.log.since(after)}
+
+    @app.get("/api/suggestions", response_model=SuggestionsResponse)
+    def suggestions(date: str | None = None, mode: Literal["live", "replay"] = "live") -> dict[str, Any]:
+        try:
+            day = store.parse_day(date, default=today_utc())
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        rows = store.day_suggestions(data_dir, system.name, day, replay=mode == "replay")
+        return {"date": day.isoformat(), "mode": mode, "suggestions": rows}
+
+    @app.post("/api/track", response_model=TrackResponse)
+    def track(req: TrackRequest) -> dict[str, Any]:
+        try:
+            row = store.upsert_tracking(data_dir, system.name, req.model_dump())
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        replaced = bool(row.pop("replaced"))
+        return {"ok": True, "replaced": replaced, "row": row}
+
+    @app.get("/api/summary", response_model=SummaryResponse, response_model_by_alias=True)
+    def summary(from_: str | None = Query(default=None, alias="from"), to: str | None = None) -> dict[str, Any]:
+        try:
+            start, end = _range(from_, to)
+            return store.summary(data_dir, system.name, start, end)
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+
+    @app.get("/api/export.csv")
+    def export(from_: str | None = Query(default=None, alias="from"), to: str | None = None) -> Response:
+        try:
+            start, end = _range(from_, to)
+            data = store.export_csv(data_dir, system.name, start, end)
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        name = f"price_blocks_signals_{start.isoformat()}_{end.isoformat()}.csv"
+        return Response(data, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    return app
+
+
+__all__ = ["BlocksUploadResponse", "StartRequest", "StatusResponse", "TrackRequest", "create_app"]

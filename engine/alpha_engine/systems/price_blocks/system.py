@@ -24,6 +24,14 @@ Per block (merged blocks of one validity window, see :mod:`.inputs`):
 Variants (one change each vs Base, F = B + C + E): A take-profit at +``manual_tp_distance`` (exit reason
 MANUAL), B one S1 trade per block, C trend filter, D structural take-profit, E daily loss cap.
 
+Session filter (version 3, param ``session_filter``, default ``all`` = no filter): NEW S1/S2 orders are only issued
+when the decision bar's CLOSE time of day (UTC) is allowed -- ``asia``: 00:00 <= close < 07:00, ``no_ny``: NOT
+12:00 <= close < 21:00. Working orders and open positions are handled exactly as without the filter (they are not
+cancelled when the session ends); a refused bar is counted in ``skipped_orders["session_filter"]``.
+
+Live presets (:attr:`TradingSystem.live_presets`): only ``XAU-Blocks-Live1`` may be run by the live suggestion
+runner (:mod:`alpha_engine.systems.live`). Its params are ONE dict entry in :data:`VARIANTS`.
+
 Worked example (Base, block 3800/3799, near 1.00): M15 closes 3803.20 -> side above, buy limit 3800.00 armed
 and working. An M1 bar with low 3800.80 activates it (0.80 < 1.00); a later M1 low 3799.90 fills at 3800.00,
 SL 3793.00, TP 3807.00. TP hit later -> gross 7.00, spread 0.30, commission 0.04 -> net 6.66. The block is
@@ -66,6 +74,29 @@ CANCEL_BREAKOUT = "breakout"
 CANCEL_TREND = "trend_filter"
 CANCEL_DAILY_LOSS = "daily_loss_limit"
 
+# Session filter (v3): window of the decision-bar CLOSE time of day (UTC, minutes, half-open [lo, hi)).
+SESSION_FILTERS = ("all", "asia", "no_ny")
+SESSION_ASIA = (0, 7 * 60)  # new orders ONLY when the close is in 00:00 <= t < 07:00
+SESSION_NY = (12 * 60, 21 * 60)  # no_ny: NO new orders when the close is in 12:00 <= t < 21:00
+SKIP_SESSION = "session_filter"
+
+
+def session_allows(session_filter: str, close_time: pd.Timestamp) -> bool:
+    """May a NEW order be issued at a decision bar that closed at ``close_time`` (UTC)?
+
+    Worked example: the 06:45-07:00 bar closes at 07:00 -> asia: 420 is not < 420 -> refused; the 06:30-06:45 bar
+    (close 06:45 = 405) -> allowed. no_ny: close 12:00 (720) -> refused, close 21:00 (1260) -> allowed again.
+    """
+    if session_filter == "all":
+        return True
+    minute = close_time.hour * 60 + close_time.minute
+    if session_filter == "asia":
+        return SESSION_ASIA[0] <= minute < SESSION_ASIA[1]
+    if session_filter == "no_ny":
+        return not (SESSION_NY[0] <= minute < SESSION_NY[1])
+    raise ValueError(f"unknown session_filter {session_filter!r}")
+
+
 SCHEMA = ParamSchema([
     ParamSpec(name="lot", type="float", default=0.01, min=0.01, max=100.0, step=0.01, label_fa="حجم (لات)"),
     ParamSpec(name="pip_size", type="float", default=0.10, min=0.0001, max=100.0, label_fa="اندازه پیپ (دلار)"),
@@ -105,8 +136,16 @@ SCHEMA = ParamSchema([
     ParamSpec(name="rr", type="float", default=2.0, min=0.1, max=100.0, label_fa="نسبت سود به ریسک (R)"),
     ParamSpec(name="s1_enabled", type="bool", default=True, label_fa="استراتژی ۱ فعال"),
     ParamSpec(name="s2_enabled", type="bool", default=True, label_fa="استراتژی ۲ فعال"),
+    # --- v3: session filter on NEW orders (decision-bar close time, UTC)
+    ParamSpec(name="session_filter", type="choice", default="all", choices=SESSION_FILTERS,
+              label_fa="فیلتر سشن برای سفارش جدید",
+              description_fa="all = همه ساعت‌ها؛ asia = فقط close کندل تصمیم در ۰۰:۰۰ تا ۰۷:۰۰ UTC؛ "
+                             "no_ny = بدون سفارش جدید وقتی close در ۱۲:۰۰ تا ۲۱:۰۰ UTC است"),
     *ACCOUNT_PARAM_SPECS,
 ])
+
+LIVE_PRESET_1 = "XAU-Blocks-Live1"
+LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1,)
 
 VARIANTS: dict[str, dict[str, Any]] = {
     "Base": {},
@@ -123,6 +162,12 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "V2-S2only": {"entry_mode": "confirm", "s1_enabled": False},
     "V2-E": {"entry_mode": "confirm", "daily_loss_limit": True},
     "V2-U": {"entry_mode": "confirm", "daily_loss_stop_pct": 3.0, "daily_profit_stop_pct": 6.0},
+    # Live preset 1 = best all-session, non-sharp combination of optimize run 20261208T154637Z_122d7f99
+    # (user 2026-12-08: must work at any hour, so no session filter): S1 only, confirmation close >= $0.5 beyond
+    # the edge, SL $2.5 beyond the far edge, TP 1.5R, daily guard 2 consecutive / 3 losses.
+    LIVE_PRESET_1: {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
+                    "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
+                    "max_daily_losses": 3},
 }
 
 VARIANT_TITLES_FA = {
@@ -140,12 +185,13 @@ VARIANT_TITLES_FA = {
     "V2-S2only": "V2 فقط پولبک (S2)",
     "V2-E": "V2 + سقف ضرر روزانه E",
     "V2-U": "V2 + توقف روزانه کاربر ‎-۳٪/+۶٪",
+    LIVE_PRESET_1: "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 2
+    version: ClassVar[int] = 3
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -162,6 +208,7 @@ class PriceBlocksSystem(TradingSystem):
     )
     variants: ClassVar[Mapping[str, Mapping[str, Any]]] = VARIANTS
     variant_titles_fa: ClassVar[Mapping[str, str]] = VARIANT_TITLES_FA
+    live_presets: ClassVar[tuple[str, ...]] = LIVE_PRESETS
 
     # ------------------------------------------------------------------------------------- inputs
     def load_input(self, name: str, data: bytes, source: str) -> Any:
@@ -212,6 +259,21 @@ class PriceBlocksSystem(TradingSystem):
                     f"{p_lo:.2f} و {p_hi:.2f} بوده است (فاصله بیش از {tol:g} دلار). احتمالا فایل بلوک‌ها یا داده "
                     f"قیمت مربوط به نماد یا دوره دیگری است؛ اجرا متوقف شد.")
         return errors
+
+    def live_readiness(self, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput], start: pd.Timestamp,
+                       end: pd.Timestamp) -> list[str]:
+        """Live needs at least one block that is still valid somewhere in ``[start, end)``."""
+        blocks = _block_set(inputs)
+        valid = [b for b in blocks.blocks if b.valid_from < end and b.expires_at > start]
+        if is_dev_mode():
+            logger.debug("live readiness %s..%s: %d of %d merged block(s) valid", start, end, len(valid),
+                         len(blocks.blocks))
+        if valid:
+            return []
+        days = sorted({b.day for b in blocks.blocks})
+        span = f"{days[0]} تا {days[-1]}" if days else "-"
+        return [f"در فایل بلوک‌ها هیچ بلوکی برای {start:%Y-%m-%d} (از {start:%H:%M} UTC تا پایان روز) معتبر نیست "
+                f"(بلوک‌های فایل برای {span} هستند). اول فایل بلوک‌های امروز را بدهید؛ اجرای لایو انجام نشد."]
 
     def assumptions_fa(self, params: Mapping[str, Any]) -> list[str]:
         sl = float(params["sl_pips"]) * float(params["pip_size"])
@@ -267,6 +329,12 @@ class PriceBlocksSystem(TradingSystem):
                 f"{float(params['min_risk']):.2f} یا بیشتر از {float(params['max_risk']):.2f} دلار باشد سیگنال رد می‌شود؛ "
                 "در لحظه ورود دوباره بررسی نمی‌شود. سیگنال ردشده فرصت S2 را مصرف نمی‌کند. اگر ورود (با گپ) آن طرف حد ضرر "
                 "باشد، معامله در همان قیمت ورود بسته می‌شود (SL). حد سود ساختاری (D) در V2 به کار نمی‌رود.")
+        if params.get("session_filter", "all") == "asia":
+            out.append("فیلتر سشن asia: سفارش جدید فقط وقتی صادر می‌شود که close کندل تصمیم M15 بین ۰۰:۰۰ و پیش از "
+                       "۰۷:۰۰ UTC باشد؛ سفارش‌های در انتظار و پوزیشن‌های باز مثل قبل ادامه می‌یابند.")
+        elif params.get("session_filter", "all") == "no_ny":
+            out.append("فیلتر سشن no_ny: وقتی close کندل تصمیم M15 بین ۱۲:۰۰ و پیش از ۲۱:۰۰ UTC است سفارش جدیدی صادر "
+                       "نمی‌شود؛ سفارش‌های در انتظار و پوزیشن‌های باز مثل قبل ادامه می‌یابند.")
         if not params["s1_enabled"]:
             out.append("استراتژی ۱ در این نسخه خاموش است.")
         if not params["s2_enabled"]:
@@ -362,6 +430,7 @@ class PriceBlocksSystem(TradingSystem):
                     bs.pending_order, bs.pending_tag = None, None  # cleared now; the event confirms it
 
         halted = p["daily_loss_limit"] and bar_open.date() in state.halted_days
+        in_session = session_allows(str(p.get("session_filter", "all")), now)
         confirm = p["entry_mode"] == "confirm"
         confirm_distance = float(p["confirm_distance"])
         cancelled = {a.order_id for a in actions if isinstance(a, CancelOrder)}
@@ -395,10 +464,16 @@ class PriceBlocksSystem(TradingSystem):
                     up = bs.broken_dir == "up"
                     if b.block_id in broke_now or not _confirmed(b, up, ctx.bar, confirm_distance):
                         continue  # S2' needs a LATER bar that touches the broken edge and closes beyond it
+                    if not in_session:
+                        _session_skip(state, now, b.block_id, "S2")
+                        continue  # the confirmation is not acted on; a later confirmation in session may be
                     order = self._make_market(state, bs, "S2", up, close, now, ctx.balance)
                     if order is None:
                         continue
                 else:
+                    if not in_session:
+                        _session_skip(state, now, b.block_id, "S2")
+                        continue  # the pullback limit waits for the session (the breakout stays registered)
                     order = self._make_order(state, bs, "S2", bs.broken_dir, close, now, ctx.balance)
                     if order is None:
                         continue
@@ -421,8 +496,14 @@ class PriceBlocksSystem(TradingSystem):
                 if confirm:
                     if not _confirmed(b, direction == "up", ctx.bar, confirm_distance):
                         continue
+                    if not in_session:
+                        _session_skip(state, now, b.block_id, "S1")
+                        continue
                     order = self._make_market(state, bs, "S1", direction == "up", close, now, ctx.balance)
                 else:
+                    if not in_session:
+                        _session_skip(state, now, b.block_id, "S1")
+                        continue
                     order = self._make_order(state, bs, "S1", direction, close, now, ctx.balance)
                 if order is None or order == "reject":
                     continue
@@ -576,6 +657,13 @@ class PriceBlocksSystem(TradingSystem):
         return []
 
 
+def _session_skip(state: PriceBlocksState, now: pd.Timestamp, block_id: str, tag: str) -> None:
+    state.skip(SKIP_SESSION)
+    if is_dev_mode():
+        logger.debug("[%s] %s %s on %s not issued: outside session %s", state.variant, now, tag, block_id,
+                     state.params.get("session_filter"))
+
+
 def _confirmed(block: PriceBlock, buy: bool, bar: Mapping[str, Any], distance: float) -> bool:
     """Rejection bar: buy = low touched ``upper`` and close >= upper + distance; sell mirrored on ``lower``."""
     if buy:
@@ -629,4 +717,5 @@ def _block_set(inputs: Mapping[str, LoadedInput]) -> BlockSet:
     return value
 
 
-__all__ = ["PriceBlocksSystem", "SCHEMA", "VARIANTS", "VARIANT_TITLES_FA"]
+__all__ = ["LIVE_PRESETS", "LIVE_PRESET_1", "PriceBlocksSystem", "SCHEMA", "SESSION_FILTERS", "VARIANTS",
+           "VARIANT_TITLES_FA", "session_allows"]

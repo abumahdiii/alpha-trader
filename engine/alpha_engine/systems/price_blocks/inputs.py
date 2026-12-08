@@ -23,6 +23,7 @@ import csv
 import io
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import groupby
 
 import pandas as pd
@@ -56,9 +57,11 @@ class PriceBlock:
     importance: str
     source_ids: tuple[str, ...]
 
-    @property
+    @cached_property
     def expires_at(self) -> pd.Timestamp:
-        """First instant the block is no longer valid (``valid_to`` is inclusive at minute resolution)."""
+        """First instant the block is no longer valid (``valid_to`` is inclusive at minute resolution).
+
+        Cached (the block is immutable): it is read for every block at every decision bar."""
         step = pd.Timedelta(minutes=1) if self.valid_to.second == 0 else pd.Timedelta(seconds=1)
         return self.valid_to + step
 

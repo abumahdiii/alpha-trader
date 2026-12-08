@@ -167,6 +167,10 @@ class SystemSession:
         self._last_bar: tuple[int, float] | None = None  # (open ns, close) of the last processed fill bar
         self.trades: list[TradeRecord] = []
         self.events: list[Event] = []
+        # Every order that became WORKING, in order, with its placement time (refused/instantly expired orders are
+        # not here; they produce a Cancelled/Expired event). The live runner reads it to report each suggestion
+        # exactly once, even when one catch-up sync places and fills an order. Pure record: no effect on trading.
+        self.placed_log: list[tuple[PlaceOrder, pd.Timestamp]] = []
         self.orders_placed = 0
         self.account = AccountConfig.from_params(self.params)
         self.balance = self.account.initial_balance
@@ -299,6 +303,7 @@ class SystemSession:
                     continue
                 self._orders[action.order_id] = _WorkingOrder(order=action, placed_ns=at_ns,
                                                               live_from_ns=live_from_ns, activated_ns=None)
+                self.placed_log.append((action, _ts(at_ns)))
                 if self._dev:
                     logger.debug("order placed %s %s %s %s @ %s sl=%s/%s tp=%s/%s activate_within=%s expires=%s "
                                  "tag=%s ref=%s: %s", action.order_id, action.kind, action.side, action.volume,

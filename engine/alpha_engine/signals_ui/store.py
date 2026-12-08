@@ -1,0 +1,463 @@
+"""File storage of the signals UI: saved block files, the live journal read-back, the user's tracking, summaries.
+
+Everything lives under ``<data>/systems/<system>/``:
+
+* ``blocks/<name>.csv`` -- uploaded block files (validated with the system's own input loader before saving);
+* ``live/<YYYY-MM-DD>/suggestions.csv`` + ``events.csv`` -- written by :class:`~alpha_engine.systems.live.Journal`
+  (read-only here); replays are in ``live/replay-<YYYY-MM-DD>/``;
+* ``live/tracking.csv`` -- what the user did with each suggestion (taken / skipped / pending + actual prices),
+  upserted by ``(date, session_id, order_id)``; every write goes to a temp file first and then replaces the file,
+  so a crash can never leave a half-written tracking file.
+
+Virtual outcome of a suggestion = the journal events of the same ``(session_id, order_id)``: ``fill`` -> open,
+``exit`` -> TP / SL / closed with its net P&L, ``cancel`` / ``expire`` -> withdrawn; nothing yet -> pending.
+
+Risk and reward at 0.01 lot (gross, before costs): ``|ref - SL| x contract_size x 0.01`` and
+``|TP - ref| x contract_size x 0.01``, where ``ref`` is the Limit price, or for a MARKET entry the reference
+price the SL/TP were computed from (the bid at the alert). Example: Buy MARKET, bid 3801.60, SL 3797.50,
+TP 3807.75, contract 100 oz -> risk 4.10 x 100 x 0.01 = 4.10 USD, reward 6.15 x 100 x 0.01 = 6.15 USD.
+
+Summary math (per day and per ISO week), worked example -- one day, three suggestions:
+A exits at TP net +9.66, B at SL net -6.34, C is cancelled; the user took A (actual +8.50) and B (actual -7.00)
+and skipped C. Then: suggestions 3, taken 2, skipped 1, virtual wins 1, losses 1 (a closed trade with net <= 0
+is a loss), virtual net +3.32, win rate 1 / 2 = 50 %, actual net +1.50, virtual net of the TAKEN ones +3.32,
+difference actual - virtual(taken) = -1.82.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import math
+import os
+import re
+import tempfile
+import threading
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from ..logging_setup import get_logger, is_dev_mode
+from ..systems.base import TradingSystem
+
+logger = get_logger(__name__)
+
+TEHRAN_OFFSET = pd.Timedelta(hours=3, minutes=30)  # Iran Standard Time, no DST since 2022
+TRACK_STATUSES = ("taken", "skipped", "pending")
+TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
+                 "actual_exit", "actual_pnl_usd", "note", "updated_utc")
+TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd")
+EXPORT_COLUMNS = ("date", "mode", "session_id", "order_id", "phase", "placed_utc", "placed_tehran", "preset",
+                  "params_hash", "strategy", "block", "side", "kind", "entry_price", "market_bid", "market_ask",
+                  "ref_price", "ref_source", "sl", "tp", "tp_note", "volume", "expires_utc", "reason_fa",
+                  "risk_usd_001", "reward_usd_001", "virtual_status", "fill_utc", "fill_price", "exit_utc",
+                  "exit_price", "exit_reason", "virtual_pnl", "cancel_reason", "track_status", "actual_entry",
+                  "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "note", "track_updated_utc")
+DEFAULT_CONTRACT_SIZE = 100.0
+MAX_NOTE = 500
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._\-]+")
+_track_lock = threading.Lock()
+
+
+class StoreError(ValueError):
+    """A request the store refuses; ``messages_fa`` are shown as-is."""
+
+    def __init__(self, messages_fa: Sequence[str]) -> None:
+        self.messages_fa = list(messages_fa)
+        super().__init__("\n".join(self.messages_fa))
+
+
+# ------------------------------------------------------------------------------------------------ helpers
+
+def system_dir(data_dir: Path, system: str) -> Path:
+    return Path(data_dir) / "systems" / system
+
+
+def blocks_dir(data_dir: Path, system: str) -> Path:
+    return system_dir(data_dir, system) / "blocks"
+
+
+def live_dir(data_dir: Path, system: str) -> Path:
+    return system_dir(data_dir, system) / "live"
+
+
+def tracking_path(data_dir: Path, system: str) -> Path:
+    return live_dir(data_dir, system) / "tracking.csv"
+
+
+def tehran(ts: Any) -> str:
+    """``2026-12-08T10:30:00Z`` -> ``14:00`` (UTC+3:30); ``""`` for an empty value."""
+    if ts in (None, ""):
+        return ""
+    t = pd.Timestamp(ts)
+    t = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    return (t + TEHRAN_OFFSET).strftime("%H:%M")
+
+
+def _num(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _read_csv(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        return [dict(r) for r in csv.DictReader(fh)]
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _csv_bytes(columns: Sequence[str], rows: Iterable[Mapping[str, Any]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(columns), extrasaction="ignore", lineterminator="\r\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({c: ("" if row.get(c) is None else row.get(c)) for c in columns})
+    return ("﻿" + buf.getvalue()).encode("utf-8")
+
+
+def parse_day(text: str | None, *, default: dt.date | None = None) -> dt.date:
+    if not text:
+        if default is None:
+            raise StoreError(["تاریخ داده نشده است."])
+        return default
+    try:
+        return dt.date.fromisoformat(text)
+    except ValueError:
+        raise StoreError([f"تاریخ «{text}» باید به شکل YYYY-MM-DD باشد."]) from None
+
+
+# ------------------------------------------------------------------------------------------------- blocks
+
+def safe_blocks_name(original: str | None, today: dt.date) -> str:
+    """Base name only, ``[A-Za-z0-9._-]``, ``.csv``; otherwise ``blocks_<date>.csv``."""
+    base = Path((original or "").replace("\\", "/")).name
+    stem = _SAFE_NAME.sub("_", Path(base).stem).strip("._-")
+    if not stem:
+        return f"blocks_{today.isoformat()}.csv"
+    return f"{stem[:80]}.csv"
+
+
+def describe_blocks(system: TradingSystem, data: bytes, source: str, day: dt.date) -> dict[str, Any]:
+    """Validate ``data`` with the system's own input loader; Persian messages, counts and day coverage."""
+    try:
+        block_set = system.load_input("blocks", data, source)
+    except ValueError as exc:
+        return {"ok": False, "messages_fa": [str(exc)], "blocks_total": 0, "blocks_today": 0, "days": []}
+    blocks = list(block_set.blocks)
+    start = pd.Timestamp(day.isoformat(), tz="UTC")
+    end = start + pd.Timedelta(days=1)
+    today = [b for b in blocks if b.valid_from < end and b.expires_at > start]
+    days = sorted({b.day for b in blocks})
+    messages = [f"{len(block_set.raw)} بلوک خوانده شد ({len(blocks)} بلوک پس از ادغام بلوک‌های چسبیده)."]
+    if today:
+        messages.append(f"{len(today)} بلوک برای امروز ({day.isoformat()}) معتبر است.")
+    else:
+        span = f"{days[0]} تا {days[-1]}" if days else "-"
+        messages.append(f"هیچ بلوکی برای امروز ({day.isoformat()}) معتبر نیست؛ روزهای فایل: {span}.")
+    return {"ok": True, "messages_fa": messages, "blocks_total": len(blocks), "blocks_today": len(today),
+            "days": days, "first_day": days[0] if days else None, "last_day": days[-1] if days else None}
+
+
+def save_blocks(data_dir: Path, system: TradingSystem, data: bytes, original_name: str | None,
+                day: dt.date) -> dict[str, Any]:
+    """Validate, then save to ``blocks/<safe name>``; an invalid file is never saved (:class:`StoreError`)."""
+    if not data:
+        raise StoreError(["فایل خالی است."])
+    if len(data) > 5 * 1024 * 1024:
+        raise StoreError(["فایل بلوک‌ها بزرگ‌تر از ۵ مگابایت است."])
+    name = safe_blocks_name(original_name, day)
+    info = describe_blocks(system, data, name, day)
+    if not info["ok"]:
+        raise StoreError(info["messages_fa"])
+    path = blocks_dir(data_dir, system.name) / name
+    replaced = path.exists()
+    _atomic_write(path, data)
+    if replaced:
+        info["messages_fa"].append(f"فایل هم‌نام «{name}» جایگزین شد.")
+    if is_dev_mode():
+        logger.debug("signals ui: blocks saved %s (%d bytes, %d today, replaced=%s)", path, len(data),
+                     info["blocks_today"], replaced)
+    return {**info, "name": name, "replaced": replaced}
+
+
+def resolve_blocks_file(data_dir: Path, system: str, name: str) -> Path:
+    """A saved block file by its bare name (no paths: ``..``/folders are refused)."""
+    if not name or Path(name).name != name or name.startswith("."):
+        raise StoreError([f"نام فایل بلوک نامعتبر است: {name}"])
+    path = blocks_dir(data_dir, system) / name
+    if not path.is_file():
+        raise StoreError([f"فایل بلوک «{name}» پیدا نشد؛ اول آن را بارگذاری کنید."])
+    return path
+
+
+def list_blocks(data_dir: Path, system: TradingSystem, day: dt.date) -> list[dict[str, Any]]:
+    folder = blocks_dir(data_dir, system.name)
+    if not folder.is_dir():
+        return []
+    out = []
+    for path in sorted(folder.glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True):
+        info = describe_blocks(system, path.read_bytes(), path.name, day)
+        modified = pd.Timestamp(path.stat().st_mtime, unit="s", tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+        out.append({"name": path.name, "size": path.stat().st_size, "modified_utc": modified, **info})
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ journal
+
+def _journal_dir(data_dir: Path, system: str, day: dt.date, replay: bool) -> Path:
+    return live_dir(data_dir, system) / (f"replay-{day.isoformat()}" if replay else day.isoformat())
+
+
+def _contract_sizes(folder: Path) -> dict[str, float]:
+    import json
+
+    out: dict[str, float] = {}
+    for path in folder.glob("session-*.json"):
+        try:
+            info = json.loads(path.read_text(encoding="utf-8"))
+            out[str(info.get("session_id"))] = float(info.get("costs", {}).get("contract_size") or
+                                                     DEFAULT_CONTRACT_SIZE)
+        except (OSError, ValueError, TypeError, AttributeError):
+            if is_dev_mode():
+                logger.debug("signals ui: unreadable session file %s", path, exc_info=True)
+    return out
+
+
+def _outcome(events: list[dict[str, str]]) -> dict[str, Any]:
+    out: dict[str, Any] = {"virtual_status": "pending", "fill_utc": None, "fill_price": None, "exit_utc": None,
+                           "exit_price": None, "exit_reason": None, "virtual_pnl": None, "cancel_reason": None}
+    for ev in events:
+        kind = ev.get("event")
+        if kind == "fill":
+            out.update(fill_utc=ev.get("time_utc"), fill_price=_num(ev.get("price")))
+            if out["virtual_status"] == "pending":
+                out["virtual_status"] = "open"
+        elif kind == "exit":
+            reason = ev.get("reason") or ""
+            out.update(exit_utc=ev.get("time_utc"), exit_price=_num(ev.get("price")), exit_reason=reason,
+                       virtual_pnl=_num(ev.get("net_pnl")),
+                       virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod"}.get(reason, "closed"))
+        elif kind in ("cancel", "expire") and out["virtual_status"] in ("pending", "open"):
+            out.update(virtual_status="expired" if kind == "expire" else "cancelled", cancel_reason=ev.get("reason"))
+    return out
+
+
+def _risk_reward(row: Mapping[str, str], contract: float) -> tuple[float | None, float | None]:
+    ref = _num(row.get("entry_price")) if row.get("kind") != "MARKET" else _num(row.get("ref_price"))
+    sl, tp = _num(row.get("sl")), _num(row.get("tp"))
+    lots = 0.01
+    risk = round(abs(ref - sl) * contract * lots, 2) if ref is not None and sl is not None else None
+    reward = round(abs(tp - ref) * contract * lots, 2) if ref is not None and tp is not None else None
+    return risk, reward
+
+
+def read_tracking(data_dir: Path, system: str) -> dict[tuple[str, str, str], dict[str, str]]:
+    return {(r.get("date", ""), r.get("session_id", ""), r.get("order_id", "")): r
+            for r in _read_csv(tracking_path(data_dir, system))}
+
+
+def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool = False,
+                    tracking: Mapping[tuple[str, str, str], Mapping[str, str]] | None = None) -> list[dict[str, Any]]:
+    """The day's suggestions (newest first) + virtual outcome + the user's tracking fields."""
+    folder = _journal_dir(data_dir, system, day, replay)
+    suggestions = _read_csv(folder / "suggestions.csv")
+    if not suggestions:
+        return []
+    events: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for ev in _read_csv(folder / "events.csv"):
+        if ev.get("order_id"):
+            events.setdefault((ev.get("session_id", ""), ev["order_id"]), []).append(ev)
+    contracts = _contract_sizes(folder)
+    tracking = tracking if tracking is not None else read_tracking(data_dir, system)
+    out: list[dict[str, Any]] = []
+    for row in suggestions:
+        sid, oid = row.get("session_id", ""), row.get("order_id", "")
+        risk, reward = _risk_reward(row, contracts.get(sid, DEFAULT_CONTRACT_SIZE))
+        track = tracking.get((day.isoformat(), sid, oid)) or {}
+        item: dict[str, Any] = {
+            "date": day.isoformat(), "mode": "replay" if replay else "live", **row,
+            "placed_tehran": tehran(row.get("placed_utc")),
+            "risk_usd_001": risk, "reward_usd_001": reward, **_outcome(events.get((sid, oid), [])),
+            "track_status": track.get("status") or None,
+            "track_updated_utc": track.get("updated_utc") or None, "note": track.get("note") or "",
+        }
+        for col in TRACK_NUMBERS:
+            item[col] = _num(track.get(col))
+        for col in ("entry_price", "market_bid", "market_ask", "ref_price", "sl", "tp", "volume"):
+            item[col] = _num(row.get(col))
+        out.append(item)
+    out.sort(key=lambda r: (r.get("placed_utc") or "", r.get("logged_utc") or ""), reverse=True)
+    return out
+
+
+def live_days(data_dir: Path, system: str, start: dt.date, end: dt.date) -> list[dt.date]:
+    folder = live_dir(data_dir, system)
+    if not folder.is_dir():
+        return []
+    days = []
+    for child in folder.iterdir():
+        if not child.is_dir():
+            continue
+        try:
+            d = dt.date.fromisoformat(child.name)
+        except ValueError:
+            continue  # replay-* folders and anything else
+        if start <= d <= end:
+            days.append(d)
+    return sorted(days)
+
+
+# ----------------------------------------------------------------------------------------------- tracking
+
+def upsert_tracking(data_dir: Path, system: str, entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Insert/replace the row of ``(date, session_id, order_id)``; the suggestion must exist in that journal."""
+    day = parse_day(str(entry.get("date") or ""))
+    sid, oid = str(entry.get("session_id") or ""), str(entry.get("order_id") or "")
+    status = str(entry.get("status") or "")
+    errors: list[str] = []
+    if status not in TRACK_STATUSES:
+        errors.append(f"وضعیت باید یکی از {', '.join(TRACK_STATUSES)} باشد.")
+    replay = sid.startswith("replay-")
+    known = {(r.get("session_id"), r.get("order_id"))
+             for r in _read_csv(_journal_dir(data_dir, system, day, replay) / "suggestions.csv")}
+    if (sid, oid) not in known:
+        errors.append(f"پیشنهاد {oid} (جلسه {sid}) در ژورنال روز {day.isoformat()} پیدا نشد.")
+    row: dict[str, Any] = {"date": day.isoformat(), "session_id": sid, "order_id": oid, "status": status}
+    for col in TRACK_NUMBERS:
+        value = entry.get(col)
+        if value in (None, ""):
+            row[col] = ""
+            continue
+        num = _num(value)
+        if num is None:
+            errors.append(f"مقدار {col} عدد معتبر نیست: {value}")
+        else:
+            row[col] = num
+    note = str(entry.get("note") or "").replace("\r", " ").replace("\n", " ").strip()[:MAX_NOTE]
+    if note[:1] in ("=", "+", "-", "@"):
+        note = "'" + note  # never a spreadsheet formula
+    row["note"] = note
+    if errors:
+        raise StoreError(errors)
+    row["updated_utc"] = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+    path = tracking_path(data_dir, system)
+    with _track_lock:
+        rows = _read_csv(path)
+        key = (row["date"], sid, oid)
+        replaced = False
+        for i, existing in enumerate(rows):
+            if (existing.get("date"), existing.get("session_id"), existing.get("order_id")) == key:
+                rows[i] = row
+                replaced = True
+                break
+        if not replaced:
+            rows.append(row)
+        _atomic_write(path, _csv_bytes(TRACK_COLUMNS, rows))
+    if is_dev_mode():
+        logger.debug("signals ui: tracking %s %s/%s -> %s (replaced=%s)", row["date"], sid, oid, status, replaced)
+    return {**row, "replaced": replaced}
+
+
+# ------------------------------------------------------------------------------------------------ summary
+
+def _empty_bucket(key: str) -> dict[str, Any]:
+    return {"key": key, "suggestions": 0, "taken": 0, "skipped": 0, "untracked": 0, "virtual_closed": 0,
+            "virtual_wins": 0, "virtual_losses": 0, "virtual_net": 0.0, "virtual_net_taken": 0.0,
+            "actual_net": 0.0, "actual_count": 0}
+
+
+def _add(bucket: dict[str, Any], s: Mapping[str, Any]) -> None:
+    bucket["suggestions"] += 1
+    status = s.get("track_status")
+    if status == "taken":
+        bucket["taken"] += 1
+    elif status == "skipped":
+        bucket["skipped"] += 1
+    else:
+        bucket["untracked"] += 1
+    pnl = s.get("virtual_pnl")
+    if s.get("exit_utc") and pnl is not None:
+        bucket["virtual_closed"] += 1
+        bucket["virtual_net"] += pnl
+        if pnl > 0:
+            bucket["virtual_wins"] += 1
+        else:
+            bucket["virtual_losses"] += 1
+        if status == "taken":
+            bucket["virtual_net_taken"] += pnl
+    if status == "taken" and s.get("actual_pnl_usd") is not None:
+        bucket["actual_net"] += s["actual_pnl_usd"]
+        bucket["actual_count"] += 1
+
+
+def _finish(bucket: dict[str, Any]) -> dict[str, Any]:
+    closed = bucket["virtual_wins"] + bucket["virtual_losses"]
+    for k in ("virtual_net", "virtual_net_taken", "actual_net"):
+        bucket[k] = round(bucket[k], 2)
+    bucket["win_rate"] = round(bucket["virtual_wins"] / closed, 4) if closed else None
+    bucket["diff_actual_vs_virtual"] = round(bucket["actual_net"] - bucket["virtual_net_taken"], 2)
+    return bucket
+
+
+def collect(data_dir: Path, system: str, start: dt.date, end: dt.date) -> list[dict[str, Any]]:
+    """All live suggestions of ``[start, end]`` (oldest first) with outcome and tracking."""
+    tracking = read_tracking(data_dir, system)
+    rows: list[dict[str, Any]] = []
+    for d in live_days(data_dir, system, start, end):
+        rows.extend(reversed(day_suggestions(data_dir, system, d, tracking=tracking)))
+    return rows
+
+
+def summary(data_dir: Path, system: str, start: dt.date, end: dt.date) -> dict[str, Any]:
+    if end < start:
+        raise StoreError(["تاریخ پایان پیش از تاریخ شروع است."])
+    days: dict[str, dict[str, Any]] = {}
+    weeks: dict[str, dict[str, Any]] = {}
+    total = _empty_bucket("total")
+    for s in collect(data_dir, system, start, end):
+        d = dt.date.fromisoformat(s["date"])
+        iso = d.isocalendar()
+        wkey = f"{iso.year}-W{iso.week:02d}"
+        _add(days.setdefault(s["date"], _empty_bucket(s["date"])), s)
+        _add(weeks.setdefault(wkey, _empty_bucket(wkey)), s)
+        _add(total, s)
+    return {"from": start.isoformat(), "to": end.isoformat(),
+            "days": [_finish(days[k]) for k in sorted(days)], "weeks": [_finish(weeks[k]) for k in sorted(weeks)],
+            "total": _finish(total)}
+
+
+def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> bytes:
+    if end < start:
+        raise StoreError(["تاریخ پایان پیش از تاریخ شروع است."])
+    return _csv_bytes(EXPORT_COLUMNS, collect(data_dir, system, start, end))
+
+
+__all__ = ["EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
+           "collect", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "parse_day",
+           "read_tracking", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "summary", "tehran",
+           "tracking_path", "upsert_tracking"]

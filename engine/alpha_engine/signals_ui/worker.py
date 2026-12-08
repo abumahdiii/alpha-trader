@@ -1,0 +1,420 @@
+"""Background session of the signals UI: ONE live (or replay) suggestion session at a time (signal-only).
+
+The worker reuses the CLI pieces unchanged -- :func:`alpha_engine.tools.live_system.build_live_runner` (runner +
+journal exactly as the CLI builds them), :func:`~alpha_engine.tools.live_system.connect_live_feed` (read-only MT5
+attach) and the loops :func:`~alpha_engine.systems.live.run_live` / :func:`~alpha_engine.systems.live.run_replay`
+-- and only adds:
+
+* :class:`EventLog`: an in-memory, sequence-numbered list of alerts and console lines the page polls
+  (``/api/events?after=<seq>``);
+* :class:`UiNotifier`: every alert goes to the event log AND to the usual notifier (console + beep + Windows toast,
+  the same alerts as the CLI);
+* a stop flag: the live loop checks it before every wait/poll and its waits are ``Event.wait`` (a Stop is
+  immediate); a replay with a speed stops between bars. On Stop the interim day summary is printed, as on Ctrl+C.
+
+The day ends at 24:00 UTC exactly as in the CLI; then the session is over (``ended_reason = "day_end"``) and a new
+day needs a new start (with that day's block file).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import logging
+import sys
+import threading
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from ..config import Settings
+from ..data.cache import OhlcvCache
+from ..data.schema import iso_z
+from ..data.symbols import validate_symbol_name
+from ..logging_setup import ROOT_LOGGER_NAME, get_logger, is_dev_mode
+from ..systems.base import TradingSystem
+from ..systems.live import (
+    ConsoleNotifier,
+    LiveLoopState,
+    LiveRefused,
+    LiveSystemRunner,
+    Notifier,
+    ReplayFeed,
+    ToastNotifier,
+    run_live,
+    run_replay,
+)
+from ..systems.registry import default_registry
+from ..systems.runner import SystemRunError, load_inputs
+from ..tools.live_system import _parse_hm, build_live_runner, connect_live_feed, load_replay_frames
+from . import store
+
+logger = get_logger(__name__)
+
+DEFAULT_SYSTEM = "price_blocks"
+DEFAULT_SYMBOL = "XAUUSD.x"
+EVENT_LOG_SIZE = 3000
+DAY_END_MESSAGE_FA = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید."
+
+
+class StartRefused(ValueError):
+    """``status_code`` 400 (bad request / refused inputs) or 409 (a session is already running)."""
+
+    def __init__(self, messages_fa: list[str], status_code: int = 400) -> None:
+        self.messages_fa = list(messages_fa)
+        self.status_code = status_code
+        super().__init__("\n".join(self.messages_fa))
+
+
+class _StopRequested(Exception):
+    pass
+
+
+def _now_iso() -> str:
+    return pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --------------------------------------------------------------------------------------------- event log
+
+class EventLog:
+    """Thread-safe ring of ``{seq, time_utc, kind, title, body}`` (seq strictly increasing, never reused)."""
+
+    def __init__(self, size: int = EVENT_LOG_SIZE) -> None:
+        self._items: deque[dict[str, Any]] = deque(maxlen=size)
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def add(self, kind: str, title: str, body: str = "", **extra: Any) -> int:
+        with self._lock:
+            self._seq += 1
+            self._items.append({"seq": self._seq, "time_utc": _now_iso(), "kind": kind, "title": title,
+                                "body": body, **extra})
+            return self._seq
+
+    def since(self, after: int, limit: int = 500) -> list[dict[str, Any]]:
+        with self._lock:
+            items = [dict(i) for i in self._items if i["seq"] > after]
+        return items[-limit:] if len(items) > limit else items
+
+    @property
+    def last_seq(self) -> int:
+        return self._seq
+
+
+@dataclass
+class UiNotifier:
+    """Alert -> event log, then the usual notifier (console/beep/toast). A notifier failure never breaks the loop."""
+
+    log: EventLog
+    inner: Notifier | None
+    session_id: str = ""
+
+    def notify(self, title: str, body: str, *, kind: str) -> None:
+        self.log.add(kind, title, body, session_id=self.session_id)
+        if self.inner is None:
+            return
+        try:
+            self.inner.notify(title, body, kind=kind)
+        except Exception:
+            logger.warning("signals ui: notifier failed for %s", kind)
+            if is_dev_mode():
+                logger.debug("notifier failure", exc_info=True)
+
+
+class LogStream(io.TextIOBase):
+    """``print(..., file=stream)`` target: each line becomes a ``log`` event and is echoed to the console."""
+
+    def __init__(self, log: EventLog, echo: Any = None) -> None:
+        super().__init__()
+        self._log = log
+        self._echo = echo
+        self._buf = ""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        if self._echo is not None:
+            try:
+                self._echo.write(text)
+                self._echo.flush()
+            except (OSError, ValueError, UnicodeError):
+                pass
+        self._buf += text
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if line.strip():
+                self._log.add("log", line.strip())
+        return len(text)
+
+
+class _ErrorHandler(logging.Handler):
+    """WARNING+ records of the ``alpha_engine`` loggers -> ``error`` events (message only, already redacted)."""
+
+    def __init__(self, log: EventLog) -> None:
+        super().__init__(level=logging.WARNING)
+        self._log = log
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._log.add("error", record.getMessage())
+        except Exception:  # a log handler must never raise
+            pass
+
+
+# ---------------------------------------------------------------------------------------------- manager
+
+def _default_notifier(no_toast: bool) -> Notifier:
+    console = ConsoleNotifier(out=sys.stdout)
+    return console if no_toast else ToastNotifier(console=console)
+
+
+class SessionManager:
+    """Owns the one background session; every public method is thread-safe."""
+
+    def __init__(self, settings: Settings, *, system: TradingSystem | None = None,
+                 notifier_factory: Callable[[], Notifier | None] | None = None,
+                 adapter_factory: Callable[[], Any] | None = None, replay_speed: float = 0.0,
+                 echo: Any = None, no_toast: bool = False) -> None:
+        sys_obj = system or default_registry.get(DEFAULT_SYSTEM)
+        if not isinstance(sys_obj, TradingSystem):
+            raise TypeError(f"{DEFAULT_SYSTEM} is not an order-based trading system")
+        self.settings = settings
+        self.system: TradingSystem = sys_obj
+        self.log = EventLog()
+        self._notifier_factory = notifier_factory or (lambda: _default_notifier(no_toast))
+        self._adapter_factory = adapter_factory
+        self.replay_speed = float(replay_speed)
+        self._echo = echo if echo is not None else sys.stdout
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._runner: LiveSystemRunner | None = None
+        self._loop_state = LiveLoopState()
+        self._info: dict[str, Any] = {}
+        self._mt5: dict[str, Any] = {"state": "not_used"}
+        self._handler: _ErrorHandler | None = None
+
+    @property
+    def data_dir(self) -> Path:
+        return Path(self.settings.data_dir)
+
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    # ------------------------------------------------------------------------------------ start
+    def start(self, *, preset: str, blocks_file: str, mode: str = "live", replay_date: str | None = None,
+              from_time: str | None = None, symbol: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self.running():
+                raise StartRefused(["یک جلسه در حال اجراست؛ اول آن را متوقف کنید."], status_code=409)
+            if mode not in ("live", "replay"):
+                raise StartRefused([f"حالت نامعتبر: {mode}"])
+            if preset not in self.system.live_presets:
+                allowed = "، ".join(self.system.live_presets) or "هیچ"
+                raise StartRefused([f"نسخه «{preset}» برای لایو مجاز نیست ({allowed})."])
+            try:
+                sym = validate_symbol_name(symbol or DEFAULT_SYMBOL)
+                path = store.resolve_blocks_file(self.data_dir, self.system.name, blocks_file)
+                replay_day = store.parse_day(replay_date) if mode == "replay" else None
+                from_offset = _parse_hm(from_time or "00:00") if mode == "replay" else pd.Timedelta(0)
+            except store.StoreError as exc:
+                raise StartRefused(exc.messages_fa) from None
+            except ValueError as exc:
+                raise StartRefused([f"ورودی نامعتبر: {exc}"]) from None
+            try:
+                loaded = load_inputs(self.system, {"blocks": path})
+            except SystemRunError as exc:
+                raise StartRefused(exc.messages_fa) from None
+            frames = None
+            if replay_day is not None:
+                try:
+                    frames = load_replay_frames(OhlcvCache(self.data_dir), self.system, sym, replay_day)
+                except SystemRunError as exc:
+                    raise StartRefused(exc.messages_fa) from None
+            notifier = UiNotifier(self.log, self._notifier_factory())
+            try:
+                runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
+                                                 settings=self.settings, notifier=notifier, replay_day=replay_day,
+                                                 from_offset=from_offset, start_mode="now")
+            except LiveRefused as exc:
+                raise StartRefused(exc.messages_fa) from None
+            notifier.session_id = runner.journal.session_id
+            self._stop.clear()
+            self._runner = runner
+            self._loop_state = LiveLoopState()
+            self._mt5 = {"state": "not_used"} if replay_day is not None else {"state": "connecting"}
+            self._info = {"mode": mode, "preset": preset,
+                          "preset_title_fa": self.system.variant_titles_fa.get(preset, preset), "symbol": sym,
+                          "day": runner.day.isoformat(), "blocks_file": path.name,
+                          "session_id": runner.journal.session_id, "started_at_utc": iso_z(runner.started_at),
+                          "started_wall_utc": _now_iso(), "ended_at_utc": None, "ended_reason": None,
+                          "message_fa": None, "last_error": None}
+            self.log.add("session", f"شروع جلسه {'بازپخش' if replay_day else 'لایو'} {sym} — {preset}",
+                         f"روز {runner.day.isoformat()}، فایل بلوک {path.name}"
+                         + ("" if spec is not None else f"؛ مشخصات نماد {sym} در کش نیست (digits=2 فرض شد)"),
+                         session_id=runner.journal.session_id)
+            self._attach_handler()
+            target = self._run_replay if frames is not None else self._run_live
+            args = (runner, frames) if frames is not None else (runner,)
+            self._thread = threading.Thread(target=self._guard, args=(target, *args), name="signals-session",
+                                            daemon=True)
+            self._thread.start()
+            if is_dev_mode():
+                logger.debug("signals ui: session %s started (%s, %s, %s)", runner.journal.session_id, mode, preset,
+                             sym)
+            return self.status()
+
+    def _attach_handler(self) -> None:
+        self._detach_handler()
+        self._handler = _ErrorHandler(self.log)
+        logging.getLogger(ROOT_LOGGER_NAME).addHandler(self._handler)
+
+    def _detach_handler(self) -> None:
+        if self._handler is not None:
+            logging.getLogger(ROOT_LOGGER_NAME).removeHandler(self._handler)
+            self._handler = None
+
+    # ------------------------------------------------------------------------------------ worker
+    def _guard(self, target: Callable[..., None], *args: Any) -> None:
+        try:
+            target(*args)
+        except Exception as exc:  # the worker must always end cleanly and report
+            msg = f"{type(exc).__name__}: {exc}"
+            logger.error("signals ui: session failed: %s", msg)
+            if is_dev_mode():
+                logger.debug("session failure", exc_info=True)
+            self._end("error", f"جلسه با خطا متوقف شد: {msg}", error=msg)
+        finally:
+            self._detach_handler()
+            if not self._info.get("ended_reason"):
+                self._end("stopped", "جلسه متوقف شد.")
+
+    def _stop_sleep(self, seconds: float) -> None:
+        if self._stop.wait(seconds):
+            raise _StopRequested
+
+    def _run_replay(self, runner: LiveSystemRunner, frames: Any) -> None:
+        feed = ReplayFeed(frames, self.system.decision_timeframe, runner.day)
+        try:
+            run_replay(runner, feed, speed=self.replay_speed, sleep=self._stop_sleep)
+        except _StopRequested:
+            if runner.warmed_up and not runner.finished:
+                runner.summary(final=False)
+            self._end("stopped", "بازپخش متوقف شد.")
+            return
+        except LiveRefused as exc:
+            self._end("refused", " ".join(exc.messages_fa), error=" ".join(exc.messages_fa))
+            return
+        self._end("day_end", "بازپخش روز تمام شد.")
+
+    def _run_live(self, runner: LiveSystemRunner) -> None:
+        adapter = self._adapter_factory() if self._adapter_factory is not None else None
+        out = LogStream(self.log, self._echo)
+        try:
+            try:
+                adapter, status, feed = connect_live_feed(self.settings, self.system, runner.symbol, runner.day,
+                                                          adapter)
+            except Exception as exc:
+                self._mt5 = {"state": "error", "login_masked": None}
+                raise RuntimeError(f"اتصال به MT5 ناموفق: {exc}") from exc
+            # masked login only -- never the server/login pair or anything else from the account
+            self._mt5 = {"state": status.state, "login_masked": status.login_masked}
+            if feed is None:
+                self._end("mt5_unavailable",
+                          "اتصال به ترمینال MT5 برقرار نشد؛ ترمینال را باز و لاگین کنید و دوباره شروع کنید.",
+                          error=f"MT5 state={status.state}")
+                return
+            print(f"پیشنهاددهی لایو {self.system.name} / {runner.preset} روی {runner.symbol} برای "
+                  f"{runner.day.isoformat()} شروع شد (فقط پیشنهاد؛ هیچ سفارشی ارسال نمی‌شود).", file=out)
+            try:
+                run_live(runner, feed, clock=lambda: pd.Timestamp.now(tz="UTC"), sleep=self._stop.wait, out=out,
+                         state=self._loop_state, should_stop=self._stop.is_set)
+            except LiveRefused as exc:
+                self._end("refused", " ".join(exc.messages_fa), error=" ".join(exc.messages_fa))
+                return
+            if runner.finished:
+                self._end("day_end", DAY_END_MESSAGE_FA)
+            else:
+                if runner.warmed_up:
+                    runner.summary(final=False)
+                self._end("stopped", "جلسه لایو متوقف شد.")
+        finally:
+            if adapter is not None:
+                try:
+                    adapter.shutdown()
+                except Exception:
+                    if is_dev_mode():
+                        logger.debug("adapter shutdown failed", exc_info=True)
+
+    def _end(self, reason: str, message_fa: str, *, error: str | None = None) -> None:
+        if self._info.get("ended_reason"):
+            return
+        self._info.update(ended_reason=reason, ended_at_utc=_now_iso(), message_fa=message_fa)
+        if error:
+            self._info["last_error"] = error
+        self.log.add("error" if error else "session", message_fa, "", session_id=self._info.get("session_id"),
+                     ended_reason=reason)
+        if is_dev_mode():
+            logger.debug("signals ui: session %s ended (%s)", self._info.get("session_id"), reason)
+
+    # ------------------------------------------------------------------------------------- stop
+    def stop(self, timeout: float = 15.0) -> dict[str, Any]:
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            return self.status()
+        self._stop.set()
+        thread.join(timeout)
+        return self.status()
+
+    def wait(self, timeout: float = 30.0) -> bool:
+        """Test helper: wait for the session thread to end; True when it did."""
+        thread = self._thread
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
+
+    # ----------------------------------------------------------------------------------- status
+    def status(self) -> dict[str, Any]:
+        runner = self._runner
+        st = self._loop_state
+        running = self.running()
+        mt5 = dict(self._mt5)
+        if running and mt5.get("state") == "connected" and st.down_since is not None:
+            mt5["state"] = "disconnected"
+        out: dict[str, Any] = {
+            "running": running, "system": self.system.name, "signal_only": True,
+            "live_presets": list(self.system.live_presets),
+            "preset_titles_fa": {p: self.system.variant_titles_fa.get(p, p) for p in self.system.live_presets},
+            "default_symbol": DEFAULT_SYMBOL, "now_utc": _now_iso(), "mt5": mt5, "last_seq": self.log.last_seq,
+            **{k: self._info.get(k) for k in ("mode", "preset", "preset_title_fa", "symbol", "day", "blocks_file",
+                                              "session_id", "started_at_utc", "ended_at_utc", "ended_reason",
+                                              "message_fa")},
+            "last_poll_utc": iso_z(st.last_poll_at) if st.last_poll_at is not None else None,
+            "next_check_utc": iso_z(st.next_poll_at) if running and st.next_poll_at is not None else None,
+            "last_error": self._info.get("last_error") or st.last_error,
+            "polls": st.polls, "daily_stop": False, "daily_stop_days": [], "virtual_pnl_today": 0.0,
+            "suggestions_today": 0, "processed_until_utc": None,
+        }
+        if runner is not None:
+            try:
+                stops = runner.daily_stops
+            except RuntimeError:  # the set grew while being read; next poll gets it
+                stops = []
+            out.update(daily_stop=bool(stops), daily_stop_days=stops, virtual_pnl_today=round(runner.closed_net, 2),
+                       suggestions_today=len(runner.session.placed_log),
+                       processed_until_utc=iso_z(runner.until) if runner.until is not None else None)
+        return out
+
+
+def today_utc() -> dt.date:
+    return pd.Timestamp.now(tz="UTC").date()
+
+
+__all__ = ["DAY_END_MESSAGE_FA", "DEFAULT_SYMBOL", "DEFAULT_SYSTEM", "EventLog", "LogStream", "SessionManager",
+           "StartRefused", "UiNotifier", "today_utc"]
