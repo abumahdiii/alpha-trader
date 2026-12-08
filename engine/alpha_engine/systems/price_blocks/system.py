@@ -1,0 +1,477 @@
+"""Price-blocks system for XAUUSD (S1 block bounce + S2 breakout pullback), variants Base and A-F.
+
+Source of the rules: the user's document "مشخصات سیستم معاملاتی بلوک‌های قیمتی XAUUSD برای بک‌تست" plus the
+decisions of the approved phase-9 plan. Decisions are taken on CLOSED M15 bars, fills/exits run on the M1
+path in :mod:`alpha_engine.systems.execution`.
+
+Per block (merged blocks of one validity window, see :mod:`.inputs`):
+
+* side: ``above`` if the last M15 close > upper, ``below`` if < lower, a close inside leaves it unchanged;
+  a block whose first closes are inside stays inactive until the first close outside;
+* breakout: an M15 close on the other side than the previous known side (a close inside is not one);
+* S1 (normal + armed + no open trade): above -> buy limit at ``upper``, below -> sell limit at ``lower``,
+  live once price came within ``near_distance``; SL/TP ``sl_pips``/``tp_pips`` x ``pip_size`` from the fill;
+  after the trade closes the block is disarmed until an M15 close at least ``rearm_distance`` away from the
+  near edge on the current side;
+* S2: a breakout cancels any working order on the block and puts the block in "broken" state; from the next
+  bar one limit at the edge in the breakout direction (up -> buy limit at upper, down -> sell limit at lower),
+  tagged S2. A fill returns the block to normal (new side). A reverse breakout cancels it and registers the
+  new breakout. With a trade open on the block the breakout is recorded and the S2 order is placed only after
+  that trade closed (one open trade per block);
+* a limit is only placed while the last close is strictly on the correct side of its price (never a buy
+  limit above the market or a sell limit below it).
+
+Variants (one change each vs Base, F = B + C + E): A take-profit at +``manual_tp_distance`` (exit reason
+MANUAL), B one S1 trade per block, C trend filter, D structural take-profit, E daily loss cap.
+
+Worked example (Base, block 3800/3799, near 1.00): M15 closes 3803.20 -> side above, buy limit 3800.00 armed
+and working. An M1 bar with low 3800.80 activates it (0.80 < 1.00); a later M1 low 3799.90 fills at 3800.00,
+SL 3793.00, TP 3807.00. TP hit later -> gross 7.00, spread 0.30, commission 0.04 -> net 6.66. The block is
+then disarmed until an M15 close >= 3801.00 (above) or <= 3798.00 (below).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
+import pandas as pd
+
+from ...data.schema import Timeframe
+from ...data.symbols import SymbolSpec
+from ...logging_setup import get_logger, is_dev_mode
+from ...strategy.params import ParamSchema, ParamSpec
+from ..base import BarContext, InputSpec, LoadedInput, RunSpec, TradingSystem
+from ..orders import (
+    EXIT_MANUAL,
+    EXIT_TP,
+    Action,
+    CancelOrder,
+    Cancelled,
+    Event,
+    ExecutionCosts,
+    Exited,
+    Expired,
+    Filled,
+    PlaceOrder,
+)
+from .inputs import BlockSet, PriceBlock, load_block_set
+from .state import BlockState, BreakDir, PriceBlocksState
+
+logger = get_logger(__name__)
+
+EPS = 1e-9
+CANCEL_BREAKOUT = "breakout"
+CANCEL_TREND = "trend_filter"
+CANCEL_DAILY_LOSS = "daily_loss_limit"
+
+SCHEMA = ParamSchema([
+    ParamSpec(name="lot", type="float", default=0.01, min=0.01, max=100.0, step=0.01, label_fa="حجم (لات)"),
+    ParamSpec(name="pip_size", type="float", default=0.10, min=0.0001, max=100.0, label_fa="اندازه پیپ (دلار)"),
+    ParamSpec(name="sl_pips", type="float", default=70.0, min=1.0, max=100000.0, label_fa="حد ضرر (پیپ)"),
+    ParamSpec(name="tp_pips", type="float", default=70.0, min=1.0, max=100000.0, label_fa="حد سود (پیپ)"),
+    ParamSpec(name="near_distance", type="float", default=1.0, min=0.01, max=1000.0,
+              label_fa="فاصله نزدیک شدن (دلار)", description_fa="سفارش S1 وقتی فعال می‌شود که قیمت کمتر از این فاصله به لبه برسد."),
+    ParamSpec(name="rearm_distance", type="float", default=1.0, min=0.0, max=1000.0,
+              label_fa="فاصله مسلح شدن دوباره (دلار)"),
+    ParamSpec(name="fallback_spread", type="float", default=0.30, min=0.0, max=100.0,
+              label_fa="اسپرد جایگزین (دلار)", description_fa="وقتی ستون spread کندل ورود صفر است."),
+    ParamSpec(name="commission_per_trade", type="float", default=0.04, min=0.0, max=100.0,
+              label_fa="کمیسیون رفت‌وبرگشت برای ۰٫۰۱ لات (دلار)"),
+    ParamSpec(name="contract_size", type="float", default=100.0, min=0.0001, max=1e9,
+              label_fa="اندازه قرارداد", description_fa="سود و زیان = تفاوت قیمت × اندازه قرارداد × لات."),
+    ParamSpec(name="manual_tp_distance", type="float", default=0.0, min=0.0, max=1000.0,
+              label_fa="بستن دستی در سود (دلار، ۰ = خاموش)", description_fa="نسخه A"),
+    ParamSpec(name="first_touch_only", type="bool", default=False, label_fa="S1 فقط یک بار در هر بلوک (نسخه B)"),
+    ParamSpec(name="trend_filter", type="bool", default=False, label_fa="فیلتر روند (نسخه C)"),
+    ParamSpec(name="structural_tp", type="bool", default=False, label_fa="حد سود ساختاری (نسخه D)"),
+    ParamSpec(name="structural_tp_offset", type="float", default=0.5, min=0.0, max=1000.0,
+              label_fa="فاصله حد سود ساختاری قبل از بلوک بعدی (دلار)"),
+    ParamSpec(name="daily_loss_limit", type="bool", default=False, label_fa="سقف ضرر روزانه (نسخه E)"),
+    ParamSpec(name="max_consecutive_losses", type="int", default=2, min=1, max=100, label_fa="ضرر پشت‌سرهم مجاز"),
+    ParamSpec(name="max_daily_losses", type="int", default=3, min=1, max=100, label_fa="ضرر مجاز در روز"),
+    ParamSpec(name="sanity_tolerance", type="float", default=50.0, min=0.0, max=1e6,
+              label_fa="تحمل چک سلامت قیمت (دلار)"),
+])
+
+VARIANTS: dict[str, dict[str, Any]] = {
+    "Base": {},
+    "A": {"manual_tp_distance": 2.5},
+    "B": {"first_touch_only": True},
+    "C": {"trend_filter": True},
+    "D": {"structural_tp": True},
+    "E": {"daily_loss_limit": True},
+    "F": {"first_touch_only": True, "trend_filter": True, "daily_loss_limit": True},
+}
+
+VARIANT_TITLES_FA = {
+    "Base": "پایه (بدون تغییر)",
+    "A": "بستن دستی در ۲٫۵ دلار سود",
+    "B": "S1 فقط یک بار در هر بلوک",
+    "C": "فیلتر روند",
+    "D": "حد سود ساختاری",
+    "E": "سقف ضرر روزانه",
+    "F": "ترکیبی B + C + E",
+}
+
+
+class PriceBlocksSystem(TradingSystem):
+    name: ClassVar[str] = "price_blocks"
+    version: ClassVar[int] = 1
+    title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
+    description_fa: ClassVar[str] = (
+        "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
+        "اجرای درون‌کندلی با M1.")
+    symbols: ClassVar[tuple[str, ...] | None] = None
+    timeframes: ClassVar[tuple[Timeframe, ...]] = (Timeframe.M1, Timeframe.M15)
+    decision_timeframe: ClassVar[Timeframe] = Timeframe.M15
+    fill_timeframe: ClassVar[Timeframe] = Timeframe.M1
+    param_schema: ClassVar[ParamSchema] = SCHEMA
+    inputs: ClassVar[tuple[InputSpec, ...]] = (
+        InputSpec(name="blocks", title_fa="فایل بلوک‌ها", format="csv",
+                  columns=("block_id", "valid_from", "valid_to", "upper", "lower", "importance"),
+                  description_fa="هر ردیف یک بلوک؛ زمان‌ها به وقت سرور بروکر (= UTC)."),
+    )
+    variants: ClassVar[Mapping[str, Mapping[str, Any]]] = VARIANTS
+    variant_titles_fa: ClassVar[Mapping[str, str]] = VARIANT_TITLES_FA
+
+    # ------------------------------------------------------------------------------------- inputs
+    def load_input(self, name: str, data: bytes, source: str) -> Any:
+        if name != "blocks":
+            return super().load_input(name, data, source)
+        return load_block_set(data)
+
+    def input_notes(self, inputs: Mapping[str, LoadedInput]) -> dict[str, Any]:
+        blocks = _block_set(inputs)
+        return {"raw_blocks": len(blocks.raw), "merged_blocks_count": len(blocks.blocks),
+                "merged_blocks": blocks.merges}
+
+    def default_costs(self, params: Mapping[str, Any], spec: SymbolSpec | None) -> ExecutionCosts:
+        per_side = float(params["commission_per_trade"]) / (0.01 * 2.0)
+        return ExecutionCosts(contract_size=float(params["contract_size"]),
+                              point=spec.point if spec is not None else 0.01,
+                              digits=spec.digits if spec is not None else 2,
+                              fallback_spread=float(params["fallback_spread"]),
+                              commission_per_lot_per_side=per_side)
+
+    def preflight(self, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput],
+                  frames: Mapping[Timeframe, pd.DataFrame], run: RunSpec) -> list[str]:
+        """Each validity window's blocks must lie near that window's price range (wrong symbol/file guard)."""
+        blocks = _block_set(inputs)
+        tol = float(params["sanity_tolerance"])
+        frame = frames[self.decision_timeframe]
+        errors: list[str] = []
+        in_range = [w for w in blocks.windows() if w[0] < run.end and w[1] >= run.start]
+        if not in_range:
+            return [f"هیچ بلوکی در بازه {run.start:%Y-%m-%d} تا {run.end:%Y-%m-%d} معتبر نیست."]
+        for valid_from, valid_to in in_range:
+            members = [b for b in blocks.blocks if b.window == (valid_from, valid_to)]
+            lo, hi = min(b.lower for b in members), max(b.upper for b in members)
+            expires = members[0].expires_at
+            mask = (frame["time"] >= max(valid_from, run.start)) & (frame["time"] < min(expires, run.end))
+            bars = frame.loc[mask]
+            if bars.empty:
+                continue  # the coverage preflight reports missing data
+            p_lo, p_hi = float(bars["low"].min()), float(bars["high"].max())
+            if hi < p_lo - tol or lo > p_hi + tol:
+                errors.append(
+                    f"روز {valid_from:%Y-%m-%d}: بلوک‌ها بین {lo:.2f} و {hi:.2f} هستند ولی قیمت در همان بازه بین "
+                    f"{p_lo:.2f} و {p_hi:.2f} بوده است (فاصله بیش از {tol:g} دلار). احتمالا فایل بلوک‌ها یا داده "
+                    f"قیمت مربوط به نماد یا دوره دیگری است؛ اجرا متوقف شد.")
+        return errors
+
+    def assumptions_fa(self, params: Mapping[str, Any]) -> list[str]:
+        sl = float(params["sl_pips"]) * float(params["pip_size"])
+        tp = float(params["tp_pips"]) * float(params["pip_size"])
+        out = [
+            "زمان فایل بلوک‌ها و داده قیمت، زمان سرور بروکر و برابر UTC فرض شده است.",
+            "تصمیم‌ها (طرف قیمت، شکست، مسلح شدن، گذاشتن سفارش) فقط در close کندل بسته‌شده M15 گرفته می‌شوند؛ "
+            "اجرا و خروج روی مسیر کندل‌های M1 شبیه‌سازی می‌شود.",
+            "اگر داخل یک کندل M15 هیچ کندل M1 نبود، خود کندل M15 به‌عنوان کندل اجرا به کار می‌رود (با قانون کندل مبهم).",
+            "قیمت‌ها Bid هستند؛ از هر معامله یک اسپرد کم می‌شود: ستون spread کندل M1 ورود × point، و اگر صفر بود "
+            f"{float(params['fallback_spread']):.2f} دلار. کمیسیون {float(params['commission_per_trade']):.2f} دلار "
+            "برای هر ۰٫۰۱ لات (خطی با حجم).",
+            f"حد ضرر {sl:.2f} و حد سود {tp:.2f} دلار از قیمت واقعی ورود (پس از گپ) حساب می‌شوند.",
+            "کندل ورود: فقط حد ضرر بررسی می‌شود و حد سود از کندل بعد؛ حد ضرر در کندل ورود «مبهم» علامت می‌خورد.",
+            "کندل مبهم (لمس حد ضرر و حد سود در یک کندل M1): اول حد ضرر.",
+            "گپ: اگر کندل آن طرف قیمت سفارش یا حد ضرر/سود باز شود، اجرا در قیمت open است.",
+            "Limit فقط وقتی گذاشته می‌شود که آخرین close در طرف درست قیمت سفارش باشد (Buy Limit زیر بازار، "
+            "Sell Limit بالای بازار).",
+            "فاصله فعال‌شدن S1 (near_distance) روی مسیر M1 بررسی می‌شود؛ چون هر لمس لبه یعنی نزدیک شدن، این قاعده "
+            "در شبیه‌سازی نتیجه را تغییر نمی‌دهد و فقط زمان فعال‌شدن ثبت می‌شود.",
+            "سفارش S2 فاصله فعال‌شدن ندارد و از کندل بعد از شکست در لبه گذاشته می‌شود.",
+            "بلوک‌های هم‌پوشان یا چسبیده با بازه اعتبار یکسان یکی شده‌اند (بالاترین upper و پایین‌ترین lower).",
+            "valid_to شامل همان دقیقه است (23:59 یعنی تا 24:00)؛ سفارش‌های اجرانشده آنجا لغو می‌شوند و معاملات باز "
+            "ادامه می‌یابند. معاملات باز در پایان داده با آخرین close بسته می‌شوند (END_OF_DATA).",
+            "بلوکی که اول اعتبارش قیمت داخلش است تا اولین close بیرون غیرفعال است.",
+            "اگر بلوک معامله باز دارد و شکست رخ دهد، شکست ثبت می‌شود ولی سفارش S2 بعد از بسته شدن آن معامله گذاشته می‌شود.",
+            "شکست هر سفارش در انتظار همان بلوک (S1 یا S2 قبلی) را لغو می‌کند.",
+        ]
+        if float(params["manual_tp_distance"]) > 0:
+            out.append(f"نسخه A: خروج دستی وقتی قیمت {float(params['manual_tp_distance']):.2f} دلار به سود رفت "
+                       "(فاصله قیمتی، قبل از هزینه)؛ دلیل خروج MANUAL.")
+        if params["first_touch_only"]:
+            out.append("نسخه B: روی هر بلوک فقط یک معامله S1 (بلوک‌ها روزانه‌اند، پس یعنی یک بار در روز)؛ S2 همچنان مجاز است.")
+        if params["trend_filter"]:
+            out.append("نسخه C: دو شکست پشت‌سرهم هم‌جهت (روی هر بلوکی، به ترتیب زمان) روند می‌سازد؛ S1 خلاف روند گذاشته "
+                       "نمی‌شود و S1 در انتظارِ خلاف روند لغو می‌شود تا یک شکست در جهت مخالف. روند از روزی به روز بعد ادامه دارد.")
+        if params["structural_tp"]:
+            out.append(f"نسخه D: حد سود = {float(params['structural_tp_offset']):.2f} دلار قبل از لبه نزدیک نزدیک‌ترین "
+                       "بلوک بعدی همان روز در جهت معامله، برای S1 و S2. اگر بلوکی نبود یا فاصله کمتر از حد ضرر بود، سفارش "
+                       "گذاشته نمی‌شود (در S2 بلوک به حالت عادی برمی‌گردد).")
+        if params["daily_loss_limit"]:
+            out.append(f"نسخه E: بعد از {int(params['max_consecutive_losses'])} ضرر پشت‌سرهم یا "
+                       f"{int(params['max_daily_losses'])} ضرر در یک روز UTC (بر اساس زمان خروج)، سفارش‌های در انتظار "
+                       "لغو و تا پایان روز ورود جدیدی گذاشته نمی‌شود. شمارنده‌ها هر روز صفر می‌شوند.")
+        return out
+
+    def state_notes(self, state: PriceBlocksState) -> dict[str, Any]:
+        return {
+            "skipped_orders": dict(sorted(state.skipped.items())),
+            "breakouts": len(state.breakout_log),
+            "breakouts_up": sum(1 for b in state.breakout_log if b["direction"] == "up"),
+            "breakouts_down": sum(1 for b in state.breakout_log if b["direction"] == "down"),
+            "halted_days": [d.isoformat() for d in state.halted_days],
+            "blocks_activated": sum(1 for b in state.blocks if b.side is not None),
+            "blocks_never_outside": sum(1 for b in state.blocks if b.active and b.side is None),
+        }
+
+    # -------------------------------------------------------------------------------------- state
+    def new_state(self, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput], run: RunSpec) -> PriceBlocksState:
+        blocks = _block_set(inputs)
+        states = [BlockState(block=b) for b in blocks.blocks
+                  if b.valid_from < run.end and b.expires_at > run.start]
+        return PriceBlocksState(params=dict(params), variant=run.variant, blocks=states)
+
+    # ----------------------------------------------------------------------------------- decision
+    def on_bar_close(self, state: PriceBlocksState, ctx: BarContext) -> list[Action]:
+        p = state.params
+        dev = is_dev_mode()
+        bar_open: pd.Timestamp = ctx.bar["time"]
+        close = float(ctx.bar["close"])
+        now = ctx.now
+        actions: list[Action] = []
+
+        live: list[BlockState] = []
+        # pass 1: side / breakout of every valid block
+        for bs in state.blocks:
+            b = bs.block
+            if bar_open < b.valid_from:
+                continue
+            if now >= b.expires_at:
+                if not bs.expired:
+                    bs.expired = True
+                    if dev:
+                        logger.debug("[%s] block %s expired at %s", state.variant, b.block_id, b.expires_at)
+                continue
+            bs.active = True
+            live.append(bs)
+            new_side = "above" if close > b.upper + EPS else "below" if close < b.lower - EPS else None
+            if new_side is None:
+                continue
+            if bs.side is not None and new_side != bs.side:
+                direction: BreakDir = "up" if new_side == "above" else "down"
+                bs.breakouts += 1
+                if bs.pending_order is not None:
+                    actions.append(CancelOrder(bs.pending_order, CANCEL_BREAKOUT))
+                reverse = bs.broken_dir is not None and bs.broken_dir != direction
+                bs.broken_dir = direction
+                bs.s2_placed = False
+                self._register_breakout(state, now, b, direction)
+                if dev:
+                    logger.debug("[%s] %s breakout %s of %s (%.2f/%.2f) close=%.2f%s open_trade=%s", state.variant, now,
+                                 direction, b.block_id, b.upper, b.lower, close, " (reverse)" if reverse else "",
+                                 bs.open_position)
+            elif bs.side is None and dev:
+                logger.debug("[%s] %s block %s first side %s (close=%.2f)", state.variant, now, b.block_id, new_side,
+                             close)
+            bs.side = new_side  # type: ignore[assignment]
+
+        # trend filter: cancel working S1 orders against an established trend
+        trend = state.trend if p["trend_filter"] else None
+        if trend is not None:
+            for bs in live:
+                if bs.pending_order is not None and bs.pending_tag == "S1" and _against(bs, trend):
+                    actions.append(CancelOrder(bs.pending_order, CANCEL_TREND))
+                    bs.pending_order, bs.pending_tag = None, None  # cleared now; the event confirms it
+
+        halted = p["daily_loss_limit"] and bar_open.date() in state.halted_days
+        cancelled = {a.order_id for a in actions if isinstance(a, CancelOrder)}
+
+        # pass 2: rearm and new orders
+        for bs in live:
+            b = bs.block
+            if bs.pending_order in cancelled:
+                bs.pending_order, bs.pending_tag = None, None
+            if bs.side is None:
+                continue
+            if not bs.armed and bs.open_position is None:
+                distance = close - b.upper if bs.side == "above" else b.lower - close
+                if distance >= float(p["rearm_distance"]) - EPS:
+                    bs.armed = True
+                    if dev:
+                        logger.debug("[%s] %s block %s re-armed (close=%.2f, %.2f from edge)", state.variant, now,
+                                     b.block_id, close, distance)
+            if bs.open_position is not None or bs.pending_order is not None:
+                continue
+            if halted:
+                state.skip("daily_loss_limit")
+                continue
+            if bs.broken_dir is not None:
+                if bs.s2_placed:
+                    continue
+                order = self._make_order(state, bs, "S2", bs.broken_dir, close, now)
+                if order is None:
+                    continue
+                if order == "reject":
+                    # structural TP refused the pullback: the S2 chance is consumed, the block is normal again
+                    bs.broken_dir, bs.s2_placed = None, False
+                    continue
+                bs.s2_placed = True
+                actions.append(order)
+            else:
+                if not bs.armed:
+                    continue
+                if p["first_touch_only"] and bs.s1_fills >= 1:
+                    state.skip("first_touch_only")
+                    continue
+                direction = "up" if bs.side == "above" else "down"  # S1 buys from above, sells from below
+                if trend is not None and _against(bs, trend):
+                    state.skip("trend_filter")
+                    continue
+                order = self._make_order(state, bs, "S1", direction, close, now)
+                if order is None or order == "reject":
+                    continue
+                actions.append(order)
+        if dev:
+            logger.debug("[%s] decision %s close=%.2f live_blocks=%d trend=%s halted=%s -> %d action(s)", state.variant,
+                         now, close, len(live), state.trend, halted, len(actions))
+        return actions
+
+    def _make_order(self, state: PriceBlocksState, bs: BlockState, tag: str, direction: str, close: float,
+                    now: pd.Timestamp) -> PlaceOrder | str | None:
+        """Build the S1/S2 limit for ``direction`` (up = buy limit at upper, down = sell limit at lower).
+
+        Returns ``None`` when the market is not on the correct side of the limit yet (try again next bar) and
+        ``"reject"`` when the structural take-profit (variant D) refuses the trade.
+        """
+        p = state.params
+        b = bs.block
+        buy = direction == "up"
+        price = b.upper if buy else b.lower
+        if (close <= price + EPS) if buy else (close >= price - EPS):
+            return None
+        sl_distance = round(float(p["sl_pips"]) * float(p["pip_size"]), 10)
+        tp_distance: float | None = round(float(p["tp_pips"]) * float(p["pip_size"]), 10)
+        tp_abs: float | None = None
+        tp_reason = EXIT_TP
+        if float(p["manual_tp_distance"]) > 0:
+            tp_distance, tp_reason = float(p["manual_tp_distance"]), EXIT_MANUAL
+        if p["structural_tp"]:
+            target = _structural_tp(state, b, buy, float(p["structural_tp_offset"]))
+            distance = None if target is None else (target - price if buy else price - target)
+            if distance is None or distance < sl_distance - EPS:
+                state.skip(f"structural_tp_{tag}")
+                if is_dev_mode():
+                    logger.debug("[%s] %s %s on %s refused by structural TP (target=%s distance=%s < SL %.2f)",
+                                 state.variant, now, tag, b.block_id, target, distance, sl_distance)
+                return "reject"
+            tp_abs, tp_distance = target, None
+        reason = (f"{tag}: {'Buy' if buy else 'Sell'} Limit در {price:.2f} روی بلوک {b.block_id} "
+                  + ("(برگشت از بلوک)" if tag == "S1" else f"(پولبک بعد از شکست به {'بالا' if buy else 'پایین'})"))
+        order_id = state.next_order_id(tag, b.block_id)
+        bs.pending_order, bs.pending_tag = order_id, tag
+        return PlaceOrder(
+            order_id=order_id, kind="LIMIT", side="buy" if buy else "sell", volume=float(p["lot"]), price=price,
+            sl_distance=sl_distance, tp_distance=tp_distance, tp=tp_abs, tp_reason=tp_reason,
+            activate_within=float(p["near_distance"]) if tag == "S1" else None, expires_at=b.expires_at, tag=tag,
+            ref=b.block_id,
+            meta={"importance": b.importance, "merged": b.merged, "source_ids": "+".join(b.source_ids),
+                  "block_upper": b.upper, "block_lower": b.lower, "variant": state.variant},
+            reason_fa=reason)
+
+    @staticmethod
+    def _register_breakout(state: PriceBlocksState, now: pd.Timestamp, block: PriceBlock, direction: BreakDir) -> None:
+        if state.streak_dir == direction:
+            state.streak += 1
+        else:
+            state.streak_dir, state.streak = direction, 1
+        state.breakout_log.append({"time": now, "block_id": block.block_id, "direction": direction,
+                                   "streak": state.streak})
+
+    # -------------------------------------------------------------------------------------- events
+    def on_event(self, state: PriceBlocksState, event: Event) -> list[Action]:
+        bs = state.by_id.get(event.ref)
+        if bs is None:
+            return []
+        if isinstance(event, Filled):
+            if bs.pending_order == event.order_id:
+                bs.pending_order, bs.pending_tag = None, None
+            bs.open_position, bs.open_tag = event.position_id, event.tag
+            if event.tag == "S1":
+                bs.s1_fills += 1
+            elif event.tag == "S2":
+                bs.broken_dir, bs.s2_placed = None, False  # back to normal with the new side
+            return []
+        if isinstance(event, (Cancelled, Expired)):
+            if bs.pending_order == event.order_id:
+                bs.pending_order, bs.pending_tag = None, None
+            if isinstance(event, Cancelled) and event.reason == CANCEL_DAILY_LOSS and event.tag == "S2":
+                bs.s2_placed = False  # the pullback may be re-placed once the daily stop is over
+            return []
+        if isinstance(event, Exited):
+            if bs.open_position == event.position_id:
+                bs.open_position, bs.open_tag = None, None
+            bs.armed = False
+            return self._daily_loss(state, event)
+        return []
+
+    def _daily_loss(self, state: PriceBlocksState, event: Exited) -> list[Action]:
+        p = state.params
+        day = event.time.date()
+        if state.loss_day != day:
+            state.loss_day, state.day_losses, state.day_consecutive_losses = day, 0, 0
+        if event.net_pnl < 0:
+            state.day_losses += 1
+            state.day_consecutive_losses += 1
+        else:
+            state.day_consecutive_losses = 0
+        if not p["daily_loss_limit"] or day in state.halted_days:
+            return []
+        if (state.day_consecutive_losses >= int(p["max_consecutive_losses"])
+                or state.day_losses >= int(p["max_daily_losses"])):
+            state.halted_days.append(day)
+            cancels: list[Action] = [CancelOrder(bs.pending_order, CANCEL_DAILY_LOSS)
+                                     for bs in state.blocks if bs.pending_order is not None]
+            if is_dev_mode():
+                logger.debug("[%s] %s daily loss cap hit (losses=%d consecutive=%d): %d order(s) cancelled",
+                             state.variant, event.time, state.day_losses, state.day_consecutive_losses, len(cancels))
+            return cancels
+        return []
+
+
+def _against(bs: BlockState, trend: BreakDir) -> bool:
+    """S1 from above is a buy (against a down trend); from below a sell (against an up trend)."""
+    return (bs.side == "above" and trend == "down") or (bs.side == "below" and trend == "up")
+
+
+def _structural_tp(state: PriceBlocksState, block: PriceBlock, buy: bool, offset: float) -> float | None:
+    same_day = [s.block for s in state.blocks if s.block.window == block.window and s.block is not block]
+    if buy:
+        above = [b.lower for b in same_day if b.lower > block.upper + EPS]
+        return round(min(above) - offset, 10) if above else None
+    below = [b.upper for b in same_day if b.upper < block.lower - EPS]
+    return round(max(below) + offset, 10) if below else None
+
+
+def _block_set(inputs: Mapping[str, LoadedInput]) -> BlockSet:
+    loaded = inputs.get("blocks")
+    if loaded is None:
+        raise ValueError("ورودی «blocks» (فایل بلوک‌ها) داده نشده است.")
+    value = loaded.value
+    if not isinstance(value, BlockSet):
+        raise TypeError("input 'blocks' must be a parsed BlockSet")
+    return value
+
+
+__all__ = ["PriceBlocksSystem", "SCHEMA", "VARIANTS", "VARIANT_TITLES_FA"]

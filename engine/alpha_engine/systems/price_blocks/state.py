@@ -1,0 +1,65 @@
+"""Mutable per-run state of the price-blocks system (one :class:`BlockState` per merged block)."""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from .inputs import PriceBlock
+
+PriceSide = Literal["above", "below"]
+BreakDir = Literal["up", "down"]
+
+
+@dataclass
+class BlockState:
+    block: PriceBlock
+    side: PriceSide | None = None  # from the last closed decision bar outside the block (None = not known yet)
+    active: bool = False  # valid_from reached (a decision bar inside the validity was seen)
+    expired: bool = False
+    broken_dir: BreakDir | None = None  # None = "normal" (S1); up/down = "broken", S2 pullback pending
+    s2_placed: bool = False  # the one S2 order of the current breakout was placed
+    armed: bool = True  # S1 re-entry gate (disarmed after every closed trade until the rearm close)
+    pending_order: str | None = None
+    pending_tag: str | None = None
+    open_position: int | None = None
+    open_tag: str | None = None
+    s1_fills: int = 0
+    breakouts: int = 0
+
+
+@dataclass
+class PriceBlocksState:
+    params: dict[str, Any]
+    variant: str
+    blocks: list[BlockState]
+    by_id: dict[str, BlockState] = field(default_factory=dict)
+    order_seq: int = 0
+    # trend filter (variant C): direction of the current streak of consecutive breakouts and its length
+    streak_dir: BreakDir | None = None
+    streak: int = 0
+    breakout_log: list[dict[str, Any]] = field(default_factory=list)
+    # daily loss cap (variant E), UTC days
+    loss_day: dt.date | None = None
+    day_losses: int = 0
+    day_consecutive_losses: int = 0
+    halted_days: list[dt.date] = field(default_factory=list)
+    skipped: dict[str, int] = field(default_factory=dict)  # reason -> count (orders not placed by a rule)
+
+    def __post_init__(self) -> None:
+        self.by_id = {b.block.block_id: b for b in self.blocks}
+
+    def next_order_id(self, tag: str, block_id: str) -> str:
+        self.order_seq += 1
+        return f"{tag}-{block_id}-{self.order_seq}"
+
+    @property
+    def trend(self) -> BreakDir | None:
+        return self.streak_dir if self.streak >= 2 else None
+
+    def skip(self, reason: str) -> None:
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1
+
+
+__all__ = ["BlockState", "BreakDir", "PriceBlocksState", "PriceSide"]

@@ -1,0 +1,448 @@
+"""Generic portfolio execution core for order-based trading systems (backtest now, live later).
+
+One :class:`SystemSession` runs one system x params x symbol. It is incremental: :meth:`SystemSession.sync`
+processes every decision bar that has CLOSED by ``until`` and was not processed yet, so a batch backtest
+(one ``sync`` with the full history) and a live poller (``sync`` after every bar close, with the frames
+known at that moment) go through exactly the same code and give the same trades.
+
+Order of work
+-------------
+For every decision bar ``D`` (open ``T``, close ``T + decision_tf``):
+
+1. every ``fill_timeframe`` bar with open time in ``[cursor, T + decision_tf)`` is processed in time order
+   (if the decision bar has no fill bar inside it at all, the decision bar itself is used as the fill bar
+   and counted in ``fallback_fill_bars``);
+2. then the system's ``on_bar_close`` runs with a :class:`~alpha_engine.systems.base.BarContext` holding only
+   closed bars; its new orders are live from the next fill bar.
+
+Inside one fill bar (open ``o``, high ``h``, low ``l``):
+
+0. orders whose ``expires_at <= bar open`` expire;
+1. EXITS of positions opened on earlier bars:
+   * gap: the bar opens at/through the SL (or TP) -> exit at the OPEN;
+   * SL and TP both touched inside the bar -> SL first (``ambiguous=True``, conservative);
+   * otherwise the touched level;
+2. FILLS of working orders (insertion order):
+   * ``activate_within``: the order is only live once the path came strictly closer than that distance to the
+     order price (a bar that activates and touches fills);
+   * buy limit: ``o <= price`` -> fill at ``o`` (gap rule), else ``l <= price`` -> fill at ``price``;
+     sell limit mirrored; stop orders the other way round; market orders fill at ``o``;
+   * SL/TP from the ACTUAL fill price (``sl_distance``/``tp_distance``) unless given absolute;
+   * entry bar: only the SL is checked (the TP from the next bar on); an entry-bar SL is flagged ambiguous.
+3. Events (fills/exits/cancels/expiries) go to ``system.on_event`` immediately; actions it returns take
+   effect from the next fill bar.
+
+End of data (:meth:`SystemSession.finish`): remaining fill bars up to ``end`` are processed, open positions
+are closed at the LAST processed bar close with ``END_OF_DATA`` and working orders are cancelled.
+
+Prices are bid; costs (one spread per trade + round-trip commission) are in
+:class:`~alpha_engine.systems.orders.ExecutionCosts`.
+
+Worked example (sell limit 3800.00, SL/TP distance 7.00): bar ``o=3799.50 h=3800.40 l=3799.40`` fills at
+3800.00 -> SL 3807.00, TP 3793.00; that bar only checks h >= 3807 (no). Next bar ``o=3795 h=3808 l=3792``
+touches both -> SL at 3807.00, ambiguous. If instead the next bar opens at 3790.00 (below the TP) the trade
+exits at the open 3790.00 (gap) with reason TP.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from ..data.schema import Timeframe
+from ..logging_setup import get_logger, is_dev_mode
+from .base import BarContext, LoadedInput, RunSpec, TradingSystem
+from .orders import (
+    CANCEL_END_OF_DATA,
+    EXIT_END_OF_DATA,
+    EXIT_SL,
+    Action,
+    CancelOrder,
+    Cancelled,
+    Event,
+    Exited,
+    Expired,
+    Filled,
+    OrderView,
+    PlaceOrder,
+    PositionView,
+    TradeRecord,
+    side_sign,
+)
+
+logger = get_logger(__name__)
+
+EPS = 1e-9
+
+
+def _ts(ns: int) -> pd.Timestamp:
+    return pd.Timestamp(ns, unit="ns", tz="UTC")
+
+
+def time_ns(frame: pd.DataFrame) -> np.ndarray:
+    """Bar open times as int64 UTC nanoseconds."""
+    if frame.empty:
+        return np.zeros(0, dtype=np.int64)
+    return pd.DatetimeIndex(frame["time"]).as_unit("ns").asi8.astype(np.int64)
+
+
+@dataclass(frozen=True)
+class _Bars:
+    t: np.ndarray
+    o: np.ndarray
+    h: np.ndarray
+    l: np.ndarray  # noqa: E741
+    c: np.ndarray
+    spread: np.ndarray
+
+    @classmethod
+    def of(cls, frame: pd.DataFrame) -> _Bars:
+        spread = frame["spread"].to_numpy(dtype=np.int64) if "spread" in frame.columns else np.zeros(len(frame), np.int64)
+        return cls(t=time_ns(frame), o=frame["open"].to_numpy(dtype=float), h=frame["high"].to_numpy(dtype=float),
+                   l=frame["low"].to_numpy(dtype=float), c=frame["close"].to_numpy(dtype=float), spread=spread)
+
+
+@dataclass
+class _WorkingOrder:
+    order: PlaceOrder
+    placed_ns: int
+    live_from_ns: int
+    activated_ns: int | None
+
+
+@dataclass
+class _OpenPosition:
+    position_id: int
+    order: PlaceOrder
+    placed_ns: int
+    activated_ns: int | None
+    entry_ns: int
+    entry_price: float
+    sl: float | None
+    tp: float | None
+    spread_price: float
+    spread_source: str
+    gap_fill: bool
+    entry_seq: int
+
+
+class SystemSession:
+    """Incremental execution of one trading system (see module docstring)."""
+
+    def __init__(self, system: TradingSystem, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput],
+                 run: RunSpec) -> None:
+        self.system = system
+        self.params = dict(params)
+        self.run = run
+        self.costs = run.costs
+        self.decision_tf: Timeframe = system.decision_timeframe
+        self.fill_tf: Timeframe = system.fill_timeframe
+        self.state = system.new_state(self.params, inputs, run)
+        self._start_ns = int(run.start.value)
+        self._end_ns = int(run.end.value)
+        self._orders: dict[str, _WorkingOrder] = {}
+        self._used_ids: set[str] = set()
+        self._positions: dict[int, _OpenPosition] = {}
+        self._next_position_id = 1
+        self._seq = 0
+        self._cursor_ns = self._start_ns  # fill bars with open < cursor are done
+        self._decision_cursor_ns = self._start_ns  # decision bars with open < this are done
+        self._last_bar: tuple[int, float] | None = None  # (open ns, close) of the last processed fill bar
+        self.trades: list[TradeRecord] = []
+        self.events: list[Event] = []
+        self.orders_placed = 0
+        self.max_concurrent = 0
+        self.decision_bars = 0
+        self.fill_bars = 0
+        self.fallback_fill_bars = 0
+        self.finished = False
+        self._dev = is_dev_mode()
+
+    # ------------------------------------------------------------------------------------ public API
+    @property
+    def ambiguous_count(self) -> int:
+        return sum(1 for t in self.trades if t.ambiguous)
+
+    def pending_views(self) -> tuple[OrderView, ...]:
+        return tuple(
+            OrderView(order_id=w.order.order_id, kind=w.order.kind, side=w.order.side, price=w.order.price,
+                      tag=w.order.tag, ref=w.order.ref, placed_at=_ts(w.placed_ns),
+                      expires_at=w.order.expires_at, activated=w.activated_ns is not None)
+            for w in self._orders.values())
+
+    def position_views(self) -> tuple[PositionView, ...]:
+        return tuple(
+            PositionView(position_id=p.position_id, order_id=p.order.order_id, side=p.order.side,
+                         volume=p.order.volume, entry_time=_ts(p.entry_ns), entry_price=p.entry_price,
+                         sl=p.sl, tp=p.tp, tag=p.order.tag, ref=p.order.ref)
+            for p in self._positions.values())
+
+    def sync(self, frames: Mapping[Timeframe, pd.DataFrame], until: pd.Timestamp) -> int:
+        """Process every not-yet-processed decision bar that closed at or before ``until`` (and ``run.end``)."""
+        if self.finished:
+            raise RuntimeError("session already finished")
+        until_ns = min(int(pd.Timestamp(until).value), self._end_ns)
+        dec_frame = frames[self.decision_tf]
+        fill_frame = frames[self.fill_tf]
+        dec = _Bars.of(dec_frame)
+        fill = _Bars.of(fill_frame)
+        dec_delta = self.decision_tf.seconds * 10**9
+        fill_delta = self.fill_tf.seconds * 10**9
+        close_ns = {tf: time_ns(f) + tf.seconds * 10**9 for tf, f in frames.items()}
+
+        processed = 0
+        i = int(np.searchsorted(dec.t, max(self._decision_cursor_ns, self._start_ns), side="left"))
+        while i < len(dec.t) and dec.t[i] + dec_delta <= until_ns:
+            d_open = int(dec.t[i])
+            d_close = d_open + dec_delta
+            # 1) fill bars up to the decision close
+            j0 = int(np.searchsorted(fill.t, max(self._cursor_ns, self._start_ns), side="left"))
+            j1 = int(np.searchsorted(fill.t, d_close - fill_delta, side="right"))
+            inside = 0
+            for j in range(j0, j1):
+                self._fill_bar(int(fill.t[j]), fill.o[j], fill.h[j], fill.l[j], fill.c[j], int(fill.spread[j]))
+                if fill.t[j] >= d_open:
+                    inside += 1
+            if inside == 0:
+                # No fill-timeframe data inside this decision bar: use the decision bar itself (conservative
+                # ambiguous-candle rule applies to it).
+                self.fallback_fill_bars += 1
+                if self._dev:
+                    logger.debug("no %s bars inside %s bar %s: decision bar used as fill bar", self.fill_tf.value,
+                                 self.decision_tf.value, _ts(d_open))
+                self._fill_bar(d_open, dec.o[i], dec.h[i], dec.l[i], dec.c[i], int(dec.spread[i]))
+            self._cursor_ns = max(self._cursor_ns, d_close)
+            # 2) decision at the close
+            self._decide(i, d_open, d_close, dec, dec_frame, frames, close_ns)
+            self._decision_cursor_ns = d_open + 1
+            processed += 1
+            i += 1
+        return processed
+
+    def finish(self, frames: Mapping[Timeframe, pd.DataFrame], end: pd.Timestamp | None = None) -> None:
+        """Process the remaining fill bars up to ``end`` and close everything (``END_OF_DATA``)."""
+        if self.finished:
+            return
+        end_ns = min(int(pd.Timestamp(end).value) if end is not None else self._end_ns, self._end_ns)
+        fill = _Bars.of(frames[self.fill_tf])
+        fill_delta = self.fill_tf.seconds * 10**9
+        j0 = int(np.searchsorted(fill.t, max(self._cursor_ns, self._start_ns), side="left"))
+        j1 = int(np.searchsorted(fill.t, end_ns - fill_delta, side="right"))
+        for j in range(j0, j1):
+            self._fill_bar(int(fill.t[j]), fill.o[j], fill.h[j], fill.l[j], fill.c[j], int(fill.spread[j]))
+        if j1 > j0:
+            self._cursor_ns = int(fill.t[j1 - 1]) + fill_delta
+        if self._last_bar is not None:
+            last_ns, last_close = self._last_bar
+            for pid in list(self._positions):
+                self._close(self._positions[pid], last_ns, last_close, EXIT_END_OF_DATA, ambiguous=False)
+        else:
+            last_ns = self._start_ns
+        for oid in list(self._orders):
+            self._cancel(oid, last_ns, CANCEL_END_OF_DATA)
+        self.finished = True
+
+    # ----------------------------------------------------------------------------------- internals
+    def _decide(self, i: int, d_open: int, d_close: int, dec: _Bars, dec_frame: pd.DataFrame,
+                frames: Mapping[Timeframe, pd.DataFrame], close_ns: Mapping[Timeframe, np.ndarray]) -> None:
+        now = _ts(d_close)
+        bar = {"time": _ts(d_open), "open": float(dec.o[i]), "high": float(dec.h[i]), "low": float(dec.l[i]),
+               "close": float(dec.c[i]), "spread": int(dec.spread[i])}
+        ctx = BarContext(now=now, symbol=self.run.symbol, decision_timeframe=self.decision_tf, index=i, bar=bar,
+                         pending=self.pending_views(), positions=self.position_views(), frames=frames,
+                         close_ns=close_ns)
+        actions = self.system.on_bar_close(self.state, ctx) or []
+        self.decision_bars += 1
+        if self._dev:
+            logger.debug("decision %s close=%.5f pending=%d open=%d -> %d action(s)", now, bar["close"],
+                         len(ctx.pending), len(ctx.positions), len(actions))
+        self._apply(actions, d_close, live_from_ns=d_close)
+
+    def _apply(self, actions: list[Action], at_ns: int, live_from_ns: int) -> None:
+        for action in actions:
+            if isinstance(action, PlaceOrder):
+                if action.order_id in self._used_ids:
+                    raise ValueError(f"duplicate order_id {action.order_id!r}")
+                self._used_ids.add(action.order_id)
+                self.orders_placed += 1
+                if action.expires_at is not None and int(pd.Timestamp(action.expires_at).value) <= at_ns:
+                    self._emit(Expired(order_id=action.order_id, time=_ts(at_ns), tag=action.tag, ref=action.ref),
+                               at_ns)
+                    continue
+                self._orders[action.order_id] = _WorkingOrder(order=action, placed_ns=at_ns,
+                                                              live_from_ns=live_from_ns, activated_ns=None)
+                if self._dev:
+                    logger.debug("order placed %s %s %s %s @ %s sl=%s/%s tp=%s/%s activate_within=%s expires=%s "
+                                 "tag=%s ref=%s: %s", action.order_id, action.kind, action.side, action.volume,
+                                 action.price, action.sl, action.sl_distance, action.tp, action.tp_distance,
+                                 action.activate_within, action.expires_at, action.tag, action.ref, action.reason_fa)
+            elif isinstance(action, CancelOrder):
+                self._cancel(action.order_id, at_ns, action.reason)
+            else:
+                raise TypeError(f"unknown action {action!r}")
+
+    def _cancel(self, order_id: str, at_ns: int, reason: str) -> None:
+        working = self._orders.pop(order_id, None)
+        if working is None:
+            if self._dev:
+                logger.debug("cancel ignored: order %s is not working", order_id)
+            return
+        if self._dev:
+            logger.debug("order cancelled %s at %s (%s)", order_id, _ts(at_ns), reason)
+        self._emit(Cancelled(order_id=order_id, time=_ts(at_ns), reason=reason, tag=working.order.tag,
+                             ref=working.order.ref), at_ns)
+
+    def _emit(self, event: Event, at_ns: int) -> None:
+        self.events.append(event)
+        actions = self.system.on_event(self.state, event) or []
+        if actions:
+            self._apply(actions, at_ns, live_from_ns=at_ns + 1)
+
+    def _fill_bar(self, t: int, o: float, h: float, l: float, c: float, spread_points: int) -> None:  # noqa: E741
+        self.fill_bars += 1
+        # 0) expiries
+        for oid in list(self._orders):
+            working = self._orders.get(oid)
+            if working is None or working.order.expires_at is None:
+                continue
+            if int(pd.Timestamp(working.order.expires_at).value) <= t:
+                del self._orders[oid]
+                if self._dev:
+                    logger.debug("order expired %s at %s", oid, _ts(t))
+                self._emit(Expired(order_id=oid, time=_ts(t), tag=working.order.tag, ref=working.order.ref), t)
+        # 1) exits of positions opened earlier
+        for pid in list(self._positions):
+            pos = self._positions.get(pid)
+            if pos is None:
+                continue
+            hit = self._exit_check(pos, o, h, l)
+            if hit is not None:
+                price, reason, ambiguous = hit
+                self._close(pos, t, price, reason, ambiguous)
+        # 2) fills
+        for oid in list(self._orders):
+            working = self._orders.get(oid)
+            if working is None or working.live_from_ns > t:
+                continue
+            filled = self._fill_check(working, t, o, h, l)
+            if filled is None:
+                continue
+            price, gap = float(filled[0]), bool(filled[1])
+            del self._orders[oid]
+            pos = self._open(working, t, price, gap, spread_points)
+            # entry bar: only the stop-loss is checked (conservative, flagged ambiguous)
+            if pos.sl is not None and pos.position_id in self._positions:
+                sl_hit = l <= pos.sl + EPS if pos.order.side == "buy" else h >= pos.sl - EPS
+                if sl_hit:
+                    self._close(pos, t, pos.sl, EXIT_SL, ambiguous=True)
+        self._last_bar = (t, float(c))
+
+    def _activation_distance(self, order: PlaceOrder, h: float, l: float) -> float:  # noqa: E741
+        """How far the bar path stayed from the order price on the side price comes from (<= 0 = touched)."""
+        assert order.price is not None
+        approach_from_above = (order.kind == "LIMIT") == (order.side == "buy")
+        return l - order.price if approach_from_above else order.price - h
+
+    def _fill_check(self, working: _WorkingOrder, t: int, o: float, h: float, l: float  # noqa: E741
+                    ) -> tuple[float, bool] | None:
+        order = working.order
+        if order.kind == "MARKET":
+            return float(o), False
+        assert order.price is not None
+        p = order.price
+        if working.activated_ns is None:
+            if order.activate_within is None or self._activation_distance(order, h, l) < order.activate_within - EPS:
+                working.activated_ns = t
+                if self._dev and order.activate_within is not None:
+                    logger.debug("order activated %s at %s (within %.2f of %.5f)", order.order_id, _ts(t),
+                                 order.activate_within, p)
+            else:
+                return None
+        buy = order.side == "buy"
+        if order.kind == "LIMIT":
+            if (o <= p + EPS) if buy else (o >= p - EPS):
+                return float(o), (o < p - EPS) if buy else (o > p + EPS)
+            if (l <= p + EPS) if buy else (h >= p - EPS):
+                return float(p), False
+            return None
+        # STOP
+        if (o >= p - EPS) if buy else (o <= p + EPS):
+            return float(o), (o > p + EPS) if buy else (o < p - EPS)
+        if (h >= p - EPS) if buy else (l <= p + EPS):
+            return float(p), False
+        return None
+
+    def _open(self, working: _WorkingOrder, t: int, price: float, gap: bool, spread_points: int) -> _OpenPosition:
+        order = working.order
+        sign = side_sign(order.side)
+        digits = self.costs.digits
+        sl = order.sl if order.sl is not None else (
+            round(price - sign * order.sl_distance, digits) if order.sl_distance is not None else None)
+        tp = order.tp if order.tp is not None else (
+            round(price + sign * order.tp_distance, digits) if order.tp_distance is not None else None)
+        spread_price, source = self.costs.spread_price(spread_points)
+        self._seq += 1
+        pos = _OpenPosition(position_id=self._next_position_id, order=order, placed_ns=working.placed_ns,
+                            activated_ns=working.activated_ns, entry_ns=t, entry_price=float(price), sl=sl, tp=tp,
+                            spread_price=spread_price, spread_source=source, gap_fill=gap, entry_seq=self._seq)
+        self._next_position_id += 1
+        self._positions[pos.position_id] = pos
+        self.max_concurrent = max(self.max_concurrent, len(self._positions))
+        if self._dev:
+            logger.debug("filled %s %s %s @ %.5f%s sl=%s tp=%s spread=%.5f(%s) tag=%s ref=%s open=%d", order.order_id,
+                         order.side, order.volume, price, " (gap at open)" if gap else "", sl, tp, spread_price, source,
+                         order.tag, order.ref, len(self._positions))
+        self._emit(Filled(order_id=order.order_id, position_id=pos.position_id, time=_ts(t), price=float(price),
+                          side=order.side, sl=sl, tp=tp, tag=order.tag, ref=order.ref, gap_fill=gap), t)
+        return pos
+
+    def _exit_check(self, pos: _OpenPosition, o: float, h: float, l: float  # noqa: E741
+                    ) -> tuple[float, str, bool] | None:
+        buy = pos.order.side == "buy"
+        sl, tp = pos.sl, pos.tp
+        tp_reason = pos.order.tp_reason
+        if sl is not None and ((o <= sl + EPS) if buy else (o >= sl - EPS)):
+            return float(o), EXIT_SL, False  # opened at/through the stop: exit at the open
+        if tp is not None and ((o >= tp - EPS) if buy else (o <= tp + EPS)):
+            return float(o), tp_reason, False  # opened at/through the target: exit at the open
+        sl_hit = sl is not None and ((l <= sl + EPS) if buy else (h >= sl - EPS))
+        tp_hit = tp is not None and ((h >= tp - EPS) if buy else (l <= tp + EPS))
+        if sl_hit:
+            assert sl is not None
+            return float(sl), EXIT_SL, tp_hit  # both touched -> stop first, ambiguous
+        if tp_hit:
+            assert tp is not None
+            return float(tp), tp_reason, False
+        return None
+
+    def _close(self, pos: _OpenPosition, t: int, price: float, reason: str, ambiguous: bool) -> None:
+        self._positions.pop(pos.position_id, None)
+        ambiguous = bool(ambiguous)  # numpy comparisons yield numpy.bool_
+        price = float(price)
+        order = pos.order
+        gross, spread_cost, comm, net = self.costs.pnl(order.side, pos.entry_price, price, order.volume,
+                                                       pos.spread_price)
+        self._seq += 1
+        trade = TradeRecord(
+            trade_id=len(self.trades) + 1, order_id=order.order_id, tag=order.tag, ref=order.ref, side=order.side,
+            volume=order.volume, placed_at=_ts(pos.placed_ns),
+            activated_at=None if pos.activated_ns is None else _ts(pos.activated_ns),
+            entry_time=_ts(pos.entry_ns), entry_price=pos.entry_price, sl=pos.sl, tp=pos.tp, exit_time=_ts(t),
+            exit_price=float(price), exit_reason=reason, gross_pnl=gross, spread_cost=spread_cost, commission=comm,
+            net_pnl=net, ambiguous=ambiguous, gap_fill=pos.gap_fill, entry_spread_price=pos.spread_price,
+            spread_source=pos.spread_source,  # type: ignore[arg-type]
+            entry_seq=pos.entry_seq, exit_seq=self._seq, meta=dict(order.meta))
+        self.trades.append(trade)
+        if self._dev:
+            logger.debug("exit %s %s @ %.5f reason=%s ambiguous=%s gross=%.2f net=%.2f tag=%s ref=%s",
+                         order.order_id, order.side, price, reason, ambiguous, gross, net, order.tag, order.ref)
+        self._emit(Exited(order_id=order.order_id, position_id=pos.position_id, time=_ts(t), price=float(price),
+                          reason=reason, side=order.side, tag=order.tag, ref=order.ref, net_pnl=net,
+                          ambiguous=ambiguous), t)
+
+
+__all__ = ["EPS", "SystemSession", "time_ns"]
