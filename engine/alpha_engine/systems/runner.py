@@ -60,6 +60,9 @@ class SystemRunResult:
     fill_bars: int
     fallback_fill_bars: int
     orders_placed: int
+    initial_balance: float = 1000.0
+    final_balance: float = 1000.0
+    guard_stopped_days: dict[str, str] = field(default_factory=dict)  # UTC day -> "loss" | "profit"
     assumptions_fa: list[str] = field(default_factory=list)
     notes: dict[str, Any] = field(default_factory=dict)
 
@@ -76,8 +79,13 @@ class SystemRunResult:
             "system": self.system_name, "system_version": self.system_version, "variant": self.variant,
             "symbol": self.symbol, "start_utc": iso_z(self.start), "end_utc": iso_z(self.end),
             "params": self.params, "params_hash": self.params_hash, "inputs": self.inputs, "data": self.data,
-            "costs": self.costs,
+            "costs": self.costs, "initial_balance": self.initial_balance,
         }
+
+    @property
+    def stopped_days(self) -> list[str]:
+        """UTC days on which a daily stop (account guard or variant E's loss count) halted new entries."""
+        return sorted(set(self.guard_stopped_days) | set(self.notes.get("halted_days", [])))
 
 
 # ------------------------------------------------------------------------------------------- helpers
@@ -87,8 +95,15 @@ def utc(value: str | pd.Timestamp) -> pd.Timestamp:
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
-def load_inputs(system: TradingSystem, sources: Mapping[str, Path | str | bytes | LoadedInput]) -> dict[str, LoadedInput]:
-    """Read + parse every input of ``system`` (raises :class:`SystemRunError` on missing/invalid inputs)."""
+InputSource = Path | str | bytes | LoadedInput | Sequence[Path | str | bytes]
+
+
+def load_inputs(system: TradingSystem, sources: Mapping[str, InputSource]) -> dict[str, LoadedInput]:
+    """Read + parse every input of ``system`` (raises :class:`SystemRunError` on missing/invalid inputs).
+
+    An input may be given as several files (a list); each is parsed and the system's ``combine_inputs`` joins them.
+    The recorded sha256 is the file's own for one file, else the sha256 of the per-file digests joined by a newline.
+    """
     errors: list[str] = []
     out: dict[str, LoadedInput] = {}
     known = {spec.name for spec in system.inputs}
@@ -104,21 +119,35 @@ def load_inputs(system: TradingSystem, sources: Mapping[str, Path | str | bytes 
         if isinstance(src, LoadedInput):
             out[spec.name] = src
             continue
-        if isinstance(src, bytes):
-            data, label = src, f"<{spec.name}>"
-        else:
-            path = Path(src)
-            if not path.is_file():
-                errors.append(f"فایل ورودی «{spec.name}» پیدا نشد: {path}")
+        items = list(src) if isinstance(src, (list, tuple)) else [src]
+        files: list[dict[str, Any]] = []
+        values: list[Any] = []
+        for k, item in enumerate(items, start=1):
+            if isinstance(item, bytes):
+                data, label = item, f"<{spec.name}#{k}>" if len(items) > 1 else f"<{spec.name}>"
+            else:
+                path = Path(item)
+                if not path.is_file():
+                    errors.append(f"فایل ورودی «{spec.name}» پیدا نشد: {path}")
+                    continue
+                data, label = path.read_bytes(), str(path)
+            try:
+                values.append(system.load_input(spec.name, data, label))
+            except ValueError as exc:
+                errors.append(f"ورودی «{spec.name}» ({label}): {exc}")
                 continue
-            data, label = path.read_bytes(), str(path)
+            files.append({"source": label, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+        if not values or len(values) != len(items):
+            continue
         try:
-            value = system.load_input(spec.name, data, label)
+            value = system.combine_inputs(spec.name, values)
         except ValueError as exc:
             errors.append(f"ورودی «{spec.name}»: {exc}")
             continue
-        out[spec.name] = LoadedInput(name=spec.name, source=label, sha256=hashlib.sha256(data).hexdigest(),
-                                     size=len(data), value=value)
+        joined = "\n".join(f["sha256"] for f in files)
+        digest = files[0]["sha256"] if len(files) == 1 else hashlib.sha256(joined.encode("ascii")).hexdigest()
+        out[spec.name] = LoadedInput(name=spec.name, source=";".join(f["source"] for f in files), sha256=digest,
+                                     size=sum(f["size"] for f in files), value=value, files=tuple(files))
     if errors:
         raise SystemRunError(errors)
     return out
@@ -180,7 +209,7 @@ def run_system_backtest(
     start: str | pd.Timestamp,
     end: str | pd.Timestamp,
     *,
-    inputs: Mapping[str, Path | str | bytes | LoadedInput],
+    inputs: Mapping[str, InputSource],
     variant: str | None = None,
     params: Mapping[str, Any] | None = None,
     cost: ExecutionCosts | None = None,
@@ -246,15 +275,19 @@ def run_system_backtest(
     notes.update(system.state_notes(session.state))
     notes["cancelled_orders"] = sum(1 for e in session.events if type(e).__name__ == "Cancelled")
     notes["expired_orders"] = sum(1 for e in session.events if type(e).__name__ == "Expired")
+    notes["guard_refused_orders"] = session.guard_refused
     result = SystemRunResult(
         system_name=system.name, system_version=system.version, system_title_fa=system.title_fa,
         variant=variant_name, variant_title_fa=system.variant_titles_fa.get(variant_name, variant_name),
         symbol=symbol, start=start_ts, end=end_ts, params=clean, params_hash=params_hash(clean),
-        inputs={k: {"source": v.source, "sha256": v.sha256, "size": v.size} for k, v in loaded.items()},
+        inputs={k: {"source": v.source, "sha256": v.sha256, "size": v.size, "files": list(v.files)}
+                for k, v in loaded.items()},
         data={tf.value: data_fingerprint(frames[tf]) for tf in system.timeframes},
         costs=costs.to_dict(), trades=list(session.trades), max_concurrent=session.max_concurrent,
         decision_bars=session.decision_bars, fill_bars=session.fill_bars,
         fallback_fill_bars=session.fallback_fill_bars, orders_placed=session.orders_placed,
+        initial_balance=session.account.initial_balance, final_balance=session.balance,
+        guard_stopped_days={d.isoformat(): r for d, r in sorted(session.guard.stopped.items())},
         assumptions_fa=assumptions, notes=notes)
     if dev:
         logger.debug("system run done %s %s: trades=%d ambiguous=%d max_concurrent=%d decisions=%d fills=%d",

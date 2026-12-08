@@ -60,6 +60,8 @@ class PlaceOrder:
     * ``price`` is required for LIMIT/STOP and ignored for MARKET (fills at the next fill bar's open).
     * Stop-loss / take-profit: either absolute (``sl`` / ``tp``) or relative to the ACTUAL fill price
       (``sl_distance`` / ``tp_distance``, > 0). Absolute wins if both are given.
+    * ``tp_r_multiple``: take-profit at ``r`` times the initial risk measured at the ACTUAL fill
+      (``tp = fill + sign * r * |fill - sl|``); used when neither ``tp`` nor ``tp_distance`` is given.
     * ``tp_reason``: exit label used when the take-profit level is hit (``"TP"``; e.g. ``"MANUAL"`` for a
       planned manual take-profit).
     * ``activate_within``: the order only becomes live once price came within that distance of ``price``
@@ -76,6 +78,7 @@ class PlaceOrder:
     tp: float | None = None
     sl_distance: float | None = None
     tp_distance: float | None = None
+    tp_r_multiple: float | None = None
     tp_reason: str = EXIT_TP
     activate_within: float | None = None
     expires_at: pd.Timestamp | None = None
@@ -95,7 +98,9 @@ class PlaceOrder:
             raise ValueError("volume must be > 0")
         if self.kind != "MARKET" and self.price is None:
             raise ValueError(f"{self.kind} order needs a price")
-        for name in ("sl_distance", "tp_distance", "activate_within"):
+        if self.tp_r_multiple is not None and self.sl is None and self.sl_distance is None:
+            raise ValueError("tp_r_multiple needs a stop-loss (sl or sl_distance)")
+        for name in ("sl_distance", "tp_distance", "tp_r_multiple", "activate_within"):
             value = getattr(self, name)
             if value is not None and not (value > 0):
                 raise ValueError(f"{name} must be > 0 when given")
@@ -221,6 +226,14 @@ class TradeRecord:
     entry_seq: int  # global event sequence numbers (exact ordering for concurrency counting)
     exit_seq: int
     meta: Mapping[str, Any] = field(default_factory=dict)
+    initial_risk_usd: float | None = None  # |fill - sl| x contract x volume at entry (gross); None without SL
+
+    @property
+    def r_multiple(self) -> float | None:
+        """Net PnL in units of the initial risk (``None`` without a positive initial risk)."""
+        if self.initial_risk_usd is None or self.initial_risk_usd <= 0:
+            return None
+        return self.net_pnl / self.initial_risk_usd
 
 
 # ------------------------------------------------------------------------------------------ cost model

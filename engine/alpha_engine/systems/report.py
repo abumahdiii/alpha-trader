@@ -8,13 +8,16 @@ Stats per variant x {S1, S2, total} (price-blocks document section "outputs"):
   losses), expectancy = net PnL / trades;
 * max consecutive losses, max drawdown in USD on the CLOSED-trade equity (starting at 0, exit order),
   worst day (UTC entry day with the lowest net PnL), max concurrently open trades (exact event order),
-  ambiguous-candle count.
+  ambiguous-candle count;
+* account (initial balance B0): return % = net / B0 x 100, max drawdown % = max drawdown USD / B0 x 100;
+* R: average and total of ``net / initial risk`` over the trades that carry an initial risk (a stop-loss).
 
 Worked example: net PnLs in exit order ``[6.66, -7.34, -7.34, 6.66]`` -> 4 trades, 2 wins, win rate 50 %,
 net -1.36, PF 13.32 / 14.68 = 0.907, expectancy -0.34, max consecutive losses 2, equity 6.66, -0.68, -8.02,
--1.36 -> max drawdown 6.66 - (-8.02) = 14.68.
+-1.36 -> max drawdown 6.66 - (-8.02) = 14.68. With B0 = 1000: return -0.136 %, max drawdown 1.468 %.
+With an initial risk of 7.00 each: R = 0.951, -1.049, -1.049, 0.951 -> avg R -0.049, total -0.194.
 
-Breakdowns (by the ENTRY time, UTC): day, session (Asia 00-07, London 07-12, New York 12-21, other 21-24),
+Breakdowns (by the ENTRY time, UTC): ISO week (``2026-W48``), day, session (Asia 00-07, London 07-12, New York 12-21, other 21-24),
 block (``ref``) and importance (``meta["importance"]``).
 """
 
@@ -39,14 +42,22 @@ STRATEGY_KEYS = ("S1", "S2", "total")
 TRADE_COLUMNS = ("trade_id", "variant", "strategy", "block_id", "direction", "entry_time", "entry_price", "sl", "tp",
                  "exit_time", "exit_price", "exit_reason", "pnl_usd", "ambiguous_candle")
 EXTRA_COLUMNS = ("importance", "merged_block", "gross_pnl_usd", "spread_usd", "commission_usd", "volume", "gap_fill",
-                 "spread_source", "placed_time", "activated_time", "session", "order_id")
+                 "spread_source", "placed_time", "activated_time", "session", "order_id", "initial_risk_usd",
+                 "r_multiple", "iso_week", "entry_mode")
 STAT_COLUMNS = ("variant", "strategy", "trades", "wins", "losses", "win_rate_pct", "gross_pnl_usd", "net_pnl_usd",
                 "avg_win_usd", "avg_loss_usd", "profit_factor", "expectancy_usd", "max_consecutive_losses",
-                "max_drawdown_usd", "worst_day", "worst_day_pnl_usd", "max_concurrent", "ambiguous_candles")
+                "max_drawdown_usd", "worst_day", "worst_day_pnl_usd", "max_concurrent", "ambiguous_candles",
+                "initial_balance", "return_pct", "max_drawdown_pct", "avg_r", "total_r", "trades_with_r",
+                "stopped_days")
 SESSIONS = (("asia", "آسیا ۰۰–۰۷", 0, 7), ("london", "لندن ۰۷–۱۲", 7, 12), ("new_york", "نیویورک ۱۲–۲۱", 12, 21),
             ("other", "سایر ۲۱–۲۴", 21, 24))
 COLOURS = ("#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#17becf", "#7f7f7f")
 TIME_FMT = "%Y-%m-%d %H:%M"
+
+
+def iso_week(ts: pd.Timestamp) -> str:
+    year, week, _ = ts.isocalendar()
+    return f"{year}-W{week:02d}"
 
 
 def session_of(ts: pd.Timestamp) -> str:
@@ -69,7 +80,7 @@ def max_concurrent(trades: Iterable[TradeRecord]) -> int:
     return best
 
 
-def trade_stats(trades: Sequence[TradeRecord]) -> dict[str, Any]:
+def trade_stats(trades: Sequence[TradeRecord], initial_balance: float | None = None) -> dict[str, Any]:
     ordered = sorted(trades, key=lambda t: t.exit_seq)
     pnls = [t.net_pnl for t in ordered]
     wins = [p for p in pnls if p > EPS]
@@ -89,7 +100,13 @@ def trade_stats(trades: Sequence[TradeRecord]) -> dict[str, Any]:
         day = t.entry_time.strftime("%Y-%m-%d")
         by_day[day] = by_day.get(day, 0.0) + t.net_pnl
     worst_day = min(by_day.items(), key=lambda kv: (kv[1], kv[0])) if by_day else (None, None)
-    return {
+    rs = [t.r_multiple for t in ordered if t.r_multiple is not None]
+    account: dict[str, Any] = {"initial_balance": initial_balance, "return_pct": None, "max_drawdown_pct": None}
+    if initial_balance:
+        account.update(return_pct=math.fsum(pnls) / initial_balance * 100.0,
+                       max_drawdown_pct=drawdown / initial_balance * 100.0)
+    return {**account, "avg_r": (math.fsum(rs) / len(rs)) if rs else None, "total_r": math.fsum(rs) if rs else None,
+            "trades_with_r": len(rs),
         "trades": n, "wins": len(wins), "losses": len(losses),
         "win_rate_pct": (len(wins) / n * 100.0) if n else None,
         "gross_pnl_usd": math.fsum(t.gross_pnl for t in ordered), "net_pnl_usd": math.fsum(pnls),
@@ -108,7 +125,8 @@ def stats_table(results: Sequence[SystemRunResult]) -> list[dict[str, Any]]:
     rows = []
     for r in results:
         for key in STRATEGY_KEYS:
-            rows.append({"variant": r.variant, "strategy": key, **trade_stats(subset(r.trades, key))})
+            rows.append({"variant": r.variant, "strategy": key, **trade_stats(subset(r.trades, key), r.initial_balance),
+                         "stopped_days": len(r.stopped_days)})
     return rows
 
 
@@ -120,6 +138,7 @@ def _group(trades: Sequence[TradeRecord], key: Callable[[TradeRecord], str]) -> 
 
 
 BREAKDOWNS: dict[str, Callable[[TradeRecord], str]] = {
+    "week": lambda t: iso_week(t.entry_time),
     "day": lambda t: t.entry_time.strftime("%Y-%m-%d"),
     "session": lambda t: session_of(t.entry_time),
     "block": lambda t: t.ref,
@@ -172,6 +191,8 @@ def trade_rows(results: Sequence[SystemRunResult]) -> list[dict[str, str]]:
                 "commission_usd": _fmt(t.commission), "volume": f"{t.volume:g}", "gap_fill": _fmt(t.gap_fill),
                 "spread_source": t.spread_source, "placed_time": _fmt(t.placed_at),
                 "activated_time": _fmt(t.activated_at), "session": session_of(t.entry_time), "order_id": t.order_id,
+                "initial_risk_usd": _fmt(t.initial_risk_usd), "r_multiple": _fmt(t.r_multiple, 3),
+                "iso_week": iso_week(t.entry_time), "entry_mode": str(t.meta.get("entry_mode", "")),
             })
     return rows
 
@@ -181,7 +202,9 @@ def _write_csv(path: Path, columns: Sequence[str], rows: Iterable[dict[str, Any]
         writer = csv.DictWriter(fh, fieldnames=list(columns))
         writer.writeheader()
         for row in rows:
-            writer.writerow({c: (row.get(c) if isinstance(row.get(c), str) else _fmt(row.get(c), 4 if c == "profit_factor" else 2))
+            writer.writerow({c: (row.get(c) if isinstance(row.get(c), str)
+                                 else _fmt(row.get(c), 4 if c in ("profit_factor", "avg_r", "total_r",
+                                                                  "return_pct", "max_drawdown_pct") else 2))
                              for c in columns})
 
 
@@ -204,6 +227,8 @@ def write_outputs(results: Sequence[SystemRunResult], out_dir: Path, *, run_id: 
         "results": [{**r.identity(), "trades": len(r.trades), "ambiguous_candles": r.ambiguous_count,
                      "max_concurrent": r.max_concurrent, "decision_bars": r.decision_bars, "fill_bars": r.fill_bars,
                      "fallback_fill_bars": r.fallback_fill_bars, "orders_placed": r.orders_placed,
+                     "final_balance": r.final_balance, "guard_stopped_days": r.guard_stopped_days,
+                     "stopped_days": r.stopped_days,
                      "notes": r.notes, "assumptions_fa": r.assumptions_fa} for r in results],
     }
     paths["run"] = out_dir / "run.json"
@@ -279,10 +304,11 @@ def equity_svg(results: Sequence[SystemRunResult], width: int = 920, height: int
             path.append(f"{x(ts):.1f},{y(prev_v):.1f}")
             path.append(f"{x(ts):.1f},{y(v):.1f}")
             prev_v = v
-        parts.append(f'<polyline fill="none" stroke="{colour}" stroke-width="1.8" points="{" ".join(path)}"/>')
+        dash = ' stroke-dasharray="6 3"' if i >= len(COLOURS) else ""
+        parts.append(f'<polyline fill="none" stroke="{colour}" stroke-width="1.8"{dash} points="{" ".join(path)}"/>')
         ly = mt + 14 + i * 18
         parts.append(f'<line x1="{ml + pw + 10}" x2="{ml + pw + 30}" y1="{ly - 4}" y2="{ly - 4}" stroke="{colour}" '
-                     f'stroke-width="3"/><text x="{ml + pw + 36}" y="{ly}">{html.escape(name)} ({pts[-1][1]:.2f})</text>')
+                     f'stroke-width="3"{dash}/><text x="{ml + pw + 36}" y="{ly}">{html.escape(name)} ({pts[-1][1]:.2f})</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -308,8 +334,37 @@ def _pivot(results: Sequence[SystemRunResult], by: str) -> str:
     return _table([by] + [r.variant for r in results], rows)
 
 
+def comparison_rows(results: Sequence[SystemRunResult]) -> list[list[Any]]:
+    """One row per variant: the headline numbers of every variant side by side."""
+    out = []
+    for r in results:
+        total = trade_stats(r.trades, r.initial_balance)
+        out.append([r.variant, len(subset(r.trades, "S1")), len(subset(r.trades, "S2")), total["trades"],
+                    total["win_rate_pct"], total["net_pnl_usd"], total["return_pct"], total["profit_factor"],
+                    total["expectancy_usd"], total["avg_r"], total["max_drawdown_usd"], total["max_drawdown_pct"],
+                    total["max_consecutive_losses"], len(r.stopped_days)])
+    return out
+
+
+COMPARISON_HEADERS = ("نسخه", "S1", "S2", "مجموع", "درصد برد", "سود خالص $", "بازده ٪", "PF", "امید ریاضی $",
+                      "میانگین R", "Max DD $", "Max DD ٪", "بیشترین ضرر پشت‌سرهم", "روزهای توقف")
+
+
+def weekly_rows(results: Sequence[SystemRunResult]) -> list[list[Any]]:
+    out = []
+    for r in results:
+        for week, group in _group(r.trades, BREAKDOWNS["week"]).items():
+            st = trade_stats(group, r.initial_balance)
+            out.append([r.variant, week, len(subset(group, "S1")), len(subset(group, "S2")), st["trades"],
+                        st["win_rate_pct"], st["net_pnl_usd"], st["return_pct"], st["avg_r"]])
+    return out
+
+
 def render_html(results: Sequence[SystemRunResult], *, run_id: str) -> str:
     first = results[0] if results else None
+    comparison_html = _table(COMPARISON_HEADERS, comparison_rows(results))
+    weekly_html = _table(["نسخه", "هفته", "S1", "S2", "مجموع", "درصد برد", "سود خالص $", "بازده ٪", "میانگین R"],
+                         weekly_rows(results))
     stat_rows = []
     for row in stats_table(results):
         stat_rows.append([row["variant"], row["strategy"], row["trades"], row["wins"], row["losses"],
@@ -317,13 +372,15 @@ def render_html(results: Sequence[SystemRunResult], *, run_id: str) -> str:
                           row["avg_loss_usd"], row["profit_factor"], row["expectancy_usd"],
                           row["max_consecutive_losses"], row["max_drawdown_usd"],
                           f"{row['worst_day'] or '–'} ({_num(row['worst_day_pnl_usd'])})", row["max_concurrent"],
-                          row["ambiguous_candles"]])
+                          row["ambiguous_candles"], row["return_pct"], row["max_drawdown_pct"], row["avg_r"]])
     stats_html = _table(["نسخه", "استراتژی", "معاملات", "برد", "باخت", "درصد برد", "سود ناخالص", "سود خالص",
                          "میانگین سود", "میانگین ضرر", "PF", "امید ریاضی", "بیشترین ضرر پشت‌سرهم", "Max DD",
-                         "بدترین روز", "بیشترین هم‌زمان", "کندل مبهم"], stat_rows)
-    variants_html = _table(["نسخه", "توضیح", "پارامترها (hash)", "سفارش‌ها", "رد/حذف‌شده با قاعده"],
+                         "بدترین روز", "بیشترین هم‌زمان", "کندل مبهم", "بازده ٪", "Max DD ٪", "میانگین R"], stat_rows)
+    variants_html = _table(["نسخه", "توضیح", "پارامترها (hash)", "سفارش‌ها", "رد/حذف‌شده با قاعده", "روزهای توقف",
+                            "موجودی پایانی"],
                            [[r.variant, r.variant_title_fa, r.params_hash[:12], r.orders_placed,
-                             json.dumps(r.notes.get("skipped_orders", {}), ensure_ascii=False)] for r in results])
+                             json.dumps(r.notes.get("skipped_orders", {}), ensure_ascii=False),
+                             "، ".join(r.stopped_days) or "–", r.final_balance] for r in results])
     assumptions: list[str] = []
     for r in results:
         for a in r.assumptions_fa:
@@ -337,7 +394,9 @@ def render_html(results: Sequence[SystemRunResult], *, run_id: str) -> str:
     prov_rows = []
     if first:
         for name, info in first.inputs.items():
-            prov_rows.append([f"ورودی {name}", f"{info['source']} — sha256 {info['sha256']}"])
+            files = info.get("files") or [{"source": info["source"], "sha256": info["sha256"]}]
+            for f in files:
+                prov_rows.append([f"ورودی {name}", f"{f['source']} — sha256 {f['sha256']}"])
         for tf, info in first.data.items():
             prov_rows.append([f"داده {tf}", f"{info['rows']} کندل، {info['first_bar_utc']} تا {info['last_bar_utc']}، "
                                             f"کندل با اسپرد: {info['bars_with_spread']}، sha256 {info['sha256'][:16]}…"])
@@ -353,11 +412,14 @@ def render_html(results: Sequence[SystemRunResult], *, run_id: str) -> str:
         f'<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><title>{html.escape(title)}</title>'
         f"<style>{css}</style></head><body>"
         f"<h1>{html.escape(title)}</h1><p>{html.escape(period)} — شناسه اجرا: <code>{html.escape(run_id)}</code></p>"
-        '<p class="warn">هشدار: یک هفته داده نمونه بسیار کوچکی است و نتیجه برای قضاوت نهایی درباره سیستم کافی نیست. '
+        f"<h2>مقایسه همه نسخه‌ها</h2>{comparison_html}"
+        '<p class="warn">هشدار: یک هفته (و حتی چند هفته) داده نمونه بسیار کوچکی است و نتیجه برای قضاوت نهایی درباره سیستم کافی نیست. '
         "این گزارش فقط شبیه‌سازی است و هیچ سفارشی ثبت نشده است.</p>"
         f"<h2>آمار هر نسخه (S1، S2 و مجموع)</h2>{stats_html}"
         f"<h2>نمودار موجودی (سود خالص تجمعی، همه نسخه‌ها)</h2>{equity_svg(results)}"
         f"<h2>نسخه‌ها</h2>{variants_html}"
+        f"<h2>هر هفته (ISO، تاریخ ورود)</h2>{weekly_html}"
+        f"<h2>سود و زیان هر هفته</h2>{_pivot(results, 'week')}"
         f"<h2>سود و زیان هر روز (تاریخ ورود، UTC)</h2>{_pivot(results, 'day')}"
         f"<h2>سود و زیان هر سشن (UTC)</h2>{_pivot(results, 'session')}"
         f"<h2>سود و زیان بر اساس اهمیت بلوک</h2>{_pivot(results, 'importance')}"
@@ -368,5 +430,6 @@ def render_html(results: Sequence[SystemRunResult], *, run_id: str) -> str:
         f"<p>ساخته‌شده در {html.escape(iso_z(pd.Timestamp.now(tz='UTC')) or '')}</p></body></html>")
 
 
-__all__ = ["STAT_COLUMNS", "TRADE_COLUMNS", "breakdown_rows", "equity_svg", "max_concurrent", "render_html",
+__all__ = ["STAT_COLUMNS", "TRADE_COLUMNS", "breakdown_rows", "comparison_rows", "equity_svg", "iso_week",
+           "weekly_rows", "max_concurrent", "render_html",
            "session_of", "stats_table", "trade_rows", "trade_stats", "write_outputs"]

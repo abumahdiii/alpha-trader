@@ -59,6 +59,7 @@ class LoadedInput:
     sha256: str
     size: int
     value: Any
+    files: tuple[dict[str, Any], ...] = ()  # per-file provenance {"source", "sha256", "size"} (multi-file inputs)
 
 
 @dataclass(frozen=True)
@@ -76,16 +77,21 @@ class BarContext:
     """Everything a system may look at when a decision bar closes -- and nothing from the future.
 
     ``bars(tf)`` returns the CLOSED bars of ``tf`` (``open_time + tf.delta <= now``); the frames are sliced
-    lazily and cached per call. ``bar`` is the decision bar that just closed.
+    lazily and cached per call. ``bar`` is the decision bar that just closed. ``balance`` is the CLOSED account
+    balance (initial + closed net PnL) and ``entries_blocked`` is True while the daily account guard of the core
+    refuses new orders (see :mod:`alpha_engine.systems.account`).
     """
 
-    __slots__ = ("now", "symbol", "decision_timeframe", "index", "bar", "pending", "positions",
-                 "_frames", "_close_ns", "_cache")
+    __slots__ = ("now", "symbol", "decision_timeframe", "index", "bar", "pending", "positions", "balance",
+                 "entries_blocked", "_frames", "_close_ns", "_cache")
 
     def __init__(self, *, now: pd.Timestamp, symbol: str, decision_timeframe: Timeframe, index: int,
                  bar: Mapping[str, Any], pending: Sequence[OrderView], positions: Sequence[PositionView],
-                 frames: Mapping[Timeframe, pd.DataFrame], close_ns: Mapping[Timeframe, np.ndarray]) -> None:
+                 frames: Mapping[Timeframe, pd.DataFrame], close_ns: Mapping[Timeframe, np.ndarray],
+                 balance: float = 1000.0, entries_blocked: bool = False) -> None:
         self.now = now
+        self.balance = float(balance)
+        self.entries_blocked = bool(entries_blocked)
         self.symbol = symbol
         self.decision_timeframe = decision_timeframe
         self.index = index
@@ -181,6 +187,12 @@ class TradingSystem(ABC):
     def load_input(self, name: str, data: bytes, source: str) -> Any:
         """Parse the raw bytes of input ``name``; raise ``ValueError`` with a Persian message on bad data."""
         raise ValueError(f"سیستم {self.name} ورودی «{name}» ندارد.")
+
+    def combine_inputs(self, name: str, values: Sequence[Any]) -> Any:
+        """Combine the parsed values of several files given for the same input (default: one file only)."""
+        if len(values) == 1:
+            return values[0]
+        raise ValueError(f"ورودی «{name}» فقط یک فایل می‌پذیرد.")
 
     def input_notes(self, inputs: Mapping[str, LoadedInput]) -> dict[str, Any]:
         """Extra facts about the parsed inputs worth reporting (e.g. merged blocks)."""

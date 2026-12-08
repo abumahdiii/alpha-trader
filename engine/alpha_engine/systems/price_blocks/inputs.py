@@ -196,10 +196,21 @@ def _combine(parts: list[PriceBlock]) -> PriceBlock:
                       importance=importance_label(colours), source_ids=ids)
 
 
+def combine_block_sets(sets: list[BlockSet]) -> BlockSet:
+    """Concatenate several block files (e.g. one per week); a block_id may appear only once overall."""
+    raw = tuple(b for bs in sets for b in bs.raw)
+    seen: set[str] = set()
+    duplicates = sorted({b.block_id for b in raw if b.block_id in seen or seen.add(b.block_id)})
+    if duplicates:
+        raise ValueError(f"block_id تکراری بین فایل‌های بلوک: {', '.join(duplicates[:10])}"
+                         + (" ..." if len(duplicates) > 10 else ""))
+    return BlockSet(raw=raw, blocks=merge_blocks(raw))
+
+
 def load_block_set(data: bytes) -> BlockSet:
     raw = parse_blocks_csv(data)
     return BlockSet(raw=raw, blocks=merge_blocks(raw))
 
 
-__all__ = ["BlockSet", "IMPORTANCE_COLOURS", "PriceBlock", "importance_label", "load_block_set", "merge_blocks",
+__all__ = ["BlockSet", "IMPORTANCE_COLOURS", "PriceBlock", "combine_block_sets", "importance_label", "load_block_set", "merge_blocks",
            "parse_blocks_csv"]

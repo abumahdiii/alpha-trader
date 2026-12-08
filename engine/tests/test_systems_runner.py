@@ -95,6 +95,7 @@ def test_no_lookahead_future_bars_do_not_change_past_trades(frames, all_results)
     for col in ("open", "high", "low", "close"):
         m1.loc[future, col] = m1.loc[future, col] * 0.999 + 1.7
     mutated = {Timeframe.M1: m1, Timeframe.M15: aggregate_m15(m1)}
+    assert {"U", "U0", "V2-Base", "V2-3R", "V2-S2only", "V2-E", "V2-U"} <= {r.variant for r in all_results}
     for base in all_results:
         changed = run_system_backtest(SYSTEM, "XAUUSD.x", START, END, inputs={"blocks": BLOCKS},
                                       variant=base.variant, frames=mutated)
@@ -105,6 +106,7 @@ def test_no_lookahead_future_bars_do_not_change_past_trades(frames, all_results)
 
 def test_live_style_stepping_equals_batch(frames, all_results) -> None:
     inputs = load_inputs(SYSTEM, {"blocks": BLOCKS})
+    assert any(r.variant.startswith("V2") and r.trades for r in all_results)
     for base in all_results:
         params, _ = SYSTEM.resolve_params(base.variant)
         spec = RunSpec(symbol="XAUUSD.x", start=START, end=END, variant=base.variant,
@@ -205,7 +207,8 @@ def test_registry_lists_both_systems() -> None:
     assert isinstance(pb, TradingSystem)
     desc = pb.describe()
     assert desc["decision_timeframe"] == "M15" and desc["fill_timeframe"] == "M1"
-    assert set(desc["variants"]) == {"Base", "A", "B", "C", "D", "E", "F"}
+    assert set(desc["variants"]) == {"Base", "A", "B", "C", "D", "E", "F", "U", "U0", "V2-Base", "V2-3R",
+                                     "V2-S2only", "V2-E", "V2-U"}
     legacy = registry.get("stddev_channel")
     assert isinstance(legacy, LegacyStrategySystem) and legacy.kind == "legacy"
     from alpha_engine.backtest.runner import run_backtest
@@ -227,7 +230,7 @@ def test_dev_mode_logs_decisions_fills_and_exits(make_settings, frames, capsys) 
     finally:
         reset_logging()
     text = stream.getvalue()
-    for fragment in ("decision ", "order placed", "filled ", "exit ", "breakout", "system run done"):
+    for fragment in ("decision ", "order placed", "filled ", "exit ", "breakout", "system run done", "confirmed on"):
         assert fragment in text, fragment
     assert "--- Logging error ---" not in text
     assert "Logging error" not in capsys.readouterr().err  # a bad %-format would be reported on stderr

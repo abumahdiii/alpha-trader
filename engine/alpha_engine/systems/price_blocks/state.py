@@ -46,6 +46,8 @@ class PriceBlocksState:
     day_consecutive_losses: int = 0
     halted_days: list[dt.date] = field(default_factory=list)
     skipped: dict[str, int] = field(default_factory=dict)  # reason -> count (orders not placed by a rule)
+    contract_size: float = 100.0
+    digits: int = 2
 
     def __post_init__(self) -> None:
         self.by_id = {b.block.block_id: b for b in self.blocks}

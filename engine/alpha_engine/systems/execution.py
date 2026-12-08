@@ -32,6 +32,13 @@ Inside one fill bar (open ``o``, high ``h``, low ``l``):
 3. Events (fills/exits/cancels/expiries) go to ``system.on_event`` immediately; actions it returns take
    effect from the next fill bar.
 
+Account (:mod:`alpha_engine.systems.account`): the closed balance (initial + closed net PnL) is updated on
+every exit and shown to the system as ``ctx.balance``. If the params enable the daily account guard, an exit
+that reaches the daily loss/profit stop cancels every working order (reason ``account_guard``) and every
+order placed later on that UTC day is refused (a ``Cancelled`` event with the same reason is emitted).
+Open positions keep running to their own exits. A position whose fill is already at/beyond its stop-loss
+(possible with an absolute structural SL and a gap) is closed on the entry bar at the FILL price (reason SL).
+
 End of data (:meth:`SystemSession.finish`): remaining fill bars up to ``end`` are processed, open positions
 are closed at the LAST processed bar close with ``END_OF_DATA`` and working orders are cancelled.
 
@@ -55,6 +62,7 @@ import pandas as pd
 
 from ..data.schema import Timeframe
 from ..logging_setup import get_logger, is_dev_mode
+from .account import CANCEL_ACCOUNT_GUARD, AccountConfig, DailyAccountGuard
 from .base import BarContext, LoadedInput, RunSpec, TradingSystem
 from .orders import (
     CANCEL_END_OF_DATA,
@@ -128,6 +136,11 @@ class _OpenPosition:
     spread_source: str
     gap_fill: bool
     entry_seq: int
+    initial_risk_usd: float | None
+
+
+def _day(ns: int):  # noqa: ANN202 - datetime.date
+    return _ts(ns).date()
 
 
 class SystemSession:
@@ -155,6 +168,10 @@ class SystemSession:
         self.trades: list[TradeRecord] = []
         self.events: list[Event] = []
         self.orders_placed = 0
+        self.account = AccountConfig.from_params(self.params)
+        self.balance = self.account.initial_balance
+        self.guard = DailyAccountGuard(self.account)
+        self.guard_refused = 0
         self.max_concurrent = 0
         self.decision_bars = 0
         self.fill_bars = 0
@@ -254,21 +271,28 @@ class SystemSession:
                "close": float(dec.c[i]), "spread": int(dec.spread[i])}
         ctx = BarContext(now=now, symbol=self.run.symbol, decision_timeframe=self.decision_tf, index=i, bar=bar,
                          pending=self.pending_views(), positions=self.position_views(), frames=frames,
-                         close_ns=close_ns)
+                         close_ns=close_ns, balance=self.balance, entries_blocked=self.guard.blocked(_day(d_open)))
         actions = self.system.on_bar_close(self.state, ctx) or []
         self.decision_bars += 1
         if self._dev:
             logger.debug("decision %s close=%.5f pending=%d open=%d -> %d action(s)", now, bar["close"],
                          len(ctx.pending), len(ctx.positions), len(actions))
-        self._apply(actions, d_close, live_from_ns=d_close)
+        self._apply(actions, d_close, live_from_ns=d_close, day_ns=d_open)
 
-    def _apply(self, actions: list[Action], at_ns: int, live_from_ns: int) -> None:
+    def _apply(self, actions: list[Action], at_ns: int, live_from_ns: int, day_ns: int | None = None) -> None:
         for action in actions:
             if isinstance(action, PlaceOrder):
                 if action.order_id in self._used_ids:
                     raise ValueError(f"duplicate order_id {action.order_id!r}")
                 self._used_ids.add(action.order_id)
                 self.orders_placed += 1
+                if self.guard.blocked(_day(at_ns if day_ns is None else day_ns)):
+                    self.guard_refused += 1
+                    if self._dev:
+                        logger.debug("order %s refused: daily account guard active", action.order_id)
+                    self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_ACCOUNT_GUARD,
+                                         tag=action.tag, ref=action.ref), at_ns)
+                    continue
                 if action.expires_at is not None and int(pd.Timestamp(action.expires_at).value) <= at_ns:
                     self._emit(Expired(order_id=action.order_id, time=_ts(at_ns), tag=action.tag, ref=action.ref),
                                at_ns)
@@ -300,7 +324,7 @@ class SystemSession:
         self.events.append(event)
         actions = self.system.on_event(self.state, event) or []
         if actions:
-            self._apply(actions, at_ns, live_from_ns=at_ns + 1)
+            self._apply(actions, at_ns, live_from_ns=at_ns + 1, day_ns=at_ns)
 
     def _fill_bar(self, t: int, o: float, h: float, l: float, c: float, spread_points: int) -> None:  # noqa: E741
         self.fill_bars += 1
@@ -338,7 +362,9 @@ class SystemSession:
             if pos.sl is not None and pos.position_id in self._positions:
                 sl_hit = l <= pos.sl + EPS if pos.order.side == "buy" else h >= pos.sl - EPS
                 if sl_hit:
-                    self._close(pos, t, pos.sl, EXIT_SL, ambiguous=True)
+                    beyond = pos.sl >= pos.entry_price if pos.order.side == "buy" else pos.sl <= pos.entry_price
+                    # filled at/through an absolute stop: out at the fill price (never a phantom gain)
+                    self._close(pos, t, pos.entry_price if beyond else pos.sl, EXIT_SL, ambiguous=not beyond)
         self._last_bar = (t, float(c))
 
     def _activation_distance(self, order: PlaceOrder, h: float, l: float) -> float:  # noqa: E741
@@ -382,13 +408,21 @@ class SystemSession:
         digits = self.costs.digits
         sl = order.sl if order.sl is not None else (
             round(price - sign * order.sl_distance, digits) if order.sl_distance is not None else None)
-        tp = order.tp if order.tp is not None else (
-            round(price + sign * order.tp_distance, digits) if order.tp_distance is not None else None)
+        if order.tp is not None:
+            tp = order.tp
+        elif order.tp_distance is not None:
+            tp = round(price + sign * order.tp_distance, digits)
+        elif order.tp_r_multiple is not None and sl is not None and abs(price - sl) > EPS:
+            tp = round(price + sign * order.tp_r_multiple * abs(price - sl), digits)
+        else:
+            tp = None
+        risk = abs(price - sl) * self.costs.contract_size * order.volume if sl is not None else None
         spread_price, source = self.costs.spread_price(spread_points)
         self._seq += 1
         pos = _OpenPosition(position_id=self._next_position_id, order=order, placed_ns=working.placed_ns,
                             activated_ns=working.activated_ns, entry_ns=t, entry_price=float(price), sl=sl, tp=tp,
-                            spread_price=spread_price, spread_source=source, gap_fill=gap, entry_seq=self._seq)
+                            spread_price=spread_price, spread_source=source, gap_fill=gap, entry_seq=self._seq,
+                            initial_risk_usd=risk)
         self._next_position_id += 1
         self._positions[pos.position_id] = pos
         self.max_concurrent = max(self.max_concurrent, len(self._positions))
@@ -435,8 +469,18 @@ class SystemSession:
             exit_price=float(price), exit_reason=reason, gross_pnl=gross, spread_cost=spread_cost, commission=comm,
             net_pnl=net, ambiguous=ambiguous, gap_fill=pos.gap_fill, entry_spread_price=pos.spread_price,
             spread_source=pos.spread_source,  # type: ignore[arg-type]
-            entry_seq=pos.entry_seq, exit_seq=self._seq, meta=dict(order.meta))
+            entry_seq=pos.entry_seq, exit_seq=self._seq, meta=dict(order.meta), initial_risk_usd=pos.initial_risk_usd)
         self.trades.append(trade)
+        balance_before = self.balance
+        self.balance += net
+        stop = self.guard.on_exit(_day(t), net, balance_before)
+        if stop is not None:
+            if self._dev:
+                logger.debug("daily account guard: %s stop on %s (day pnl %.2f vs day-start balance %.2f): "
+                             "%d working order(s) cancelled", stop, _day(t), self.guard.day_pnl,
+                             self.guard.day_start_balance, len(self._orders))
+            for oid in list(self._orders):
+                self._cancel(oid, t, CANCEL_ACCOUNT_GUARD)
         if self._dev:
             logger.debug("exit %s %s @ %.5f reason=%s ambiguous=%s gross=%.2f net=%.2f tag=%s ref=%s",
                          order.order_id, order.side, price, reason, ambiguous, gross, net, order.tag, order.ref)
