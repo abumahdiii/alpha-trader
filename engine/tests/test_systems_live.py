@@ -51,6 +51,15 @@ class LimitLiveSystem(PriceBlocksSystem):
     live_presets: ClassVar[tuple[str, ...]] = ("E",)
 
 
+class GuardLiveSystem(PriceBlocksSystem):
+    """Test-only: V2-E (confirmation entries + daily loss guard) as a live preset, for the daily-stop paths."""
+
+    live_presets: ClassVar[tuple[str, ...]] = ("V2-E",)
+
+
+GUARD = GuardLiveSystem()
+
+
 class Recorder:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, str]] = []
@@ -84,12 +93,13 @@ def read_csv(path) -> list[dict[str, str]]:
 
 # ------------------------------------------------------------------------------------------- presets
 
-def test_live_preset_is_listed_and_equals_v2e_for_now() -> None:
+def test_live_preset_is_listed_and_equals_the_optimisation_pick() -> None:
     assert SYSTEM.live_presets == (PRESET,)
-    assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا با محافظ روزانه — لایو ۱"
+    assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1 در سشن آسیا، حد سود ۳R — لایو ۱"
     live, errors = SYSTEM.resolve_params(PRESET)
-    v2e, _ = SYSTEM.resolve_params("V2-E")
-    assert not errors and live == v2e
+    pick, _ = SYSTEM.resolve_params("V2-Base", {"confirm_distance": 2.0, "sl_buffer": 2.5, "rr": 3.0,
+                                                "s2_enabled": False, "session_filter": "asia"})
+    assert not errors and live == pick and live["daily_loss_limit"] is False
     assert SYSTEM.describe()["live_presets"] == [PRESET]
 
 
@@ -122,8 +132,19 @@ def test_no_blocks_for_the_day_is_refused(tmp_path) -> None:
 @pytest.mark.parametrize("start", ["00:00", "09:00", "15:37", "23:50"])
 def test_warmup_plus_live_steps_equals_batch(tmp_path, start: str) -> None:
     frames = day_frames()
-    expected = batch(frames)
+    expected = batch(frames, variant="V2-E", system=GUARD)
     assert len(expected.trades) >= 4 and expected.notes["halted_days"] == [DAY]
+    runner = make_runner(tmp_path / start.replace(":", ""), start=start, preset="V2-E", system=GUARD)
+    run_replay(runner, ReplayFeed(frames, Timeframe.M15, DAY_DATE))
+    assert runner.session.trades == expected.trades
+    assert runner.session.balance == pytest.approx(expected.final_balance)
+
+
+@pytest.mark.parametrize("start", ["00:00", "03:00", "09:00"])
+def test_real_live_preset_warmup_plus_steps_equals_batch(tmp_path, start: str) -> None:
+    frames = day_frames()
+    expected = batch(frames)
+    assert expected.trades  # the Asian-session S1 preset trades on the fixture day
     runner = make_runner(tmp_path / start.replace(":", ""), start=start)
     run_replay(runner, ReplayFeed(frames, Timeframe.M15, DAY_DATE))
     assert runner.session.trades == expected.trades
@@ -132,10 +153,10 @@ def test_warmup_plus_live_steps_equals_batch(tmp_path, start: str) -> None:
 
 def test_end_of_day_close_matches_batch_and_is_reported(tmp_path) -> None:
     frames = day_frames(seed=10, vol=0.5)
-    expected = batch(frames)
+    expected = batch(frames, variant="V2-E", system=GUARD)
     assert expected.trades[-1].exit_reason == "END_OF_DATA"
     rec = Recorder()
-    runner = make_runner(tmp_path, notifier=rec)
+    runner = make_runner(tmp_path, notifier=rec, preset="V2-E", system=GUARD)
     run_replay(runner, ReplayFeed(frames, Timeframe.M15, DAY_DATE))
     assert runner.session.trades == expected.trades
     summary = [c for c in rec.calls if c[0] == "summary"]
@@ -198,7 +219,7 @@ def test_alerts_only_after_start_and_warmup_is_journal_only(tmp_path) -> None:
 def test_daily_stop_alert_once(tmp_path) -> None:
     frames = day_frames()
     rec = Recorder()
-    runner = make_runner(tmp_path, notifier=rec)
+    runner = make_runner(tmp_path, notifier=rec, preset="V2-E", system=GUARD)
     run_replay(runner, ReplayFeed(frames, Timeframe.M15, DAY_DATE))
     stops = [c for c in rec.calls if c[0] == "stop"]
     assert len(stops) == 1 and stops[0][1] == "[بازپخش] توقف معاملات امروز"

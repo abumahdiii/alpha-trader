@@ -162,8 +162,10 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "V2-S2only": {"entry_mode": "confirm", "s1_enabled": False},
     "V2-E": {"entry_mode": "confirm", "daily_loss_limit": True},
     "V2-U": {"entry_mode": "confirm", "daily_loss_stop_pct": 3.0, "daily_profit_stop_pct": 6.0},
-    # Live preset 1 (placeholder = V2-E until the optimisation result is approved; replace this ONE dict).
-    LIVE_PRESET_1: {"entry_mode": "confirm", "daily_loss_limit": True},
+    # Live preset 1 = optimisation pick 20261208T154637Z_122d7f99 (approved by the user 2026-12-08):
+    # S1 only, Asian session, confirmation close >= $2 beyond the edge, SL $2.5 beyond the far edge, TP 3R, no daily guard.
+    LIVE_PRESET_1: {"entry_mode": "confirm", "confirm_distance": 2.0, "sl_buffer": 2.5, "rr": 3.0,
+                    "s2_enabled": False, "session_filter": "asia"},
 }
 
 VARIANT_TITLES_FA = {
@@ -181,7 +183,7 @@ VARIANT_TITLES_FA = {
     "V2-S2only": "V2 فقط پولبک (S2)",
     "V2-E": "V2 + سقف ضرر روزانه E",
     "V2-U": "V2 + توقف روزانه کاربر ‎-۳٪/+۶٪",
-    LIVE_PRESET_1: "بلوک تاییدی طلا با محافظ روزانه — لایو ۱",
+    LIVE_PRESET_1: "بلوک تاییدی طلا، فقط S1 در سشن آسیا، حد سود ۳R — لایو ۱",
 }
 
 
