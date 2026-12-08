@@ -95,11 +95,12 @@ def read_csv(path) -> list[dict[str, str]]:
 
 def test_live_preset_is_listed_and_equals_the_optimisation_pick() -> None:
     assert SYSTEM.live_presets == (PRESET,)
-    assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1 در سشن آسیا، حد سود ۳R — لایو ۱"
+    assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱"
     live, errors = SYSTEM.resolve_params(PRESET)
-    pick, _ = SYSTEM.resolve_params("V2-Base", {"confirm_distance": 2.0, "sl_buffer": 2.5, "rr": 3.0,
-                                                "s2_enabled": False, "session_filter": "asia"})
-    assert not errors and live == pick and live["daily_loss_limit"] is False
+    pick, _ = SYSTEM.resolve_params("V2-Base", {"confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
+                                                "s2_enabled": False, "daily_loss_limit": True,
+                                                "max_consecutive_losses": 2, "max_daily_losses": 3})
+    assert not errors and live == pick and live["session_filter"] == "all"
     assert SYSTEM.describe()["live_presets"] == [PRESET]
 
 
@@ -144,7 +145,7 @@ def test_warmup_plus_live_steps_equals_batch(tmp_path, start: str) -> None:
 def test_real_live_preset_warmup_plus_steps_equals_batch(tmp_path, start: str) -> None:
     frames = day_frames()
     expected = batch(frames)
-    assert expected.trades  # the Asian-session S1 preset trades on the fixture day
+    assert expected.trades  # the live S1 preset trades on the fixture day
     runner = make_runner(tmp_path / start.replace(":", ""), start=start)
     run_replay(runner, ReplayFeed(frames, Timeframe.M15, DAY_DATE))
     assert runner.session.trades == expected.trades
@@ -182,8 +183,9 @@ def test_alerts_only_after_start_and_warmup_is_journal_only(tmp_path) -> None:
     frames = day_frames()
     expected = batch(frames)
     start = pd.Timestamp(f"{DAY} 03:00", tz="UTC")
-    early = [t for t in expected.trades if t.placed_at < start]
-    late = [t for t in expected.trades if t.placed_at >= start]
+    # an order decided on the bar that closes exactly at the start belongs to the warm-up (journal only)
+    early = [t for t in expected.trades if t.placed_at <= start]
+    late = [t for t in expected.trades if t.placed_at > start]
     assert early and late  # the fixture has suggestions on both sides of the start
     rec = Recorder()
     runner = make_runner(tmp_path, start="03:00", notifier=rec)
@@ -211,7 +213,7 @@ def test_alerts_only_after_start_and_warmup_is_journal_only(tmp_path) -> None:
     events = read_csv(jdir / "events.csv")
     assert list(events[0]) == list(EVENT_COLUMNS)
     warm = [e for e in events if e["phase"] == "warmup"]
-    assert warm and all(pd.Timestamp(e["time_utc"]) < start for e in warm)
+    assert warm and all(pd.Timestamp(e["time_utc"]) <= start for e in warm)
     assert {e["event"] for e in events} >= {"order", "fill", "exit", "start", "summary"}
     assert (jdir / "session-t1.json").is_file()
 

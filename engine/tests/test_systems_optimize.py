@@ -68,8 +68,7 @@ def test_session_filter_default_is_all_and_version_3() -> None:
     assert SYSTEM.version == 3
     for name in SYSTEM.variants:
         params, errors = SYSTEM.resolve_params(name)
-        expected = "asia" if name == "XAU-Blocks-Live1" else "all"  # the live preset is the Asian-session pick
-        assert not errors and params["session_filter"] == expected, name
+        assert not errors and params["session_filter"] == "all", name
     _, errors = SYSTEM.resolve_params("Base", {"session_filter": "tokyo"})
     assert errors
 
