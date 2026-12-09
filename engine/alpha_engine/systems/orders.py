@@ -42,6 +42,7 @@ EXIT_TP = "TP"
 EXIT_SL = "SL"
 EXIT_MANUAL = "MANUAL"
 EXIT_END_OF_DATA = "END_OF_DATA"
+EXIT_INVALIDATED = "INVALIDATED"  # the system closed the position at market: its scenario failed
 
 CANCEL_BY_SYSTEM = "system"
 CANCEL_END_OF_DATA = "end_of_data"
@@ -112,7 +113,17 @@ class CancelOrder:
     reason: str = CANCEL_BY_SYSTEM
 
 
-Action = PlaceOrder | CancelOrder
+@dataclass(frozen=True)
+class ClosePosition:
+    """Close an open (simulated) position at MARKET: the open of the next fill bar (exit label ``reason``).
+
+    Ignored when the position is already closed by then (its SL/TP on an earlier bar)."""
+
+    position_id: int
+    reason: str = EXIT_INVALIDATED
+
+
+Action = PlaceOrder | CancelOrder | ClosePosition
 
 
 # ---------------------------------------------------------------------------------------------- events
@@ -281,7 +292,7 @@ class ExecutionCosts:
 
 
 __all__ = [
-    "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CancelOrder", "Cancelled", "EXIT_END_OF_DATA",
-    "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
+    "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CancelOrder", "Cancelled", "ClosePosition",
+    "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
     "OrderView", "PlaceOrder", "PositionView", "Side", "TradeRecord", "side_sign",
 ]

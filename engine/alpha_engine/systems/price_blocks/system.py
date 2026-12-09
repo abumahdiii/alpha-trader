@@ -49,7 +49,7 @@ from ...data.schema import Timeframe
 from ...data.symbols import SymbolSpec
 from ...logging_setup import get_logger, is_dev_mode
 from ...strategy.params import ParamSchema, ParamSpec
-from ..account import ACCOUNT_PARAM_SPECS, CANCEL_ACCOUNT_GUARD, pct_to_price_distance
+from ..account import ACCOUNT_PARAM_SPECS, CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET, pct_to_price_distance
 from ..base import BarContext, InputSpec, LoadedInput, RunSpec, TradingSystem
 from ..orders import (
     EXIT_MANUAL,
@@ -57,6 +57,7 @@ from ..orders import (
     Action,
     CancelOrder,
     Cancelled,
+    ClosePosition,
     Event,
     ExecutionCosts,
     Exited,
@@ -141,11 +142,15 @@ SCHEMA = ParamSchema([
               label_fa="فیلتر سشن برای سفارش جدید",
               description_fa="all = همه ساعت‌ها؛ asia = فقط close کندل تصمیم در ۰۰:۰۰ تا ۰۷:۰۰ UTC؛ "
                              "no_ny = بدون سفارش جدید وقتی close در ۱۲:۰۰ تا ۲۱:۰۰ UTC است"),
+    # --- v4: leave early when the scenario fails
+    ParamSpec(name="invalidation_exit", type="bool", default=False, label_fa="خروج زودتر با باطل شدن سناریو",
+              description_fa="اگر کندل M15 برخلاف جهت پوزیشن آن طرف بلوک بسته شود، پوزیشن در open کندل M1 بعد بسته می‌شود."),
     *ACCOUNT_PARAM_SPECS,
 ])
 
 LIVE_PRESET_1 = "XAU-Blocks-Live1"
-LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1,)
+LIVE_PRESET_2 = "XAU-Blocks-Live2"
+LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2)
 
 VARIANTS: dict[str, dict[str, Any]] = {
     "Base": {},
@@ -168,6 +173,14 @@ VARIANTS: dict[str, dict[str, Any]] = {
     LIVE_PRESET_1: {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
                     "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
                     "max_daily_losses": 3},
+    # Live preset 2 (user 2026-12-09): Live 1 + early exit when an M15 bar closes beyond the block against the
+    # position + open-risk budget 10 % of the balance (the live settings may change balance and budget).
+    LIVE_PRESET_2: {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
+                    "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
+                    "max_daily_losses": 3, "invalidation_exit": True, "max_open_risk_pct": 10.0},
+    "Live1-X": {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
+                "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
+                "max_daily_losses": 3, "invalidation_exit": True},
 }
 
 VARIANT_TITLES_FA = {
@@ -186,12 +199,14 @@ VARIANT_TITLES_FA = {
     "V2-E": "V2 + سقف ضرر روزانه E",
     "V2-U": "V2 + توقف روزانه کاربر ‎-۳٪/+۶٪",
     LIVE_PRESET_1: "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱",
+    LIVE_PRESET_2: "لایو ۱ + خروج با باطل شدن سناریو + سقف ریسک باز ۱۰٪ — لایو ۲",
+    "Live1-X": "لایو ۱ + خروج با باطل شدن سناریو (بدون سقف ریسک)",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 3
+    version: ClassVar[int] = 4
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -350,6 +365,14 @@ class PriceBlocksSystem(TradingSystem):
                 f"یا ‎+{float(params['daily_profit_stop_pct']):g}٪ موجودی ابتدای همان روز برسد، همه سفارش‌های در انتظار لغو و "
                 "تا پایان روز ورود جدیدی پذیرفته نمی‌شود. پوزیشن‌های باز بسته نمی‌شوند و تا خروج خودشان ادامه می‌دهند "
                 "(پس نتیجه روز ممکن است از حد عبور کند). روز بعد از نو شروع می‌شود.")
+        if params.get("invalidation_exit"):
+            out.append("خروج با باطل شدن سناریو: اگر کندل M15 برخلاف جهت پوزیشن باز آن طرف بلوک همان پوزیشن بسته شود "
+                       "(شکست برخلاف پوزیشن)، پوزیشن در open اولین کندل M1 بعد بسته می‌شود (دلیل INVALIDATED)؛ اگر پیش "
+                       "از آن حد ضرر یا حد سود خورده باشد همان حساب می‌شود.")
+        if float(params.get("max_open_risk_pct", 0.0)) > 0:
+            out.append(f"سقف ریسک باز {float(params['max_open_risk_pct']):g}٪ موجودی بسته‌شده: جمع ریسک پوزیشن‌های باز و "
+                       "سفارش‌های در انتظار (|ورود − حد ضرر| × اندازه قرارداد × لات) از آن بیشتر نمی‌شود؛ سفارش اضافی رد "
+                       "می‌شود (risk_budget). ورود Market با close کندل تایید تخمین زده می‌شود.")
         if params["daily_loss_limit"]:
             out.append(f"نسخه E: بعد از {int(params['max_consecutive_losses'])} ضرر پشت‌سرهم یا "
                        f"{int(params['max_daily_losses'])} ضرر در یک روز UTC (بر اساس زمان خروج)، سفارش‌های در انتظار "
@@ -412,6 +435,15 @@ class PriceBlocksSystem(TradingSystem):
                 bs.broken_dir = direction
                 bs.s2_placed = False
                 self._register_breakout(state, now, b, direction)
+                if p.get("invalidation_exit") and bs.open_position is not None:
+                    pos = next((x for x in ctx.positions if x.position_id == bs.open_position), None)
+                    if pos is not None and (pos.side == "buy") != (direction == "up"):
+                        actions.append(ClosePosition(pos.position_id))
+                        state.skip("invalidation_exit")
+                        if dev:
+                            logger.debug("[%s] %s position %d (%s %s) invalidated by the %s breakout of %s: close at "
+                                         "market", state.variant, now, pos.position_id, pos.side, pos.tag, direction,
+                                         b.block_id)
                 if dev:
                     logger.debug("[%s] %s breakout %s of %s (%.2f/%.2f) close=%.2f%s open_trade=%s", state.variant, now,
                                  direction, b.block_id, b.upper, b.lower, close, " (reverse)" if reverse else "",
@@ -622,7 +654,8 @@ class PriceBlocksSystem(TradingSystem):
         if isinstance(event, (Cancelled, Expired)):
             if bs.pending_order == event.order_id:
                 bs.pending_order, bs.pending_tag = None, None
-            if (isinstance(event, Cancelled) and event.reason in (CANCEL_DAILY_LOSS, CANCEL_ACCOUNT_GUARD)
+            if (isinstance(event, Cancelled)
+                    and event.reason in (CANCEL_DAILY_LOSS, CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET)
                     and event.tag == "S2"):
                 bs.s2_placed = False  # the pullback may be re-placed once the daily stop is over
             return []

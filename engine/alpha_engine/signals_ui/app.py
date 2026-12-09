@@ -8,6 +8,8 @@ Endpoints (JSON unless noted):
   ``?filename=``); validated by the system's input loader, saved to ``data/systems/price_blocks/blocks/``;
   ``GET /api/blocks`` -- saved files with their day coverage;
 * ``POST /api/session/start`` / ``POST /api/session/stop`` -- one session at a time (409 when busy);
+* ``POST /api/session/refresh`` -- "check now": an immediate MT5 poll, then the status with the market picture;
+* ``GET /api/settings`` / ``POST /api/settings`` -- the settings page (preset, block file, balance, risk budget);
 * ``GET /api/events?after=<seq>`` -- new alerts and console lines;
 * ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
@@ -54,15 +56,24 @@ class StartRequest(BaseModel):
     replay_date: str | None = None
     from_: str | None = Field(default=None, alias="from")
     symbol: str | None = None
+    initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
+    max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
 
     model_config = {"populate_by_name": True}
+
+
+class SettingsRequest(BaseModel):
+    preset: str | None = None
+    blocks_file: str | None = None
+    initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
+    max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
 
 
 class TrackRequest(BaseModel):
     date: str
     session_id: str
     order_id: str
-    status: Literal["taken", "skipped", "pending"]
+    status: Literal["taken", "skipped", "closed", "pending"]
     actual_entry: float | None = None
     actual_sl: float | None = None
     actual_tp: float | None = None
@@ -106,6 +117,8 @@ class StatusResponse(BaseModel):
     virtual_pnl_today: float = 0.0
     suggestions_today: int = 0
     processed_until_utc: str | None = None
+    market: dict[str, Any] | None = None
+    overrides: dict[str, Any] = {}
 
 
 class BlocksUploadResponse(BaseModel):
@@ -251,10 +264,30 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     @app.post("/api/session/start", response_model=StatusResponse)
     def start(req: StartRequest) -> dict[str, Any]:
         try:
+            saved = store.read_ui_settings(data_dir, system.name)
+            overrides = {k: (getattr(req, k) if getattr(req, k) is not None else saved.get(k))
+                         for k in ("initial_balance", "max_open_risk_pct")}
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
-                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol)
+                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides)
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
+
+    @app.post("/api/session/refresh", response_model=StatusResponse)
+    def refresh() -> dict[str, Any]:
+        return mgr.refresh()
+
+    @app.get("/api/settings")
+    def get_ui_settings() -> dict[str, Any]:
+        return store.read_ui_settings(data_dir, system.name)
+
+    @app.post("/api/settings")
+    def set_ui_settings(req: SettingsRequest) -> dict[str, Any]:
+        if req.preset is not None and req.preset not in system.live_presets:
+            raise _bad([f"نسخه «{req.preset}» برای لایو مجاز نیست."])
+        try:
+            return store.write_ui_settings(data_dir, system.name, req.model_dump())
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
 
     @app.post("/api/session/stop", response_model=StatusResponse)
     def stop() -> dict[str, Any]:

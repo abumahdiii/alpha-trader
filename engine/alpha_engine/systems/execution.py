@@ -39,6 +39,16 @@ order placed later on that UTC day is refused (a ``Cancelled`` event with the sa
 Open positions keep running to their own exits. A position whose fill is already at/beyond its stop-loss
 (possible with an absolute structural SL and a gap) is closed on the entry bar at the FILL price (reason SL).
 
+Open-risk budget (``max_open_risk_pct`` > 0, :mod:`alpha_engine.systems.account`): a new order whose estimated
+risk would take open positions + working orders past the budget is refused (``Cancelled``, reason ``risk_budget``).
+
+Market close (:class:`~alpha_engine.systems.orders.ClosePosition`): the position is closed at the OPEN of the
+next fill bar (before that bar's SL/TP checks), with the action's reason; ignored if it already exited.
+
+Live minute updates (:meth:`SystemSession.advance`): the fill bars of the decision bar that is still forming may
+be processed as soon as they close (exits, fills, expiries) -- they come before that decision bar's decision in
+the batch order too, so the trades are the same as one batch ``sync``.
+
 End of data (:meth:`SystemSession.finish`): remaining fill bars up to ``end`` are processed, open positions
 are closed at the LAST processed bar close with ``END_OF_DATA`` and working orders are cancelled.
 
@@ -62,7 +72,7 @@ import pandas as pd
 
 from ..data.schema import Timeframe
 from ..logging_setup import get_logger, is_dev_mode
-from .account import CANCEL_ACCOUNT_GUARD, AccountConfig, DailyAccountGuard
+from .account import CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET, AccountConfig, DailyAccountGuard
 from .base import BarContext, LoadedInput, RunSpec, TradingSystem
 from .orders import (
     CANCEL_END_OF_DATA,
@@ -71,6 +81,7 @@ from .orders import (
     Action,
     CancelOrder,
     Cancelled,
+    ClosePosition,
     Event,
     Exited,
     Expired,
@@ -120,6 +131,7 @@ class _WorkingOrder:
     placed_ns: int
     live_from_ns: int
     activated_ns: int | None
+    est_risk_usd: float | None = None
 
 
 @dataclass
@@ -164,6 +176,8 @@ class SystemSession:
         self._seq = 0
         self._cursor_ns = self._start_ns  # fill bars with open < cursor are done
         self._decision_cursor_ns = self._start_ns  # decision bars with open < this are done
+        self._last_decision_close_ns: int | None = None
+        self._pending_closes: dict[int, tuple[str, int]] = {}  # position id -> (reason, first fill bar open ns)
         self._last_bar: tuple[int, float] | None = None  # (open ns, close) of the last processed fill bar
         self.trades: list[TradeRecord] = []
         self.events: list[Event] = []
@@ -176,6 +190,7 @@ class SystemSession:
         self.balance = self.account.initial_balance
         self.guard = DailyAccountGuard(self.account)
         self.guard_refused = 0
+        self.risk_refused = 0
         self.max_concurrent = 0
         self.decision_bars = 0
         self.fill_bars = 0
@@ -202,6 +217,51 @@ class SystemSession:
                          sl=p.sl, tp=p.tp, tag=p.order.tag, ref=p.order.ref)
             for p in self._positions.values())
 
+    def open_risk_usd(self) -> float:
+        """Initial risk of the open positions + estimated risk of the working orders (USD, gross)."""
+        total = 0.0
+        for p in self._positions.values():
+            if p.initial_risk_usd is not None:
+                total += p.initial_risk_usd
+        for w in self._orders.values():
+            if w.est_risk_usd is not None:
+                total += w.est_risk_usd
+        return total
+
+    def risk_budget_usd(self) -> float | None:
+        return self.account.risk_budget(self.balance)
+
+    @property
+    def last_price(self) -> float | None:
+        """Close of the last processed fill bar."""
+        return None if self._last_bar is None else self._last_bar[1]
+
+    def advance(self, frames: Mapping[Timeframe, pd.DataFrame], until: pd.Timestamp) -> int:
+        """Live: process the fill bars that closed by ``until`` and belong to the decision bar still forming.
+
+        Never goes past the close of the next unprocessed decision bar (that decision must come first), so the
+        result equals the batch ``sync``. Returns the number of fill bars processed."""
+        if self.finished:
+            raise RuntimeError("session already finished")
+        dec_delta = self.decision_tf.seconds * 10**9
+        fill_delta = self.fill_tf.seconds * 10**9
+        base = self._last_decision_close_ns if self._last_decision_close_ns is not None else self._start_ns
+        limit_ns = min(base + dec_delta, self._end_ns)  # fill bars with open < limit precede the next decision
+        until_ns = min(int(pd.Timestamp(until).value), self._end_ns)
+        fill = _Bars.of(frames[self.fill_tf])
+        j0 = int(np.searchsorted(fill.t, max(self._cursor_ns, self._start_ns), side="left"))
+        done = 0
+        j = j0
+        while j < len(fill.t) and fill.t[j] < limit_ns and fill.t[j] + fill_delta <= until_ns:
+            self._fill_bar(int(fill.t[j]), fill.o[j], fill.h[j], fill.l[j], fill.c[j], int(fill.spread[j]))
+            self._cursor_ns = int(fill.t[j]) + fill_delta
+            done += 1
+            j += 1
+        if self._dev and done:
+            logger.debug("advance: %d %s bar(s) to %s (limit %s)", done, self.fill_tf.value, _ts(self._cursor_ns),
+                         _ts(limit_ns))
+        return done
+
     def sync(self, frames: Mapping[Timeframe, pd.DataFrame], until: pd.Timestamp) -> int:
         """Process every not-yet-processed decision bar that closed at or before ``until`` (and ``run.end``)."""
         if self.finished:
@@ -223,12 +283,11 @@ class SystemSession:
             # 1) fill bars up to the decision close
             j0 = int(np.searchsorted(fill.t, max(self._cursor_ns, self._start_ns), side="left"))
             j1 = int(np.searchsorted(fill.t, d_close - fill_delta, side="right"))
-            inside = 0
             for j in range(j0, j1):
                 self._fill_bar(int(fill.t[j]), fill.o[j], fill.h[j], fill.l[j], fill.c[j], int(fill.spread[j]))
-                if fill.t[j] >= d_open:
-                    inside += 1
-            if inside == 0:
+            # fill bars inside this decision bar, processed now or earlier by ``advance``
+            inside = j1 - int(np.searchsorted(fill.t, d_open, side="left"))
+            if inside <= 0:
                 # No fill-timeframe data inside this decision bar: use the decision bar itself (conservative
                 # ambiguous-candle rule applies to it).
                 self.fallback_fill_bars += 1
@@ -240,6 +299,7 @@ class SystemSession:
             # 2) decision at the close
             self._decide(i, d_open, d_close, dec, dec_frame, frames, close_ns)
             self._decision_cursor_ns = d_open + 1
+            self._last_decision_close_ns = d_close
             processed += 1
             i += 1
         return processed
@@ -301,8 +361,22 @@ class SystemSession:
                     self._emit(Expired(order_id=action.order_id, time=_ts(at_ns), tag=action.tag, ref=action.ref),
                                at_ns)
                     continue
+                est_risk = self._estimate_risk(action)
+                budget = self.account.risk_budget(self.balance)
+                if budget is not None:
+                    used = self.open_risk_usd()
+                    if est_risk is None or used + est_risk > budget + EPS:
+                        self.risk_refused += 1
+                        if self._dev:
+                            logger.debug("order %s refused: open risk %.2f + %s > budget %.2f (%.2f%% of %.2f)",
+                                         action.order_id, used, None if est_risk is None else round(est_risk, 2),
+                                         budget, self.account.max_open_risk_pct, self.balance)
+                        self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_RISK_BUDGET,
+                                             tag=action.tag, ref=action.ref), at_ns)
+                        continue
                 self._orders[action.order_id] = _WorkingOrder(order=action, placed_ns=at_ns,
-                                                              live_from_ns=live_from_ns, activated_ns=None)
+                                                              live_from_ns=live_from_ns, activated_ns=None,
+                                                              est_risk_usd=est_risk)
                 self.placed_log.append((action, _ts(at_ns)))
                 if self._dev:
                     logger.debug("order placed %s %s %s %s @ %s sl=%s/%s tp=%s/%s activate_within=%s expires=%s "
@@ -311,8 +385,28 @@ class SystemSession:
                                  action.activate_within, action.expires_at, action.tag, action.ref, action.reason_fa)
             elif isinstance(action, CancelOrder):
                 self._cancel(action.order_id, at_ns, action.reason)
+            elif isinstance(action, ClosePosition):
+                if action.position_id in self._positions and action.position_id not in self._pending_closes:
+                    self._pending_closes[action.position_id] = (action.reason, live_from_ns)
+                    if self._dev:
+                        logger.debug("close requested for position %d at %s (%s)", action.position_id, _ts(at_ns),
+                                     action.reason)
+                elif self._dev:
+                    logger.debug("close ignored: position %d is not open", action.position_id)
             else:
                 raise TypeError(f"unknown action {action!r}")
+
+    def _estimate_risk(self, order: PlaceOrder) -> float | None:
+        """Gross USD risk of an order at placement (``None`` = unknown: no stop-loss or no reference price)."""
+        size = self.costs.contract_size * order.volume
+        if order.sl_distance is not None and order.sl is None:
+            return order.sl_distance * size
+        if order.sl is None:
+            return None
+        ref = order.price if order.kind != "MARKET" else self.last_price
+        if ref is None:
+            return None
+        return abs(ref - order.sl) * size
 
     def _cancel(self, order_id: str, at_ns: int, reason: str) -> None:
         working = self._orders.pop(order_id, None)
@@ -343,10 +437,15 @@ class SystemSession:
                 if self._dev:
                     logger.debug("order expired %s at %s", oid, _ts(t))
                 self._emit(Expired(order_id=oid, time=_ts(t), tag=working.order.tag, ref=working.order.ref), t)
-        # 1) exits of positions opened earlier
+        # 1) exits of positions opened earlier (requested market closes first, at the open)
         for pid in list(self._positions):
             pos = self._positions.get(pid)
             if pos is None:
+                continue
+            close_req = self._pending_closes.get(pid)
+            if close_req is not None and close_req[1] <= t:
+                del self._pending_closes[pid]
+                self._close(pos, t, float(o), close_req[0], False)
                 continue
             hit = self._exit_check(pos, o, h, l)
             if hit is not None:
@@ -460,6 +559,7 @@ class SystemSession:
 
     def _close(self, pos: _OpenPosition, t: int, price: float, reason: str, ambiguous: bool) -> None:
         self._positions.pop(pos.position_id, None)
+        self._pending_closes.pop(pos.position_id, None)
         ambiguous = bool(ambiguous)  # numpy comparisons yield numpy.bool_
         price = float(price)
         order = pos.order

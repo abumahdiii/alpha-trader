@@ -5,7 +5,9 @@ Everything lives under ``<data>/systems/<system>/``:
 * ``blocks/<name>.csv`` -- uploaded block files (validated with the system's own input loader before saving);
 * ``live/<YYYY-MM-DD>/suggestions.csv`` + ``events.csv`` -- written by :class:`~alpha_engine.systems.live.Journal`
   (read-only here); replays are in ``live/replay-<YYYY-MM-DD>/``;
-* ``live/tracking.csv`` -- what the user did with each suggestion (taken / skipped / pending + actual prices),
+* ``live/ui_settings.json`` -- the settings page (preset, block file, account balance, open-risk budget);
+* ``live/tracking.csv`` -- what the user did with each suggestion (taken / skipped / closed = "I exited by hand" /
+  pending + actual prices),
   upserted by ``(date, session_id, order_id)``; every write goes to a temp file first and then replaces the file,
   so a crash can never leave a half-written tracking file.
 
@@ -46,7 +48,9 @@ from ..systems.base import TradingSystem
 logger = get_logger(__name__)
 
 TEHRAN_OFFSET = pd.Timedelta(hours=3, minutes=30)  # Iran Standard Time, no DST since 2022
-TRACK_STATUSES = ("taken", "skipped", "pending")
+TRACK_STATUSES = ("taken", "skipped", "closed", "pending")  # closed = taken, then exited by hand
+UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "initial_balance": 1000.0,
+                                        "max_open_risk_pct": 10.0}
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc")
 TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd")
@@ -86,6 +90,53 @@ def live_dir(data_dir: Path, system: str) -> Path:
 
 def tracking_path(data_dir: Path, system: str) -> Path:
     return live_dir(data_dir, system) / "tracking.csv"
+
+
+def ui_settings_path(data_dir: Path, system: str) -> Path:
+    return live_dir(data_dir, system) / "ui_settings.json"
+
+
+def read_ui_settings(data_dir: Path, system: str) -> dict[str, Any]:
+    import json
+
+    out = dict(UI_SETTINGS_DEFAULTS)
+    path = ui_settings_path(data_dir, system)
+    if path.is_file():
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                out.update({k: saved[k] for k in UI_SETTINGS_DEFAULTS if k in saved})
+        except (OSError, ValueError):
+            if is_dev_mode():
+                logger.debug("signals ui: unreadable settings %s", path, exc_info=True)
+    return out
+
+
+def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and save; returns the stored settings. Balance > 0, budget 0..100 % (0 = no cap)."""
+    import json
+
+    current = read_ui_settings(data_dir, system)
+    errors: list[str] = []
+    for key in ("initial_balance", "max_open_risk_pct"):
+        if key in values and values[key] is not None:
+            num = _num(values[key])
+            if num is None:
+                errors.append(f"مقدار {key} عدد معتبر نیست.")
+                continue
+            current[key] = num
+    for key in ("preset", "blocks_file"):
+        if key in values and values[key] is not None:
+            current[key] = str(values[key])[:200]
+    if not (1.0 <= float(current["initial_balance"]) <= 1e9):
+        errors.append("موجودی حساب باید بین ۱ و ۱۰۰۰۰۰۰۰۰۰ دلار باشد.")
+    if not (0.0 <= float(current["max_open_risk_pct"]) <= 100.0):
+        errors.append("سقف ریسک باید بین ۰ و ۱۰۰ درصد باشد.")
+    if errors:
+        raise StoreError(errors)
+    _atomic_write(ui_settings_path(data_dir, system),
+                  json.dumps(current, ensure_ascii=False, indent=2).encode("utf-8"))
+    return current
 
 
 def tehran(ts: Any) -> str:
@@ -261,7 +312,8 @@ def _outcome(events: list[dict[str, str]]) -> dict[str, Any]:
             reason = ev.get("reason") or ""
             out.update(exit_utc=ev.get("time_utc"), exit_price=_num(ev.get("price")), exit_reason=reason,
                        virtual_pnl=_num(ev.get("net_pnl")),
-                       virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod"}.get(reason, "closed"))
+                       virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod",
+                                       "INVALIDATED": "invalidated"}.get(reason, "closed"))
         elif kind in ("cancel", "expire") and out["virtual_status"] in ("pending", "open"):
             out.update(virtual_status="expired" if kind == "expire" else "cancelled", cancel_reason=ev.get("reason"))
     return out
@@ -358,6 +410,23 @@ def upsert_tracking(data_dir: Path, system: str, entry: Mapping[str, Any]) -> di
             errors.append(f"مقدار {col} عدد معتبر نیست: {value}")
         else:
             row[col] = num
+    if status == "closed" and row.get("actual_pnl_usd") in ("", None) and row.get("actual_exit") not in ("", None):
+        entry_price = row.get("actual_entry")
+        sugg = next((r for r in _read_csv(_journal_dir(data_dir, system, day, replay) / "suggestions.csv")
+                     if r.get("session_id") == sid and r.get("order_id") == oid), None)
+        fill = None
+        if entry_price in ("", None):
+            for ev in _read_csv(_journal_dir(data_dir, system, day, replay) / "events.csv"):
+                if ev.get("session_id") == sid and ev.get("order_id") == oid and ev.get("event") == "fill":
+                    fill = _num(ev.get("price"))
+            entry_price = fill
+        if sugg is not None and entry_price not in ("", None):
+            sign = 1.0 if (sugg.get("side") or "").lower() == "buy" else -1.0
+            volume = _num(sugg.get("volume")) or 0.01
+            contract = _contract_sizes(_journal_dir(data_dir, system, day, replay)).get(sid, DEFAULT_CONTRACT_SIZE)
+            row["actual_pnl_usd"] = round((float(row["actual_exit"]) - float(entry_price)) * sign * contract * volume, 2)
+            if row.get("actual_entry") in ("", None):
+                row["actual_entry"] = float(entry_price)
     note = str(entry.get("note") or "").replace("\r", " ").replace("\n", " ").strip()[:MAX_NOTE]
     if note[:1] in ("=", "+", "-", "@"):
         note = "'" + note  # never a spreadsheet formula
@@ -394,6 +463,8 @@ def _empty_bucket(key: str) -> dict[str, Any]:
 def _add(bucket: dict[str, Any], s: Mapping[str, Any]) -> None:
     bucket["suggestions"] += 1
     status = s.get("track_status")
+    if status == "closed":
+        status = "taken"  # exited by hand: still a taken suggestion
     if status == "taken":
         bucket["taken"] += 1
     elif status == "skipped":
@@ -459,5 +530,5 @@ def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> byt
 
 __all__ = ["EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
            "collect", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "parse_day",
-           "read_tracking", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "summary", "tehran",
-           "tracking_path", "upsert_tracking"]
+           "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "summary",
+           "tehran", "tracking_path", "ui_settings_path", "upsert_tracking", "write_ui_settings"]

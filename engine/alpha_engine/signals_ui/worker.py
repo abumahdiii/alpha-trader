@@ -10,7 +10,10 @@ attach) and the loops :func:`~alpha_engine.systems.live.run_live` / :func:`~alph
 * :class:`UiNotifier`: every alert goes to the event log AND to the usual notifier (console + beep + Windows toast,
   the same alerts as the CLI);
 * a stop flag: the live loop checks it before every wait/poll and its waits are ``Event.wait`` (a Stop is
-  immediate); a replay with a speed stops between bars. On Stop the interim day summary is printed, as on Ctrl+C.
+  immediate); a replay with a speed stops between bars. On Stop the interim day summary is printed, as on Ctrl+C;
+* :meth:`SessionManager.refresh` ("check now"): wakes the live loop for an immediate poll and returns the market
+  picture (:meth:`LiveSystemRunner.market_view`) once that poll is done;
+* account settings (balance, open-risk budget) from the settings page passed to the runner as overrides.
 
 The day ends at 24:00 UTC exactly as in the CLI; then the session is over (``ended_reason = "day_end"``) and a new
 day needs a new start (with that day's block file).
@@ -43,6 +46,7 @@ from ..systems.live import (
     LiveRefused,
     LiveSystemRunner,
     Notifier,
+    accepts_en,
     ReplayFeed,
     ToastNotifier,
     run_live,
@@ -113,12 +117,15 @@ class UiNotifier:
     inner: Notifier | None
     session_id: str = ""
 
-    def notify(self, title: str, body: str, *, kind: str) -> None:
+    def notify(self, title: str, body: str, *, kind: str, en: str | None = None) -> None:
         self.log.add(kind, title, body, session_id=self.session_id)
         if self.inner is None:
             return
         try:
-            self.inner.notify(title, body, kind=kind)
+            if en is not None and accepts_en(self.inner):
+                self.inner.notify(title, body, kind=kind, en=en)  # type: ignore[call-arg]
+            else:
+                self.inner.notify(title, body, kind=kind)
         except Exception:
             logger.warning("signals ui: notifier failed for %s", kind)
             if is_dev_mode():
@@ -192,6 +199,8 @@ class SessionManager:
         self._echo = echo if echo is not None else sys.stdout
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wake = threading.Event()  # set by stop() and refresh(): ends the current wait of the live loop
+        self._refresh = threading.Event()
         self._thread: threading.Thread | None = None
         self._runner: LiveSystemRunner | None = None
         self._loop_state = LiveLoopState()
@@ -208,7 +217,8 @@ class SessionManager:
 
     # ------------------------------------------------------------------------------------ start
     def start(self, *, preset: str, blocks_file: str, mode: str = "live", replay_date: str | None = None,
-              from_time: str | None = None, symbol: str | None = None) -> dict[str, Any]:
+              from_time: str | None = None, symbol: str | None = None,
+              overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             if self.running():
                 raise StartRefused(["یک جلسه در حال اجراست؛ اول آن را متوقف کنید."], status_code=409)
@@ -240,11 +250,13 @@ class SessionManager:
             try:
                 runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
                                                  settings=self.settings, notifier=notifier, replay_day=replay_day,
-                                                 from_offset=from_offset, start_mode="now")
+                                                 from_offset=from_offset, start_mode="now", overrides=overrides)
             except LiveRefused as exc:
                 raise StartRefused(exc.messages_fa) from None
             notifier.session_id = runner.journal.session_id
             self._stop.clear()
+            self._wake.clear()
+            self._refresh.clear()
             self._runner = runner
             self._loop_state = LiveLoopState()
             self._mt5 = {"state": "not_used"} if replay_day is not None else {"state": "connecting"}
@@ -329,11 +341,11 @@ class SessionManager:
                           "اتصال به ترمینال MT5 برقرار نشد؛ ترمینال را باز و لاگین کنید و دوباره شروع کنید.",
                           error=f"MT5 state={status.state}")
                 return
-            print(f"پیشنهاددهی لایو {self.system.name} / {runner.preset} روی {runner.symbol} برای "
-                  f"{runner.day.isoformat()} شروع شد (فقط پیشنهاد؛ هیچ سفارشی ارسال نمی‌شود).", file=out)
+            print(f"Live suggestions {self.system.name} / {runner.preset} on {runner.symbol} for "
+                  f"{runner.day.isoformat()} started (signal-only: no order is ever sent).", file=out)
             try:
-                run_live(runner, feed, clock=lambda: pd.Timestamp.now(tz="UTC"), sleep=self._stop.wait, out=out,
-                         state=self._loop_state, should_stop=self._stop.is_set)
+                run_live(runner, feed, clock=lambda: pd.Timestamp.now(tz="UTC"), sleep=self._sleep, out=out,
+                         state=self._loop_state, should_stop=self._stop.is_set, poll_now=self._take_refresh)
             except LiveRefused as exc:
                 self._end("refused", " ".join(exc.messages_fa), error=" ".join(exc.messages_fa))
                 return
@@ -350,6 +362,39 @@ class SessionManager:
                 except Exception:
                     if is_dev_mode():
                         logger.debug("adapter shutdown failed", exc_info=True)
+
+    def _sleep(self, seconds: float) -> None:
+        if self._wake.wait(seconds):
+            self._wake.clear()
+
+    def _take_refresh(self) -> bool:
+        if self._refresh.is_set():
+            self._refresh.clear()
+            return True
+        return False
+
+    def refresh(self, timeout: float = 20.0) -> dict[str, Any]:
+        """"Check now": poll MT5 immediately (live only) and return status + market picture after that poll."""
+        if self.running() and self._info.get("mode") == "live":
+            before = self._loop_state.polls
+            self._refresh.set()
+            self._wake.set()
+            deadline = pd.Timestamp.now(tz="UTC") + pd.Timedelta(seconds=timeout)
+            while self._loop_state.polls <= before and self.running() and pd.Timestamp.now(tz="UTC") < deadline:
+                threading.Event().wait(0.2)
+            if is_dev_mode():
+                logger.debug("signals ui: refresh poll %s (polls %d -> %d)",
+                             "done" if self._loop_state.polls > before else "timed out", before, self._loop_state.polls)
+        return self.status()
+
+    def market(self) -> dict[str, Any] | None:
+        runner = self._runner
+        if runner is None or not runner.warmed_up:
+            return None
+        try:
+            return runner.market_view()
+        except RuntimeError:  # a container changed size while being read; the next poll gets it
+            return None
 
     def _end(self, reason: str, message_fa: str, *, error: str | None = None) -> None:
         if self._info.get("ended_reason"):
@@ -368,6 +413,7 @@ class SessionManager:
         if thread is None or not thread.is_alive():
             return self.status()
         self._stop.set()
+        self._wake.set()
         thread.join(timeout)
         return self.status()
 
@@ -399,7 +445,7 @@ class SessionManager:
             "next_check_utc": iso_z(st.next_poll_at) if running and st.next_poll_at is not None else None,
             "last_error": self._info.get("last_error") or st.last_error,
             "polls": st.polls, "daily_stop": False, "daily_stop_days": [], "virtual_pnl_today": 0.0,
-            "suggestions_today": 0, "processed_until_utc": None,
+            "suggestions_today": 0, "processed_until_utc": None, "market": None, "overrides": {},
         }
         if runner is not None:
             try:
@@ -408,7 +454,8 @@ class SessionManager:
                 stops = []
             out.update(daily_stop=bool(stops), daily_stop_days=stops, virtual_pnl_today=round(runner.closed_net, 2),
                        suggestions_today=len(runner.session.placed_log),
-                       processed_until_utc=iso_z(runner.until) if runner.until is not None else None)
+                       processed_until_utc=iso_z(runner.until) if runner.until is not None else None,
+                       market=self.market(), overrides=dict(runner.overrides))
         return out
 
 
