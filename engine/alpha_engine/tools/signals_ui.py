@@ -50,7 +50,7 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None,
         open_browser: Callable[[str], Any] = webbrowser.open) -> int:
     args = build_parser().parse_args(argv)
     if not (1024 <= args.port <= 65535):
-        print("--port باید بین 1024 و 65535 باشد.", file=sys.stderr)
+        print("--port must be between 1024 and 65535.", file=sys.stderr)
         return 2
     out = _safe_out(sys.stdout)
     settings = settings or get_settings()
@@ -58,7 +58,7 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None,
     manager = SessionManager(settings, no_toast=args.no_toast, echo=out)
     app = create_app(settings, manager)
     url = f"http://{HOST}:{args.port}/"
-    print(f"رابط پیشنهادها: {url}  (فقط پیشنهاد؛ هیچ سفارشی ارسال نمی‌شود. توقف: Ctrl+C)", file=out)
+    print(f"Signals UI: {url}  (signal-only: no order is ever sent. Stop: Ctrl+C)", file=out)
     if not args.no_browser:
         threading.Timer(1.2, lambda: open_browser(url)).start()
     try:

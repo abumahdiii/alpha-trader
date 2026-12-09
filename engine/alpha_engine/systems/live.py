@@ -34,8 +34,11 @@ Feeds
   decision boundary at or before that time.
 * :class:`ReplayFeed`: a cached day, revealed one decision close at a time (no MT5 import, no connection).
 
-Scheduling (live): poll at every decision boundary + 5 s, retry at +20 s, +60 s and +180 s while the bar is not in
-yet, otherwise wait for the next boundary. MT5 errors never escape the loop: they are reported once, retried with a
+Scheduling (live): poll at every FILL-timeframe boundary + 5 s (every minute for M1), so virtual fills and exits
+(SL/TP, early exits) are reported within about a minute -- :meth:`SystemSession.advance` processes the closed fill
+bars of the decision bar still forming, with the same result as the batch. Decisions (new suggestions) still come
+at the decision boundaries; while a decision bar is not in yet the poll is retried at +20 s, +60 s and +180 s.
+``poll_now`` (the page's "check now" button) forces an immediate poll. MT5 errors never escape the loop: they are reported once, retried with a
 backoff (10, 20, 30, 60 s) and logged under DEV_MODE; Ctrl+C prints and journals the day summary.
 
 Worked example (V2 confirmation, block 3800/3799, sl_buffer 1.5, rr 2): the 10:15-10:30 M15 bar touches 3800 and
@@ -50,6 +53,7 @@ from __future__ import annotations
 import base64
 import csv
 import datetime as dt
+import inspect
 import json
 import subprocess
 import sys
@@ -67,13 +71,14 @@ from ..data.schema import Timeframe, iso_z
 from ..data.symbols import SymbolSpec
 from ..logging_setup import get_logger, is_dev_mode
 from ..strategy.params import params_hash
-from .account import CANCEL_ACCOUNT_GUARD
+from .account import CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET
 from .base import LoadedInput, RunSpec, TradingSystem
 from .execution import SystemSession
 from .orders import (
     CANCEL_BY_SYSTEM,
     CANCEL_END_OF_DATA,
     EXIT_END_OF_DATA,
+    EXIT_INVALIDATED,
     EXIT_MANUAL,
     EXIT_SL,
     EXIT_TP,
@@ -97,10 +102,14 @@ CANCEL_REASONS_FA = {
     "trend_filter": "فیلتر روند",
     "daily_loss_limit": "سقف ضرر روزانه",
     CANCEL_ACCOUNT_GUARD: "محافظ روزانه حساب",
+    CANCEL_RISK_BUDGET: "سقف ریسک پوزیشن‌های باز",
     CANCEL_END_OF_DATA: "پایان روز",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
 }
-EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)"}
+EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)",
+                   EXIT_INVALIDATED: "سناریو باطل شد"}
+# Params the user may change for a live session (settings page); everything else is the preset.
+LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct")
 
 
 class LiveRefused(ValueError):
@@ -131,7 +140,16 @@ def _fmt_price(value: float | None, digits: int) -> str:
 # ------------------------------------------------------------------------------------------- notifier
 
 class Notifier(Protocol):
+    """``notify(title, body, *, kind)``; a notifier may also accept ``en=`` (one English console line)."""
+
     def notify(self, title: str, body: str, *, kind: str) -> None: ...
+
+
+def accepts_en(notifier: Any) -> bool:
+    try:
+        return "en" in inspect.signature(notifier.notify).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def _default_beep() -> None:
@@ -151,11 +169,15 @@ class ConsoleNotifier:
     out: TextIO = field(default_factory=lambda: sys.stdout)
     beep: Callable[[], None] | None = _default_beep
 
-    def notify(self, title: str, body: str, *, kind: str) -> None:
+    def notify(self, title: str, body: str, *, kind: str, en: str | None = None) -> None:
+        """One English line when ``en`` is given (the console is English); else the title and body as before."""
         stamp = pd.Timestamp.now(tz="UTC").strftime("%H:%M:%S")
-        print(f"\n[{stamp} UTC] *** {title} ***", file=self.out)
-        for line in body.splitlines():
-            print(f"    {line}", file=self.out)
+        if en is not None:
+            print(f"[{stamp} UTC] {kind.upper():<7} {en}", file=self.out)
+        else:
+            print(f"\n[{stamp} UTC] *** {title} ***", file=self.out)
+            for line in body.splitlines():
+                print(f"    {line}", file=self.out)
         self.out.flush()
         if self.beep is not None:
             try:
@@ -209,8 +231,8 @@ class ToastNotifier:
     background: bool = True
     failures: int = 0
 
-    def notify(self, title: str, body: str, *, kind: str) -> None:
-        self.console.notify(title, body, kind=kind)
+    def notify(self, title: str, body: str, *, kind: str, en: str | None = None) -> None:
+        self.console.notify(title, body, kind=kind, en=en)
         if kind not in self.kinds:
             return
         cmd = toast_command(title, body)
@@ -306,6 +328,7 @@ class Snapshot:
     ask: float | None = None
     tick_utc: pd.Timestamp | None = None
     source: str = "mt5"
+    fill_until: pd.Timestamp | None = None  # fill bars that closed by this may be processed (live minute updates)
 
 
 def day_bounds(day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -341,8 +364,10 @@ class Mt5Feed:
     """Live data through :class:`~alpha_engine.market_data.MarketDataService` (read-only, incremental updates)."""
 
     def __init__(self, market: Any, symbol: str, timeframes: Sequence[Timeframe], decision_tf: Timeframe,
-                 day: dt.date, clock: Callable[[], dt.datetime] | None = None) -> None:
+                 day: dt.date, clock: Callable[[], dt.datetime] | None = None,
+                 fill_tf: Timeframe | None = None) -> None:
         self.market = market
+        self.fill_tf = fill_tf
         self.symbol = symbol
         self.timeframes = tuple(timeframes)
         self.decision_tf = decision_tf
@@ -402,8 +427,9 @@ class Mt5Feed:
         if is_dev_mode():
             logger.debug("live feed snapshot: pc=%s tick_utc=%s server_now=%s until=%s bid=%s ask=%s", pc_now,
                          tick_utc, server_now, until, bid, ask)
+        fill_until = floor_to(server_now, self.fill_tf) if self.fill_tf is not None else None
         return Snapshot(frames=closed_frames(frames, server_now), until=until, bid=bid, ask=ask, tick_utc=tick_utc,
-                        source="mt5")
+                        source="mt5", fill_until=fill_until)
 
 
 # ------------------------------------------------------------------------------------------- runner
@@ -414,6 +440,7 @@ class Alert:
     title: str
     body: str
     phase: str
+    en: str = ""  # one English line for the console
 
 
 class LiveSystemRunner:
@@ -421,13 +448,19 @@ class LiveSystemRunner:
 
     def __init__(self, system: TradingSystem, *, preset: str, symbol: str, inputs: Mapping[str, LoadedInput],
                  day: dt.date, started_at: pd.Timestamp, journal: Journal, notifier: Notifier,
-                 symbol_spec: SymbolSpec | None = None, replay: bool = False, start_mode: str = "day") -> None:
+                 symbol_spec: SymbolSpec | None = None, replay: bool = False, start_mode: str = "day",
+                 overrides: Mapping[str, Any] | None = None) -> None:
         if start_mode not in ("day", "now"):
             raise ValueError(f"unknown start_mode {start_mode!r}")
         if preset not in system.live_presets:
             allowed = "، ".join(system.live_presets) or "هیچ"
             raise LiveRefused([f"نسخه «{preset}» برای لایو مجاز نیست؛ فقط پریست‌های لایو اجرا می‌شوند ({allowed})."])
-        params, errors = system.resolve_params(preset)
+        overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
+        bad = sorted(set(overrides) - set(LIVE_OVERRIDABLE))
+        if bad:
+            raise LiveRefused([f"این تنظیمات در لایو قابل تغییر نیستند: {', '.join(bad)}"])
+        overrides = {k: v for k, v in overrides.items() if k in system.param_schema.names}
+        params, errors = system.resolve_params(preset, overrides)
         if errors:
             raise LiveRefused(errors)
         self.system = system
@@ -441,6 +474,8 @@ class LiveSystemRunner:
         self.phase_live = "replay" if replay else "live"
         self.journal = journal
         self.notifier = notifier
+        self._notifier_en = accepts_en(notifier)
+        self.overrides = dict(overrides)
         self.params = params
         self.params_hash = params_hash(params)
         problems = system.live_readiness(params, self.inputs, self.day_start if replay else
@@ -468,6 +503,9 @@ class LiveSystemRunner:
         self._announced: set[str] = set()
         self._closed_net = 0.0  # running net of the exits drained so far (for "جمع امروز")
         self._prefix = "[بازپخش] " if replay else ""
+        self.last_bid: float | None = None
+        self.last_ask: float | None = None
+        self.last_tick_utc: pd.Timestamp | None = None
 
     # -------------------------------------------------------------------------------- lifecycle
     @property
@@ -485,7 +523,7 @@ class LiveSystemRunner:
                 "preset_title_fa": self.system.variant_titles_fa.get(self.preset, self.preset),
                 "symbol": self.symbol, "day": self.day.isoformat(), "mode": self.phase_live,
                 "started_at_utc": iso_z(self.started_at), "session_id": self.journal.session_id,
-                "params": self.params, "params_hash": self.params_hash,
+                "params": self.params, "params_hash": self.params_hash, "overrides": self.overrides,
                 "inputs": {k: {"source": v.source, "sha256": v.sha256, "files": list(v.files)}
                            for k, v in self.inputs.items()},
                 "costs": self.costs.to_dict(), "signal_only": True}
@@ -520,7 +558,10 @@ class LiveSystemRunner:
             lines.append(f"پوزیشن مجازی باز: {p.tag} {p.side.capitalize()} از {_fmt_price(p.entry_price, self.digits)} "
                          f"SL {_fmt_price(p.sl, self.digits)} TP {_fmt_price(p.tp, self.digits)}")
         lines.append("فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.")
-        alert = Alert("start", f"{self._prefix}شروع پیشنهاددهی لایو {self.symbol}", "\n".join(lines), self.phase_live)
+        alert = Alert("start", f"{self._prefix}شروع پیشنهاددهی لایو {self.symbol}", "\n".join(lines), self.phase_live,
+                      en=f"START {self.system.name}/{self.preset} {self.symbol} {self.day.isoformat()} from "
+                         f"{self.run.start:%H:%M} UTC: {len(pending)} working order(s), {len(positions)} open "
+                         f"position(s); balance {self.session.balance:,.2f}, signal-only")
         self._emit_alert(alert, journal_row={"event": "start", "time_utc": iso_z(self.started_at)})
         return [alert]
 
@@ -534,11 +575,62 @@ class LiveSystemRunner:
         processed = self.session.sync(snapshot.frames, until)
         if self.until is None or until > self.until:
             self.until = until
+        minutes = 0
+        if snapshot.fill_until is not None:
+            minutes = self.session.advance(snapshot.frames, min(snapshot.fill_until, self.day_end))
+        self._remember_market(snapshot)
         new = self._drain(self.phase_live, snapshot)
         if is_dev_mode():
-            logger.debug("live step %s until=%s: %d decision bar(s), %d alert(s), balance %.2f", self.preset, until,
-                         processed, len(new), self.session.balance)
+            logger.debug("live step %s until=%s fill_until=%s: %d decision bar(s), %d fill bar(s), %d alert(s), "
+                         "balance %.2f", self.preset, until, snapshot.fill_until, processed, minutes, len(new),
+                         self.session.balance)
         return new
+
+    def _remember_market(self, snapshot: Snapshot) -> None:
+        if snapshot.bid is not None:
+            self.last_bid, self.last_ask, self.last_tick_utc = snapshot.bid, snapshot.ask, snapshot.tick_utc
+
+    def market_view(self) -> dict[str, Any]:
+        """Current picture for the page: price, open virtual positions (floating P&L, distance to SL/TP, what to
+        do), working orders, balance and open risk. Read-only; floating P&L is gross, on the bid."""
+        bid, ask = self.last_bid, self.last_ask
+        price = bid if bid is not None else self.session.last_price
+        size = self.costs.contract_size
+        orders = self._orders_by_id()
+        positions = []
+        for p in self.session.position_views():
+            sign = side_sign(p.side)
+            floating = None if price is None else round((price - p.entry_price) * sign * size * p.volume, 2)
+            to_sl = None if (price is None or p.sl is None) else round((price - p.sl) * sign, self.digits)
+            to_tp = None if (price is None or p.tp is None) else round((p.tp - price) * sign, self.digits)
+            action, action_fa = None, None
+            if to_sl is not None and to_sl <= 0:
+                action, action_fa = "sl_hit", "قیمت به حد ضرر رسید؛ پوزیشن را ببندید."
+            elif to_tp is not None and to_tp <= 0:
+                action, action_fa = "tp_hit", "قیمت به حد سود رسید؛ پوزیشن را ببندید."
+            elif to_sl is not None and p.sl is not None and abs(p.entry_price - p.sl) > 0 and \
+                    to_sl <= 0.25 * abs(p.entry_price - p.sl):
+                action, action_fa = "near_sl", "نزدیک حد ضرر است."
+            order = orders.get(p.order_id)
+            positions.append({
+                "order_id": p.order_id, "side": p.side, "volume": p.volume, "entry_utc": iso_z(p.entry_time),
+                "entry_price": p.entry_price, "sl": p.sl, "tp": p.tp, "strategy": p.tag, "block": p.ref,
+                "floating_usd": floating, "to_sl": to_sl, "to_tp": to_tp, "action": action, "action_fa": action_fa,
+                "risk_usd": None if p.sl is None else round(abs(p.entry_price - p.sl) * size * p.volume, 2),
+                "reason_fa": order.reason_fa if order is not None else ""})
+        pending = [{"order_id": o.order_id, "kind": o.kind, "side": o.side, "price": o.price, "strategy": o.tag,
+                    "block": o.ref, "placed_utc": iso_z(o.placed_at),
+                    "expires_utc": iso_z(_ts(o.expires_at)) if o.expires_at is not None else None}
+                   for o in self.session.pending_views()]
+        budget = self.session.risk_budget_usd()
+        return {"bid": bid, "ask": ask, "tick_utc": iso_z(self.last_tick_utc) if self.last_tick_utc is not None else None,
+                "last_price": price, "balance": round(self.session.balance, 2),
+                "initial_balance": float(self.params.get("initial_balance", 0.0)),
+                "open_risk_usd": round(self.session.open_risk_usd(), 2),
+                "risk_budget_usd": None if budget is None else round(budget, 2),
+                "max_open_risk_pct": float(self.params.get("max_open_risk_pct", 0.0)),
+                "positions": positions, "pending": pending,
+                "actions": [p for p in positions if p["action"] in ("sl_hit", "tp_hit")]}
 
     def end_of_day(self, frames: Mapping[Timeframe, pd.DataFrame]) -> list[Alert]:
         """Day over: process the rest, close virtually (END_OF_DATA, as the backtest) and print the summary."""
@@ -570,7 +662,10 @@ class LiveSystemRunner:
         if stops:
             lines.append("توقف روزانه: " + "، ".join(stops))
         title = f"{self._prefix}خلاصه روز {self.day.isoformat()} — {self.symbol}" + ("" if final else " (توقف با Ctrl+C)")
-        alert = Alert("summary", title, "\n".join(lines), self.phase_live)
+        alert = Alert("summary", title, "\n".join(lines), self.phase_live,
+                      en=f"SUMMARY {self.day.isoformat()} {self.symbol}: {len(trades)} virtual trade(s), {wins} win(s), "
+                         f"net {net:+.2f}, balance {self.session.balance:,.2f}, suggestions "
+                         f"{len(self.session.placed_log)}{'' if final else ' (stopped)'}")
         self._emit_alert(alert, journal_row={"event": "summary", "time_utc": iso_z(self.until or self.day_start),
                                              "net_pnl": round(net, 2)})
         return alert
@@ -648,7 +743,12 @@ class LiveSystemRunner:
         if late:
             lines.append("توجه: این پیشنهاد با تاخیر رسید (قطعی داده)؛ پیش از ورود وضعیت فعلی بازار را ببینید.")
         title = f"{self._prefix}پیشنهاد ورود {side} {self.symbol}"
-        alert = Alert("order", title, "\n".join(lines), phase)
+        where = (f"market (bid {_fmt_price(bid, self.digits)} / ask {_fmt_price(ask, self.digits)})"
+                 if order.kind == "MARKET" else f"{order.kind.lower()} {_fmt_price(order.price, self.digits)}")
+        alert = Alert("order", title, "\n".join(lines), phase,
+                      en=f"ENTRY {side.upper()} {self.symbol} {where} SL {_fmt_price(sl, self.digits)} TP "
+                         f"{_fmt_price(tp, self.digits)} vol {order.volume:g} {order.tag} block {order.ref} "
+                         f"id {order.order_id}{' (late)' if late else ''}")
         self._announced.add(order.order_id)
         self.journal.suggestion({
             "phase": phase, "order_id": order.order_id, "placed_utc": iso_z(placed_at), "strategy": order.tag,
@@ -675,7 +775,10 @@ class LiveSystemRunner:
             text = (f"ورود مجازی {event.side.capitalize()} {self.symbol} در {_fmt_price(event.price, self.digits)} "
                     f"({event.time:%H:%M} UTC)، SL {_fmt_price(event.sl, self.digits)}، TP "
                     f"{_fmt_price(event.tp, self.digits)} — {event.tag} بلوک {event.ref}")
-            alert = Alert("fill", f"{self._prefix}ورود مجازی", text, phase)
+            alert = Alert("fill", f"{self._prefix}ورود مجازی", text, phase,
+                          en=f"FILL  {event.side.upper()} {self.symbol} @ {_fmt_price(event.price, self.digits)} "
+                             f"({event.time:%H:%M} UTC) SL {_fmt_price(event.sl, self.digits)} TP "
+                             f"{_fmt_price(event.tp, self.digits)} {event.tag} block {event.ref} (virtual)")
             self._emit_alert(alert, journal_row={**base_row, "event": "fill", "price": event.price, "sl": event.sl,
                                                  "tp": event.tp, "reason": "gap_fill" if event.gap_fill else ""})
             return alert if phase != "warmup" else None
@@ -687,7 +790,15 @@ class LiveSystemRunner:
             body = (f"خروج در {_fmt_price(event.price, self.digits)} ({event.time:%H:%M} UTC)، سود/زیان خالص "
                     f"{event.net_pnl:+.2f} دلار{' (کندل مبهم)' if event.ambiguous else ''}\n"
                     f"{event.tag} بلوک {event.ref} | جمع امروز: {day_net:+.2f} دلار")
-            alert = Alert("exit", title, body, phase)
+            if event.reason == EXIT_INVALIDATED:
+                title = f"{self._prefix}خروج زودتر {event.side.capitalize()} {self.symbol} — سناریو باطل شد"
+                body = ("کندل ۱۵ دقیقه‌ای برخلاف پوزیشن آن طرف بلوک بسته شد؛ پوزیشن را همین الان در قیمت بازار "
+                        "ببندید.\n" + body)
+            alert = Alert("exit", title, body, phase,
+                          en=f"EXIT  {event.side.upper()} {self.symbol} @ {_fmt_price(event.price, self.digits)} "
+                             f"({event.time:%H:%M} UTC) {event.reason} net {event.net_pnl:+.2f} "
+                             f"{'(ambiguous) ' if event.ambiguous else ''}day {day_net:+.2f} {event.tag} block "
+                             f"{event.ref} (virtual)")
             self._emit_alert(alert, journal_row={**base_row, "event": "exit", "price": event.price,
                                                  "net_pnl": round(event.net_pnl, 2), "reason": event.reason},
                              notify=phase != "warmup")
@@ -707,7 +818,9 @@ class LiveSystemRunner:
                 body = f"سفارش {event.order_id} (بلوک {event.ref}) پذیرفته نشد: {reason_fa}."
             # an order refused before it was ever suggested (daily stop) is journal-only
             notify = phase != "warmup" and announced
-            alert = Alert("cancel", title, body, phase)
+            alert = Alert("cancel", title, body, phase,
+                          en=f"{'EXPIRE' if expired else 'CANCEL'} {event.order_id} block {event.ref} ({reason})"
+                             f"{'' if announced else ' - never suggested'}")
             self._emit_alert(alert, journal_row={**base_row, "event": "expire" if expired else "cancel",
                                                  "reason": reason}, notify=notify)
             return alert if notify else None
@@ -727,7 +840,8 @@ class LiveSystemRunner:
                    "daily_loss_limit": "سقف تعداد ضرر روزانه"}.get(reason, reason)
             body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز UTC ({day}) پیشنهاد جدیدی داده "
                     "نمی‌شود. پوزیشن‌های باز را خودتان مدیریت کنید.")
-            alert = Alert("stop", f"{self._prefix}توقف معاملات امروز", body, phase)
+            alert = Alert("stop", f"{self._prefix}توقف معاملات امروز", body, phase,
+                          en=f"DAILY STOP {day} ({reason}): no new suggestions until 24:00 UTC")
             self._emit_alert(alert, journal_row={"event": "daily_stop", "time_utc": iso_z(self.until or self.day_start),
                                                  "reason": reason}, notify=phase != "warmup")
             if phase != "warmup":
@@ -744,7 +858,10 @@ class LiveSystemRunner:
             return
         self.alerts.append(alert)
         try:
-            self.notifier.notify(alert.title, alert.body, kind=alert.kind)
+            if self._notifier_en and alert.en:
+                self.notifier.notify(alert.title, alert.body, kind=alert.kind, en=alert.en)  # type: ignore[call-arg]
+            else:
+                self.notifier.notify(alert.title, alert.body, kind=alert.kind)
         except Exception:  # a notifier must never break the loop
             logger.warning("notifier failed for %s", alert.kind)
             if is_dev_mode():
@@ -787,22 +904,32 @@ class LiveLoopState:
     stopped: bool = False  # ended by ``should_stop`` (not by the end of the day)
 
 
-def next_poll_time(now: pd.Timestamp, processed_until: pd.Timestamp | None, tf: Timeframe) -> pd.Timestamp:
-    """First poll time strictly after ``now`` (= the last poll): boundary + 5 s, retries at +20/+60/+180 s while that
-    boundary is not processed yet, else the next boundary + 5 s."""
+def next_poll_time(now: pd.Timestamp, processed_until: pd.Timestamp | None, tf: Timeframe,
+                   fill_tf: Timeframe | None = None) -> pd.Timestamp:
+    """First poll time strictly after ``now`` (= the last poll): decision boundary + 5 s, retries at +20/+60/+180 s
+    while that boundary is not processed yet, else the next decision boundary + 5 s. With ``fill_tf`` (live minute
+    updates) also every fill boundary + 5 s, whichever comes first."""
     boundary = floor_to(now, tf)
+    target = boundary + tf.delta + pd.Timedelta(seconds=POLL_OFFSETS_S[0])
     if processed_until is None or processed_until < boundary:
         for offset in POLL_OFFSETS_S:
             t = boundary + pd.Timedelta(seconds=offset)
             if t > now:
-                return t
-    return boundary + tf.delta + pd.Timedelta(seconds=POLL_OFFSETS_S[0])
+                target = t
+                break
+    if fill_tf is not None:
+        fb = floor_to(now, fill_tf) + pd.Timedelta(seconds=POLL_OFFSETS_S[0])
+        if fb <= now:
+            fb += fill_tf.delta
+        target = min(target, fb)
+    return target
 
 
 def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.Timestamp],
              sleep: Callable[[float], None] = time.sleep, out: TextIO | None = None,
              max_polls: int | None = None, state: LiveLoopState | None = None,
-             should_stop: Callable[[], bool] | None = None) -> list[Alert]:
+             should_stop: Callable[[], bool] | None = None, poll_now: Callable[[], bool] | None = None,
+             minute_updates: bool = True) -> list[Alert]:
     """The live loop (module docstring). Returns the alerts; ends at the end of the UTC day (or ``max_polls``, or
     as soon as ``should_stop()`` is true -- checked before every wait and poll; then ``state.stopped`` is set and
     the day is NOT finished, the caller prints the interim summary as for Ctrl+C)."""
@@ -811,6 +938,8 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
     stop_requested = should_stop or (lambda: False)
     alerts: list[Alert] = []
     tf = runner.system.decision_timeframe
+    fill_tf = runner.system.fill_timeframe if minute_updates else None
+    poll_requested = poll_now or (lambda: False)
     grace = pd.Timedelta(seconds=POLL_OFFSETS_S[0])
     last_frames: dict[Timeframe, pd.DataFrame] | None = None
 
@@ -830,7 +959,7 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
             state.attempts += 1
             if state.down_since is None:
                 state.down_since = clock()
-                print(f"اتصال یا داده MT5 در دسترس نیست؛ هر چند ثانیه دوباره تلاش می‌کنم ({exc}).", file=out)
+                print(f"MT5 connection or data unavailable; retrying every few seconds ({exc}).", file=out)
                 runner.journal.event({"phase": runner.phase_live, "event": "error", "time_utc": iso_z(clock()),
                                       "reason": "mt5_down", "message_fa": str(exc)})
             logger.warning("live: data unavailable (attempt %d, retry in %d s)", state.attempts, delay)
@@ -839,7 +968,7 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
             sleep(delay)
             return None
         if state.down_since is not None:
-            print(f"اتصال MT5 برقرار شد (قطعی از {state.down_since:%H:%M:%S} UTC).", file=out)
+            print(f"MT5 connection restored (down since {state.down_since:%H:%M:%S} UTC).", file=out)
             runner.journal.event({"phase": runner.phase_live, "event": "reconnected", "time_utc": iso_z(clock())})
             state.down_since, state.attempts = None, 0
             state.last_error = None  # recovered (the outage stays in the journal and the console)
@@ -874,10 +1003,10 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
                 logger.exception("live: end-of-day processing failed")
             break
         # scheduled from the LAST poll (recomputing from "now" would keep sliding the target ahead)
-        target = next_poll_time(last_poll_at, runner.until, tf)
+        target = next_poll_time(last_poll_at, runner.until, tf, fill_tf)
         state.next_poll_at = target
         wait = (target - now).total_seconds()
-        if wait > 0:
+        if wait > 0 and not poll_requested():
             sleep(min(wait, 30.0))
             continue
         snap = poll()
@@ -895,7 +1024,8 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
     return alerts
 
 
-__all__ = ["Alert", "ConsoleNotifier", "EVENT_COLUMNS", "FeedUnavailable", "Journal", "LiveLoopState", "LiveRefused",
+__all__ = ["Alert", "ConsoleNotifier", "EVENT_COLUMNS", "FeedUnavailable", "Journal", "LIVE_OVERRIDABLE",
+           "LiveLoopState", "LiveRefused", "accepts_en",
            "LiveSystemRunner", "Mt5Feed", "Notifier", "ReplayFeed", "SUGGESTION_COLUMNS", "Snapshot", "ToastNotifier",
            "closed_frames", "day_bounds", "floor_to", "next_poll_time", "run_live", "run_replay", "toast_command",
            "toast_script"]

@@ -456,3 +456,45 @@ def test_run_live_should_stop_and_observable_state(tmp_path) -> None:
     assert run_live(runner2, feed, clock=clock, sleep=clock.sleep, out=io.StringIO(), state=state2,  # type: ignore[arg-type]
                     should_stop=lambda: True) == []
     assert state2.stopped and state2.polls == 0 and not runner2.warmed_up
+
+
+# ------------------------------------------------------------------------------------- live v2 (2026-12-09)
+
+def test_settings_api_roundtrip_and_refusals(env) -> None:
+    client = env["client"]
+    assert client.get("/api/settings").json()["max_open_risk_pct"] == 10.0
+    r = client.post("/api/settings", json={"initial_balance": 400, "max_open_risk_pct": 2.5,
+                                           "preset": "XAU-Blocks-Live2"})
+    assert r.status_code == 200 and r.json()["initial_balance"] == 400.0
+    assert client.get("/api/settings").json()["preset"] == "XAU-Blocks-Live2"
+    assert client.post("/api/settings", json={"preset": "V2-E"}).status_code == 400
+    assert client.post("/api/settings", json={"max_open_risk_pct": 500}).status_code == 422
+
+
+def test_replay_uses_saved_account_settings_and_reports_market(env) -> None:
+    client, mgr = env["client"], env["mgr"]
+    upload(client, grid_blocks())
+    client.post("/api/settings", json={"initial_balance": 250, "max_open_risk_pct": 4})
+    r = client.post("/api/session/start", json={"preset": "XAU-Blocks-Live2", "blocks_file": "blocks.csv",
+                                                "mode": "replay", "replay_date": DAY})
+    assert r.status_code == 200, r.text
+    assert mgr.wait(30)
+    st = client.get("/api/status").json()
+    assert st["overrides"] == {"initial_balance": 250.0, "max_open_risk_pct": 4.0}
+    assert st["market"] is not None and st["market"]["initial_balance"] == 250.0
+    assert client.post("/api/session/refresh").status_code == 200  # no live session: just the status
+
+
+def test_track_closed_status_is_accepted(env) -> None:
+    client, mgr = env["client"], env["mgr"]
+    upload(client, grid_blocks())
+    start_replay(client)
+    assert mgr.wait(30)
+    rows = client.get(f"/api/suggestions?date={DAY}&mode=replay").json()["suggestions"]
+    assert rows
+    s = rows[0]
+    r = client.post("/api/track", json={"date": DAY, "session_id": s["session_id"], "order_id": s["order_id"],
+                                        "status": "closed", "actual_entry": 3800.0, "actual_exit": 3801.0})
+    assert r.status_code == 200, r.text
+    sign = 1 if s["side"] == "buy" else -1
+    assert r.json()["row"]["actual_pnl_usd"] == pytest.approx(sign * 1.0)

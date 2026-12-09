@@ -94,14 +94,14 @@ def read_csv(path) -> list[dict[str, str]]:
 # ------------------------------------------------------------------------------------------- presets
 
 def test_live_preset_is_listed_and_equals_the_optimisation_pick() -> None:
-    assert SYSTEM.live_presets == (PRESET,)
+    assert SYSTEM.live_presets == (PRESET, "XAU-Blocks-Live2")
     assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱"
     live, errors = SYSTEM.resolve_params(PRESET)
     pick, _ = SYSTEM.resolve_params("V2-Base", {"confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
                                                 "s2_enabled": False, "daily_loss_limit": True,
                                                 "max_consecutive_losses": 2, "max_daily_losses": 3})
     assert not errors and live == pick and live["session_filter"] == "all"
-    assert SYSTEM.describe()["live_presets"] == [PRESET]
+    assert SYSTEM.describe()["live_presets"] == [PRESET, "XAU-Blocks-Live2"]
 
 
 def test_live_presets_must_be_variants() -> None:
@@ -339,7 +339,7 @@ class FakeMt5Feed:
             raise FeedUnavailable("MT5 is not connected")
         server_now = at - pd.Timedelta(seconds=2)  # the last tick is a little behind
         return Snapshot(frames=closed_frames(self.frames, server_now), until=server_now.floor("15min"), bid=3801.2,
-                        ask=3801.5, tick_utc=server_now)
+                        ask=3801.5, tick_utc=server_now, fill_until=server_now.floor("1min"))
 
 
 def test_run_live_loop_with_disconnect_matches_batch(tmp_path) -> None:
@@ -355,12 +355,24 @@ def test_run_live_loop_with_disconnect_matches_batch(tmp_path) -> None:
     assert runner.finished and clock.now >= DAY_END
     assert runner.session.trades == batch(frames).trades
     assert feed.failures >= 3
-    assert "در دسترس نیست" in out.getvalue() and "برقرار شد" in out.getvalue()
+    assert "unavailable" in out.getvalue() and "restored" in out.getvalue()
     events = read_csv(Journal.dir_for(tmp_path, SYSTEM.name, DAY_DATE, replay=False) / "events.csv")
     assert {"error", "reconnected", "start", "summary"} <= {e["event"] for e in events}
     orders = [c for c in rec.calls if c[0] == "order"]
     assert orders and all("Bid 3801.20 / Ask 3801.50" in body for _, _, body in orders)
-    # polls are scheduled around the M15 boundaries, not in a busy loop
+    # polls every minute (virtual fills/exits within a minute) and around the M15 boundaries, not in a busy loop
+    assert feed.calls < 24 * 60 + 4 * 96 + 20
+
+
+def test_run_live_without_minute_updates_polls_at_m15_only_and_matches_batch(tmp_path) -> None:
+    frames = day_frames()
+    clock = FakeClock(pd.Timestamp(f"{DAY} 02:07:30", tz="UTC"))
+    feed = FakeMt5Feed(frames, clock, down=(DAY_END, DAY_END))
+    runner = make_runner(tmp_path, start="02:07", replay=False, notifier=Recorder())
+    runner.started_at = clock()
+    run_live(runner, feed, clock=clock, sleep=clock.sleep, out=io.StringIO(),  # type: ignore[arg-type]
+             minute_updates=False)
+    assert runner.finished and runner.session.trades == batch(frames).trades
     assert feed.calls < 4 * 96 + 20
 
 
@@ -418,8 +430,8 @@ def test_cli_replay_end_to_end(tmp_path, make_settings) -> None:
 
 
 @pytest.mark.parametrize(("args", "code", "fragment"), [
-    (["--preset", "V2-E"], 2, "برای لایو مجاز نیست"),
-    (["--preset", PRESET, "--replay", "2026-13-01"], 2, "آرگومان نامعتبر"),
+    (["--preset", "V2-E"], 2, "may not run live"),
+    (["--preset", PRESET, "--replay", "2026-13-01"], 2, "Invalid argument"),
     (["--preset", PRESET, "--replay", DAY, "--from", "25:00"], 2, "HH:MM"),
     (["--preset", PRESET, "--replay", "2026-11-30"], 1, "هیچ بلوکی برای 2026-11-30"),
 ])
@@ -457,7 +469,7 @@ def test_cli_live_refuses_cleanly_when_mt5_is_not_connected(tmp_path, make_setti
     code = live_system.run(["--system", "price_blocks", "--preset", PRESET, "--symbol", "XAUUSD.x",
                             "--input", f"blocks={blocks}", "--no-toast"], settings=settings, out=out,
                            notifier=Recorder(), adapter=DownAdapter())
-    assert code == 2 and "اتصال به ترمینال MT5 برقرار نشد" in out.getvalue() and DownAdapter.shut
+    assert code == 2 and "Could not attach to the MT5 terminal" in out.getvalue() and DownAdapter.shut
 
 
 # ------------------------------------------------------------------------------ fresh start ("now")

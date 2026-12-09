@@ -11,7 +11,7 @@ Usage (from ``engine/``)::
         --symbol XAUUSD.x --input blocks=<csv> --replay 2026-12-03 [--from 09:00] [--speed 0] [--no-toast]
 
 Only the system's live presets are accepted, and the inputs must be valid for the day (price blocks: at least one
-block of that day). Alerts: console + beep, plus a Windows toast unless ``--no-toast``. Journal:
+block of that day). Console lines are English (the toast and the journal are Persian). Alerts: console + beep, plus a Windows toast unless ``--no-toast``. Journal:
 ``<data>/systems/<system>/live/<YYYY-MM-DD>/`` (replays: ``.../live/replay-<YYYY-MM-DD>/``). Ctrl+C stops and
 prints the day summary. Exit code 0 = done, 1 = refused (inputs/data), 2 = bad arguments or MT5 unavailable.
 See :mod:`alpha_engine.systems.live`.
@@ -87,37 +87,37 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
     try:
         system = default_registry.get(args.system)
     except UnknownSystemError:
-        print(f"سیستم ناشناخته: {args.system} (موجود: {', '.join(default_registry.names())})", file=out)
+        print(f"Unknown system: {args.system} (available: {', '.join(default_registry.names())})", file=out)
         return 2
     if not isinstance(system, TradingSystem):
-        print(f"{args.system} سیستم سفارش‌محور نیست و اجرای لایو این ابزار را ندارد.", file=out)
+        print(f"{args.system} is not an order-based system; this tool cannot run it live.", file=out)
         return 2
     if args.preset not in system.live_presets:
-        allowed = "، ".join(system.live_presets) or "هیچ"
-        print(f"نسخه «{args.preset}» برای لایو مجاز نیست. پریست‌های لایو {system.name}: {allowed}.", file=out)
+        allowed = ", ".join(system.live_presets) or "none"
+        print(f"Preset '{args.preset}' may not run live. Live presets of {system.name}: {allowed}.", file=out)
         return 2
     try:
         symbol = validate_symbol_name(args.symbol)
         replay_day = dt.date.fromisoformat(args.replay) if args.replay else None
         from_offset = _parse_hm(args.from_time)
     except ValueError as exc:
-        print(f"آرگومان نامعتبر: {exc}", file=out)
+        print(f"Invalid argument: {exc}", file=out)
         return 2
     if args.speed < 0:
-        print("--speed نمی‌تواند منفی باشد.", file=out)
+        print("--speed cannot be negative.", file=out)
         return 2
     sources: dict[str, list[Path]] = {}
     for item in args.input:
         name, sep, paths = item.partition("=")
         parts = [p.strip() for p in paths.split(",") if p.strip()]
         if not sep or not name.strip() or not parts:
-            print(f"--input باید به شکل NAME=PATH[,PATH...] باشد: {item}", file=out)
+            print(f"--input must look like NAME=PATH[,PATH...]: {item}", file=out)
             return 2
         sources.setdefault(name.strip(), []).extend(Path(p) for p in parts)
     try:
         loaded = load_inputs(system, {k: (v[0] if len(v) == 1 else v) for k, v in sources.items()})
     except SystemRunError as exc:
-        print("اجرا انجام نشد:", file=out)
+        print("Not run:", file=out)
         for message in exc.messages_fa:
             print(f"  - {message}", file=out)
         return 1
@@ -131,12 +131,12 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
                                                 from_offset=from_offset,
                                                 start_mode="day" if args.from_day_start else "now")
     except LiveRefused as exc:
-        print("اجرای لایو انجام نشد:", file=out)
+        print("Live run refused:", file=out)
         for message in exc.messages_fa:
             print(f"  - {message}", file=out)
         return 1
     if symbol_spec is None:
-        print(f"هشدار: مشخصات نماد {symbol} در کش نیست؛ point=0.01 و digits=2 فرض شد.", file=out)
+        print(f"Warning: no cached symbol spec for {symbol}; assuming point=0.01 and digits=2.", file=out)
 
     if replay_day is not None:
         return _replay(runner, system, cache, symbol, runner.day, args.speed, out)
@@ -146,7 +146,8 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
 def build_live_runner(system: TradingSystem, *, preset: str, symbol: str, inputs: Any, settings: Settings,
                       notifier: Notifier, replay_day: dt.date | None = None,
                       from_offset: pd.Timedelta = pd.Timedelta(0), start_mode: str = "now",
-                      now: pd.Timestamp | None = None) -> tuple[LiveSystemRunner, Any]:
+                      now: pd.Timestamp | None = None,
+                      overrides: dict[str, Any] | None = None) -> tuple[LiveSystemRunner, Any]:
     """The runner + journal of one session, exactly as the CLI builds it (shared with the signals UI).
 
     Live: today's UTC day, started now, journal ``live/<day>/`` appended with session id ``HHMMSS``. Replay: the
@@ -165,7 +166,7 @@ def build_live_runner(system: TradingSystem, *, preset: str, symbol: str, inputs
                       fresh=replay_day is not None)
     runner = LiveSystemRunner(system, preset=preset, symbol=symbol, inputs=inputs, day=day, started_at=started_at,
                               journal=journal, notifier=notifier, symbol_spec=symbol_spec,
-                              replay=replay_day is not None, start_mode=start_mode)
+                              replay=replay_day is not None, start_mode=start_mode, overrides=overrides)
     return runner, symbol_spec
 
 
@@ -197,7 +198,8 @@ def connect_live_feed(settings: Settings, system: TradingSystem, symbol: str, da
         market.cache.write_spec(spec, "mt5")
     except Mt5Error as exc:
         logger.warning("symbol spec %s unavailable: %s", symbol, exc)
-    return adapter, status, Mt5Feed(market, symbol, system.timeframes, system.decision_timeframe, day)
+    return adapter, status, Mt5Feed(market, symbol, system.timeframes, system.decision_timeframe, day,
+                                    fill_tf=system.fill_timeframe)
 
 
 def _replay(runner: LiveSystemRunner, system: TradingSystem, cache: OhlcvCache, symbol: str, day: dt.date,
@@ -205,12 +207,12 @@ def _replay(runner: LiveSystemRunner, system: TradingSystem, cache: OhlcvCache, 
     try:
         frames = load_replay_frames(cache, system, symbol, day)
     except SystemRunError as exc:
-        print("بازپخش انجام نشد:", file=out)
+        print("Replay not run:", file=out)
         for message in exc.messages_fa:
             print(f"  - {message}", file=out)
         return 1
-    print(f"بازپخش {system.name} / {runner.preset} روی {symbol} روز {day.isoformat()} از "
-          f"{runner.started_at:%H:%M} UTC (فقط پیشنهاد؛ بدون اتصال به MT5).", file=out)
+    print(f"Replay {system.name} / {runner.preset} on {symbol} {day.isoformat()} from "
+          f"{runner.started_at:%H:%M} UTC (signal-only, no MT5 connection).", file=out)
     feed = ReplayFeed(frames, system.decision_timeframe, day)
     try:
         run_replay(runner, feed, speed=speed)
@@ -220,7 +222,7 @@ def _replay(runner: LiveSystemRunner, system: TradingSystem, cache: OhlcvCache, 
         return 1
     except KeyboardInterrupt:
         runner.summary(final=False)
-    print(f"ژورنال: {runner.journal.dir}", file=out)
+    print(f"Journal: {runner.journal.dir}", file=out)
     return 0
 
 
@@ -234,14 +236,14 @@ def _live(runner: LiveSystemRunner, system: TradingSystem, settings: Settings, s
         print(f"MT5: state={status.state} server={status.server} login={status.login_masked} ({status.message})",
               file=out)
         if feed is None:
-            print("اتصال به ترمینال MT5 برقرار نشد؛ ترمینال را باز و لاگین کنید و دوباره اجرا کنید.", file=out)
+            print("Could not attach to the MT5 terminal; open it, log in and run again.", file=out)
             return 2
-        print(f"پیشنهاددهی لایو {system.name} / {runner.preset} روی {symbol} برای {day.isoformat()} شروع شد "
-              "(فقط پیشنهاد؛ هیچ سفارشی ارسال نمی‌شود). توقف: Ctrl+C", file=out)
+        print(f"Live suggestions {system.name} / {runner.preset} on {symbol} for {day.isoformat()} started "
+              "(signal-only: no order is ever sent). Stop: Ctrl+C", file=out)
         try:
             run_live(runner, feed, clock=lambda: pd.Timestamp.now(tz="UTC"), out=out)
         except LiveRefused as exc:
-            print("اجرای لایو انجام نشد:", file=out)
+            print("Live run refused:", file=out)
             for message in exc.messages_fa:
                 print(f"  - {message}", file=out)
             return 1
@@ -250,7 +252,7 @@ def _live(runner: LiveSystemRunner, system: TradingSystem, settings: Settings, s
                 logger.debug("live: Ctrl+C")
             if runner.warmed_up:
                 runner.summary(final=False)
-        print(f"ژورنال: {runner.journal.dir}", file=out)
+        print(f"Journal: {runner.journal.dir}", file=out)
         return 0
     finally:
         adapter.shutdown()
