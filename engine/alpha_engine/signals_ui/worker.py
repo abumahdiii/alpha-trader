@@ -47,6 +47,7 @@ from ..systems.live import (
     LiveSystemRunner,
     Notifier,
     accepts_en,
+    accepts_toast,
     ReplayFeed,
     ToastNotifier,
     run_live,
@@ -117,15 +118,18 @@ class UiNotifier:
     inner: Notifier | None
     session_id: str = ""
 
-    def notify(self, title: str, body: str, *, kind: str, en: str | None = None) -> None:
-        self.log.add(kind, title, body, session_id=self.session_id)
+    def notify(self, title: str, body: str, *, kind: str, en: str | None = None,
+               toast: tuple[str, str] | None = None) -> None:
+        self.log.add(kind, title, body, session_id=self.session_id)  # the page keeps the full text
         if self.inner is None:
             return
+        extra: dict[str, Any] = {}
+        if en is not None and accepts_en(self.inner):
+            extra["en"] = en
+        if toast is not None and accepts_toast(self.inner):
+            extra["toast"] = toast
         try:
-            if en is not None and accepts_en(self.inner):
-                self.inner.notify(title, body, kind=kind, en=en)  # type: ignore[call-arg]
-            else:
-                self.inner.notify(title, body, kind=kind)
+            self.inner.notify(title, body, kind=kind, **extra)
         except Exception:
             logger.warning("signals ui: notifier failed for %s", kind)
             if is_dev_mode():

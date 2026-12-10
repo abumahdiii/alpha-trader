@@ -7,6 +7,7 @@ import base64
 import csv
 import datetime as dt
 import io
+import re
 from typing import Any, ClassVar
 
 import pandas as pd
@@ -496,3 +497,52 @@ def test_fresh_start_ignores_the_morning_and_equals_backtest_from_start(tmp_path
 def test_cli_default_is_fresh_start() -> None:
     import inspect
     assert 'start_mode="day" if args.from_day_start else "now"' in inspect.getsource(live_system)
+
+
+# ---------------------------------------------------------------------------- short toasts (2026-12-10)
+
+class ToastRecorder:
+    """Accepts the short toast text like ToastNotifier does."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str, tuple[str, str] | None]] = []
+
+    def notify(self, title: str, body: str, *, kind: str, toast: tuple[str, str] | None = None) -> None:
+        self.calls.append((kind, title, body, toast))
+
+
+@pytest.mark.parametrize("system, preset", [(SYSTEM, PRESET), (LimitLiveSystem(), "E")])
+def test_windows_toasts_are_short_and_the_full_text_stays_in_the_journal(tmp_path, system, preset) -> None:
+    rec = ToastRecorder()
+    runner = make_runner(tmp_path, system=system, preset=preset, notifier=rec)
+    run_replay(runner, ReplayFeed(day_frames(), Timeframe.M15, DAY_DATE))
+    start = [c for c in rec.calls if c[0] == "start"]
+    prefix = "[بازپخش] "  # replay marks every alert; a live session has no prefix
+    assert start and start[0][3] == (prefix + "سیگنال‌دهی شروع شد", "")
+    orders = [c for c in rec.calls if c[0] == "order"]
+    assert orders
+    kind = "Market" if preset == PRESET else "Limit"
+    for _, title, body, toast in orders:
+        assert toast is not None
+        assert re.fullmatch(rf"{re.escape(prefix)}(Buy|Sell) {kind} XAUUSD\.x", toast[0]), toast
+        assert re.fullmatch(r"نقطه ورود: \d+\.\d{2}( \(با تاخیر\))?", toast[1]), toast
+        assert "حد ضرر" in body and "حد ضرر" not in toast[1]  # SL/TP only on the page
+    for kind_, _, _, toast in rec.calls:
+        if kind_ in ("start", "order", "exit", "cancel", "stop"):
+            assert toast is not None and len(toast[0]) + len(toast[1]) < 80 + len(prefix)
+    events = read_csv(runner.journal.dir / "events.csv")
+    assert any("حد ضرر" in e["message_fa"] for e in events if e["event"] == "order")
+
+
+def test_toast_without_body_and_toast_notifier_uses_the_short_text() -> None:
+    script = toast_script("سیگنال‌دهی شروع شد", "")
+    assert script.count("<text>") == 1
+    commands: list[list[str]] = []
+    out = io.StringIO()
+    n = ToastNotifier(console=ConsoleNotifier(out=out, beep=None), runner=lambda cmd: commands.append(cmd) or 0,
+                      background=False)
+    n.notify("پیشنهاد ورود Buy XAUUSD.x", "ورود: ...\nحد ضرر: 1", kind="order",
+             toast=("Buy Market XAUUSD.x", "نقطه ورود: 3766.00"))
+    shown = base64.b64decode(commands[0][-1]).decode("utf-16-le")
+    assert "Buy Market XAUUSD.x" in shown and "نقطه ورود: 3766.00" in shown and "حد ضرر" not in shown
+    assert "پیشنهاد ورود Buy XAUUSD.x" in out.getvalue()  # the console keeps the full alert

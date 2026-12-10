@@ -146,8 +146,16 @@ class Notifier(Protocol):
 
 
 def accepts_en(notifier: Any) -> bool:
+    return _accepts(notifier, "en")
+
+
+def accepts_toast(notifier: Any) -> bool:
+    return _accepts(notifier, "toast")
+
+
+def _accepts(notifier: Any, name: str) -> bool:
     try:
-        return "en" in inspect.signature(notifier.notify).parameters
+        return name in inspect.signature(notifier.notify).parameters
     except (TypeError, ValueError, AttributeError):
         return False
 
@@ -192,7 +200,8 @@ def toast_script(title: str, body: str, app_id: str = POWERSHELL_APP_ID) -> str:
     single-quoted here-string cannot be broken by the content."""
     entities = {'"': "&quot;", "'": "&apos;"}
     xml = ("<toast><visual><binding template=\"ToastGeneric\">"
-           f"<text>{xml_escape(title, entities)}</text><text>{xml_escape(body, entities)}</text>"
+           f"<text>{xml_escape(title, entities)}</text>"
+           + (f"<text>{xml_escape(body, entities)}</text>" if body else "") +
            "</binding></visual><audio src=\"ms-winsoundevent:Notification.Default\"/></toast>")
     return (
         "$ErrorActionPreference = 'Stop'\n"
@@ -223,7 +232,8 @@ def _run_hidden(cmd: list[str]) -> int:
 @dataclass
 class ToastNotifier:
     """Console line + beep always; a Windows toast for the important kinds (background thread, never blocks the
-    loop). Any toast failure is logged under DEV_MODE and answered with an extra beep (the console has the text)."""
+    loop). Any toast failure is logged under DEV_MODE and answered with an extra beep (the console has the text).
+    ``toast=(title, body)`` is the short text for the toast (details stay on the web page and the journal)."""
 
     console: ConsoleNotifier = field(default_factory=ConsoleNotifier)
     runner: Callable[[list[str]], int] = _run_hidden
@@ -231,11 +241,12 @@ class ToastNotifier:
     background: bool = True
     failures: int = 0
 
-    def notify(self, title: str, body: str, *, kind: str, en: str | None = None) -> None:
+    def notify(self, title: str, body: str, *, kind: str, en: str | None = None,
+               toast: tuple[str, str] | None = None) -> None:
         self.console.notify(title, body, kind=kind, en=en)
         if kind not in self.kinds:
             return
-        cmd = toast_command(title, body)
+        cmd = toast_command(*(toast or (title, body)))
         if self.background:
             threading.Thread(target=self._show, args=(cmd,), name="toast", daemon=True).start()
         else:
@@ -441,6 +452,7 @@ class Alert:
     body: str
     phase: str
     en: str = ""  # one English line for the console
+    toast: tuple[str, str] | None = None  # short Windows-toast text (title, body); None -> title and body
 
 
 class LiveSystemRunner:
@@ -559,6 +571,7 @@ class LiveSystemRunner:
                          f"SL {_fmt_price(p.sl, self.digits)} TP {_fmt_price(p.tp, self.digits)}")
         lines.append("فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.")
         alert = Alert("start", f"{self._prefix}شروع پیشنهاددهی لایو {self.symbol}", "\n".join(lines), self.phase_live,
+                      toast=(f"{self._prefix}سیگنال‌دهی شروع شد", ""),
                       en=f"START {self.system.name}/{self.preset} {self.symbol} {self.day.isoformat()} from "
                          f"{self.run.start:%H:%M} UTC: {len(pending)} working order(s), {len(positions)} open "
                          f"position(s); balance {self.session.balance:,.2f}, signal-only")
@@ -745,7 +758,13 @@ class LiveSystemRunner:
         title = f"{self._prefix}پیشنهاد ورود {side} {self.symbol}"
         where = (f"market (bid {_fmt_price(bid, self.digits)} / ask {_fmt_price(ask, self.digits)})"
                  if order.kind == "MARKET" else f"{order.kind.lower()} {_fmt_price(order.price, self.digits)}")
-        alert = Alert("order", title, "\n".join(lines), phase,
+        if order.kind == "MARKET":
+            entry = ask if order.side == "buy" and ask is not None else ref
+        else:
+            entry = order.price
+        short_title = f"{self._prefix}{side} {order.kind.capitalize()} {self.symbol}"
+        short_body = f"نقطه ورود: {_fmt_price(entry, self.digits)}" + (" (با تاخیر)" if late else "")
+        alert = Alert("order", title, "\n".join(lines), phase, toast=(short_title, short_body),
                       en=f"ENTRY {side.upper()} {self.symbol} {where} SL {_fmt_price(sl, self.digits)} TP "
                          f"{_fmt_price(tp, self.digits)} vol {order.volume:g} {order.tag} block {order.ref} "
                          f"id {order.order_id}{' (late)' if late else ''}")
@@ -794,7 +813,12 @@ class LiveSystemRunner:
                 title = f"{self._prefix}خروج زودتر {event.side.capitalize()} {self.symbol} — سناریو باطل شد"
                 body = ("کندل ۱۵ دقیقه‌ای برخلاف پوزیشن آن طرف بلوک بسته شد؛ پوزیشن را همین الان در قیمت بازار "
                         "ببندید.\n" + body)
-            alert = Alert("exit", title, body, phase,
+            if event.reason == EXIT_INVALIDATED:
+                short = (f"{self._prefix}همین الان ببندید: {event.side.capitalize()} {self.symbol}", "سناریو باطل شد")
+            else:
+                short = (f"{self._prefix}خروج {event.side.capitalize()} {self.symbol} — {reason}",
+                         f"{event.net_pnl:+.2f}$")
+            alert = Alert("exit", title, body, phase, toast=short,
                           en=f"EXIT  {event.side.upper()} {self.symbol} @ {_fmt_price(event.price, self.digits)} "
                              f"({event.time:%H:%M} UTC) {event.reason} net {event.net_pnl:+.2f} "
                              f"{'(ambiguous) ' if event.ambiguous else ''}day {day_net:+.2f} {event.tag} block "
@@ -818,7 +842,12 @@ class LiveSystemRunner:
                 body = f"سفارش {event.order_id} (بلوک {event.ref}) پذیرفته نشد: {reason_fa}."
             # an order refused before it was ever suggested (daily stop) is journal-only
             notify = phase != "warmup" and announced
-            alert = Alert("cancel", title, body, phase,
+            what = " ".join(x for x in ((order.side.capitalize(), order.kind.capitalize()) if order is not None
+                                        else ()) + (self.symbol,))
+            short = (f"{self._prefix}{'منقضی' if expired else 'لغو'}: {what}",
+                     f"سفارش {_fmt_price(order.price, self.digits)} را حذف کنید"
+                     if order is not None and order.kind != "MARKET" else "")
+            alert = Alert("cancel", title, body, phase, toast=short,
                           en=f"{'EXPIRE' if expired else 'CANCEL'} {event.order_id} block {event.ref} ({reason})"
                              f"{'' if announced else ' - never suggested'}")
             self._emit_alert(alert, journal_row={**base_row, "event": "expire" if expired else "cancel",
@@ -841,6 +870,7 @@ class LiveSystemRunner:
             body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز UTC ({day}) پیشنهاد جدیدی داده "
                     "نمی‌شود. پوزیشن‌های باز را خودتان مدیریت کنید.")
             alert = Alert("stop", f"{self._prefix}توقف معاملات امروز", body, phase,
+                          toast=(f"{self._prefix}توقف معاملات امروز", "تا پایان روز سیگنالی داده نمی‌شود"),
                           en=f"DAILY STOP {day} ({reason}): no new suggestions until 24:00 UTC")
             self._emit_alert(alert, journal_row={"event": "daily_stop", "time_utc": iso_z(self.until or self.day_start),
                                                  "reason": reason}, notify=phase != "warmup")
@@ -857,11 +887,13 @@ class LiveSystemRunner:
         if not do_notify:
             return
         self.alerts.append(alert)
+        extra: dict[str, Any] = {}
+        if self._notifier_en and alert.en:
+            extra["en"] = alert.en
+        if alert.toast is not None and accepts_toast(self.notifier):
+            extra["toast"] = alert.toast
         try:
-            if self._notifier_en and alert.en:
-                self.notifier.notify(alert.title, alert.body, kind=alert.kind, en=alert.en)  # type: ignore[call-arg]
-            else:
-                self.notifier.notify(alert.title, alert.body, kind=alert.kind)
+            self.notifier.notify(alert.title, alert.body, kind=alert.kind, **extra)
         except Exception:  # a notifier must never break the loop
             logger.warning("notifier failed for %s", alert.kind)
             if is_dev_mode():
@@ -1025,7 +1057,7 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
 
 
 __all__ = ["Alert", "ConsoleNotifier", "EVENT_COLUMNS", "FeedUnavailable", "Journal", "LIVE_OVERRIDABLE",
-           "LiveLoopState", "LiveRefused", "accepts_en",
+           "LiveLoopState", "LiveRefused", "accepts_en", "accepts_toast",
            "LiveSystemRunner", "Mt5Feed", "Notifier", "ReplayFeed", "SUGGESTION_COLUMNS", "Snapshot", "ToastNotifier",
            "closed_frames", "day_bounds", "floor_to", "next_poll_time", "run_live", "run_replay", "toast_command",
            "toast_script"]
