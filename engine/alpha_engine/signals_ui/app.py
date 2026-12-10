@@ -65,6 +65,7 @@ class StartRequest(BaseModel):
 class SettingsRequest(BaseModel):
     preset: str | None = None
     blocks_file: str | None = None
+    display_tz: str | None = None
     initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
     max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
 
@@ -305,6 +306,19 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             raise _bad(exc.messages_fa) from None
         rows = store.day_suggestions(data_dir, system.name, day, replay=mode == "replay")
         return {"date": day.isoformat(), "mode": mode, "suggestions": rows}
+
+    @app.get("/api/suggestion")
+    def suggestion(date: str, session_id: str, order_id: str,
+                   mode: Literal["live", "replay"] = "live") -> dict[str, Any]:
+        try:
+            day = store.parse_day(date)
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        try:
+            return store.suggestion_detail(data_dir, system.name, day, session_id, order_id,
+                                           replay=mode == "replay")
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa, 404) from None
 
     @app.post("/api/track", response_model=TrackResponse)
     def track(req: TrackRequest) -> dict[str, Any]:

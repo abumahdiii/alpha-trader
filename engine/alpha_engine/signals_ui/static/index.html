@@ -99,6 +99,25 @@
   .float { font-size: 18px; font-weight: bold; }
   .card-act { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
   .card .note { font-size: 12.5px; margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: var(--sell-bg); color: var(--sell); }
+  .sigs { margin-bottom: 16px; }
+  table.grid.sig td { vertical-align: middle; padding: 8px 10px; }
+  table.grid.sig tr.sigrow { cursor: pointer; }
+  table.grid.sig tr.sigrow.buy td:first-child { box-shadow: inset -3px 0 0 var(--buy); }
+  table.grid.sig tr.sigrow.sell td:first-child { box-shadow: inset -3px 0 0 var(--sell); }
+  table.grid.sig tr.need td { background: #fff7f6; }
+  .lvl { font-weight: bold; font-size: 13.5px; }
+  .sub { display: block; font-size: 11px; color: var(--faint); font-weight: normal; }
+  .note-i { display: block; font-size: 11.5px; color: var(--sell); white-space: normal; max-width: 260px; margin-top: 2px; }
+  .dialog.wide { width: min(760px, 94vw); max-height: 92vh; display: flex; flex-direction: column; }
+  .dialog.wide .panel-b { overflow: auto; }
+  .dsec { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .dsec h4 { margin: 0 0 8px; font-size: 13px; color: var(--muted); font-weight: normal; }
+  .kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px 14px; }
+  .kv div { font-size: 12.5px; } .kv .k { color: var(--muted); display: block; font-size: 11.5px; }
+  .choice { display: grid; gap: 6px; }
+  .choice label { display: flex; gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: 8px;
+                  padding: 8px 10px; cursor: pointer; }
+  .choice label:has(input:checked) { border-color: var(--accent); background: var(--accent-bg); }
   .empty { text-align: center; color: var(--muted); padding: 28px 10px; }
   .empty b { display: block; color: var(--text); margin-bottom: 4px; }
 
@@ -171,7 +190,8 @@
   <div class="main">
     <div class="topbar">
       <div class="chips" id="chips"><span class="chip">در حال بارگذاری…</span></div>
-      <button class="primary" id="checkBtn" title="قیمت لحظه‌ای را از MT5 بگیر و وضعیت را همین الان به‌روز کن">⟳ بررسی همین الان</button>
+      <button id="checkBtn" title="قیمت لحظه‌ای را از MT5 بگیر و وضعیت را همین الان به‌روز کن">⟳ بررسی همین الان</button>
+      <button class="primary" id="runBtn" title="جلسه با نسخه و فایل بلوکِ انتخاب‌شده در تنظیمات شروع می‌شود">▶ شروع</button>
     </div>
 
     <div class="content">
@@ -185,7 +205,7 @@
           <div class="panel kpi"><div class="k">بررسی بعدی</div><div class="v ltr num" id="kNext">-</div><div class="s" id="kNextS">-</div></div>
         </div>
         <div class="row" style="margin-bottom:10px"><h2 style="margin:0">سیگنال‌های فعال</h2><span class="muted" id="activeInfo"></span></div>
-        <div class="cards" id="cards"></div>
+        <div class="panel sigs"><div class="tablewrap" id="cards"></div></div>
         <div class="panel term">
           <div class="tabs" id="termTabs">
             <button data-t="tTrades" class="active">معاملات امروز</button>
@@ -201,6 +221,7 @@
       <section class="page" id="page-trades">
         <div class="panel">
           <div class="panel-h"><h3>معاملات و پیشنهادها</h3><span class="spacer"></span>
+            <select id="trView"><option value="mine">معاملات من</option><option value="all">همه پیشنهادها</option></select>
             <input type="date" id="trDate"><select id="trMode"><option value="live">لایو</option><option value="replay">بازپخش</option></select>
             <button id="trReload">نمایش</button></div>
           <div class="tablewrap tall" id="trTable"></div>
@@ -246,7 +267,8 @@
                 <div class="field"><label><input type="checkbox" id="replayMode"> بازپخش آزمایشی یک روز گذشته</label>
                   <div class="row" id="replayOpts" style="display:none"><input type="date" id="replayDate"><input type="time" id="replayFrom" value="00:00"><span class="hint">UTC</span></div></div>
               </div>
-              <div class="row" style="margin-top:14px"><button class="primary" id="startBtn">▶ شروع</button><button class="danger" id="stopBtn">■ توقف</button></div>
+              <div class="row" style="margin-top:14px"><button id="saveSession">ذخیره</button>
+                <span class="hint">شروع و توقف جلسه با دکمه بالای صفحه است و همین انتخاب‌ها را به کار می‌برد.</span></div>
             </div>
           </div>
           <div class="panel">
@@ -259,6 +281,19 @@
               </div>
               <div class="row" style="margin-top:14px"><button id="saveSettings">ذخیره</button>
                 <span class="hint">تغییر از جلسه بعد اعمال می‌شود (توقف و شروع دوباره).</span></div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-h"><h3>نمایش</h3></div>
+            <div class="panel-b">
+              <div class="form-grid">
+                <div class="field"><label>منطقه زمانی نمایش ساعت‌ها</label><select id="displayTz">
+                  <option value="Asia/Tehran">تهران</option><option value="Europe/London">لندن</option>
+                  <option value="UTC">UTC (زمان سرور)</option><option value="America/New_York">نیویورک</option>
+                  <option value="local">ساعت ویندوز همین کامپیوتر</option></select>
+                  <span class="hint" id="tzHint"></span></div>
+              </div>
+              <span class="hint muted" style="font-size:12px">فقط نمایش عوض می‌شود. روز معاملاتی، بلوک‌ها و ژورنال همچنان بر اساس UTC هستند. ساعت تابستانی لندن و نیویورک خودکار حساب می‌شود.</span>
             </div>
           </div>
           <div class="panel">
@@ -286,7 +321,8 @@ const S = { status: null, rows: [], events: [], lastSeq: 0, first: true, notify:
             settings: null, modal: null };
 const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", closed: "بسته", eod: "پایان روز",
                   cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل" };
-const TRACK = { taken: "وارد شدم", skipped: "رد کردم", closed: "خارج شدم", pending: "-" };
+const TRACK = { taken: "وارد شدم (باز)", skipped: "استفاده نکردم", closed: "بسته شد", pending: "-" };
+const TZ_FA = { "Asia/Tehran": "تهران", "Europe/London": "لندن", "UTC": "UTC", "America/New_York": "نیویورک", local: "ساعت ویندوز" };
 const KINDS = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", cancel: "لغو", stop: "توقف", start: "شروع",
                 summary: "خلاصه", session: "جلسه", error: "خطا", log: "سیستم" };
 const MT5 = { connected: "MT5 وصل", disconnected: "MT5 قطع", connecting: "اتصال…", not_used: "بازپخش (بدون MT5)", error: "خطای MT5" };
@@ -298,11 +334,22 @@ function money(v) { if (v == null || v === "" || isNaN(v)) return `<span class="
   return `<span class="ltr num ${n > 0 ? "pos" : n < 0 ? "neg" : ""}">${n > 0 ? "+" : ""}${n.toFixed(2)}</span>`; }
 function pad(n) { return String(n).padStart(2, "0"); }
 function hmUtc(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
-function hmTeh(iso) { if (!iso) return "-"; const d = new Date(iso); if (isNaN(d)) return "-";
-  const t = new Date(d.getTime() + 210 * 60000); return pad(t.getUTCHours()) + ":" + pad(t.getUTCMinutes()); }
-function hmsTeh(iso) { if (!iso) return "-"; const d = new Date(iso); if (isNaN(d)) return "-";
-  const t = new Date(d.getTime() + 210 * 60000); return pad(t.getUTCHours()) + ":" + pad(t.getUTCMinutes()) + ":" + pad(t.getUTCSeconds()); }
-function when(iso) { return iso ? `<span class="ltr num" title="${hmUtc(iso)} UTC">${hmTeh(iso)}</span>` : "-"; }
+function tzName() { return (S.settings && S.settings.display_tz) || "Asia/Tehran"; }
+function tzLabel() { return TZ_FA[tzName()] || tzName(); }
+const _fmtCache = {};
+function zfmt(secs, dateToo) {
+  const key = tzName() + (secs ? "s" : "") + (dateToo ? "d" : "");
+  if (!_fmtCache[key]) { const o = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+    if (secs) o.second = "2-digit"; if (dateToo) { o.month = "2-digit"; o.day = "2-digit"; }
+    if (tzName() !== "local") o.timeZone = tzName();
+    try { _fmtCache[key] = new Intl.DateTimeFormat("en-GB", o); } catch (e) { delete o.timeZone; _fmtCache[key] = new Intl.DateTimeFormat("en-GB", o); } }
+  return _fmtCache[key];
+}
+// times in the display zone chosen in settings (default Tehran); the tooltip always shows UTC
+function hmZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : zfmt(false).format(d); }
+function hmsZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : zfmt(true).format(d); }
+function dhmZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : zfmt(false, true).format(d).replace(",", ""); }
+function when(iso) { return iso ? `<span class="ltr num" title="${hmUtc(iso)} UTC">${hmZ(iso)}</span>` : "-"; }
 function todayUtc() { return new Date().toISOString().slice(0, 10); }
 function toast(text, kind = "") { const t = $("toast"); t.textContent = text; t.className = "toast show " + kind;
   clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = "toast"; }, kind === "err" ? 9000 : 4000); }
@@ -337,17 +384,19 @@ function renderStatus(st) {
   const ms = (st.mt5 || {}).state; const mc = ms === "connected" ? "on" : ms === "not_used" ? "" : ms === "connecting" ? "warn" : "bad";
   c.push(`<span class="chip"><span class="dot ${mc}"></span>${esc(MT5[ms] || ms || "-")}${st.mt5 && st.mt5.login_masked ? ` <span class="ltr">${esc(st.mt5.login_masked)}</span>` : ""}</span>`);
   if (st.symbol) c.push(`<span class="chip ltr">${esc(st.symbol)}</span>`);
+  c.push(`<span class="chip" title="از تنظیمات قابل تغییر است">ساعت: ${esc(tzLabel())}</span>`);
   if (st.preset) c.push(`<span class="chip" title="${esc(st.preset_title_fa || "")}">${esc(st.preset)}</span>`);
   if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">توقف معاملات امروز</span>`);
   if (st.last_error) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(st.last_error)}">خطا</span>`);
   $("chips").innerHTML = c.join("");
   $("checkBtn").disabled = !(st.running && st.mode === "live");
-  $("startBtn").disabled = st.running; $("stopBtn").disabled = !st.running;
-  $("sessState").textContent = st.running ? `در حال اجرا از ${hmTeh(st.started_wall_utc || st.started_at_utc)} — ${st.blocks_file || ""}` :
+  const rb = $("runBtn"); if (!rb.dataset.busy) { rb.textContent = st.running ? "■ توقف" : "▶ شروع";
+    rb.className = st.running ? "danger" : "primary"; }
+  $("sessState").textContent = st.running ? `در حال اجرا از ${hmZ(st.started_wall_utc || st.started_at_utc)} — ${st.blocks_file || ""}` :
     (st.message_fa || "متوقف");
   // KPIs
   $("kPrice").textContent = m.bid != null ? `${fmt(m.bid)} / ${fmt(m.ask)}` : (m.last_price != null ? fmt(m.last_price) : "-");
-  $("kPriceT").textContent = m.tick_utc ? `آخرین تیک ${hmsTeh(m.tick_utc)}` : (st.last_poll_utc ? `آخرین بررسی ${hmsTeh(st.last_poll_utc)}` : "-");
+  $("kPriceT").textContent = m.tick_utc ? `آخرین تیک ${hmsZ(m.tick_utc)}` : (st.last_poll_utc ? `آخرین بررسی ${hmsZ(st.last_poll_utc)}` : "-");
   $("kPnl").innerHTML = st.preset ? money(st.virtual_pnl_today) : "-";
   $("kPnlS").textContent = st.preset ? `${st.suggestions_today} پیشنهاد امروز${m.balance != null ? ` · موجودی ${fmt(m.balance)}` : ""}` : "-";
   if (m.risk_budget_usd != null) {
@@ -355,7 +404,7 @@ function renderStatus(st) {
     $("kRiskBar").style.width = Math.min(100, 100 * m.open_risk_usd / Math.max(m.risk_budget_usd, 1e-9)) + "%";
     $("kRiskBar").style.background = m.open_risk_usd >= m.risk_budget_usd * 0.9 ? "var(--sell)" : "var(--accent)";
   } else { $("kRisk").textContent = m.open_risk_usd != null ? `${fmt(m.open_risk_usd)} / بدون سقف` : "-"; $("kRiskBar").style.width = "0"; }
-  $("kNext").textContent = st.next_check_utc ? hmsTeh(st.next_check_utc) : "-";
+  $("kNext").textContent = st.next_check_utc ? hmsZ(st.next_check_utc) : "-";
   $("kNextS").textContent = st.running ? "به‌روزرسانی هر دقیقه؛ پیشنهاد جدید با بسته شدن هر کندل ۱۵ دقیقه‌ای" : "جلسه‌ای در حال اجرا نیست";
   renderSettingsPresets(st);
   if (st.session_id && st.session_id !== S.lastSession) { S.lastSession = st.session_id; loadRows(); }
@@ -396,44 +445,43 @@ function actionText(s) {
   const p = posFor(s); if (p && p.action_fa && p.action !== "near_sl") return p.action_fa;
   if (s.track_status === "taken" && s.virtual_status !== "open" && s.virtual_status !== "pending") {
     const why = s.virtual_status === "invalidated" ? "سناریو باطل شد" : (VSTATUS[s.virtual_status] || s.virtual_status);
-    return `${why} — پوزیشن واقعی را ببندید و «خارج شدم» را بزنید.`; }
+    return `${why} — پوزیشن واقعی را ببندید و با «ثبت گزارش» نتیجه را ثبت کنید.`; }
   return p && p.action === "near_sl" ? p.action_fa : "";
 }
-function card(s) {
-  const side = (s.side || "").toLowerCase(); const p = posFor(s);
-  const entry = s.virtual_status === "open" || p ? fmt(p ? p.entry_price : s.fill_price) :
-    (s.kind === "MARKET" ? "بازار" : fmt(s.entry_price));
-  const status = needsAction(s) ? `<span class="tag act">اقدام لازم</span>` :
+function entryCell(s, p) {
+  // filled -> fill price; Market not filled yet -> the suggested price at signal time (approximate)
+  if (p || s.fill_price != null) return `<span class="lvl ltr num">${fmt(p ? p.entry_price : s.fill_price)}</span>${s.kind === "MARKET" && s.ref_price != null ? `<span class="sub">پیشنهاد ≈ ${fmt(s.ref_price)}</span>` : ""}`;
+  if (s.kind === "MARKET") return `<span class="lvl">بازار ≈ <span class="ltr num">${fmt(s.ref_price)}</span></span><span class="sub">قیمت لحظه سیگنال</span>`;
+  return `<span class="lvl ltr num">${fmt(s.entry_price)}</span><span class="sub">${esc((s.kind || "").toLowerCase())}</span>`;
+}
+function sigRow(s) {
+  const side = (s.side || "").toLowerCase(); const p = posFor(s); const need = needsAction(s); const note = actionText(s);
+  const d = (v) => v == null ? "" : `<span class="sub ltr">${fmt(Math.abs(v))} فاصله</span>`;
+  const status = need ? `<span class="tag act">اقدام لازم</span>` :
     `<span class="tag ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span>`;
-  const mine = s.track_status ? `<span class="tag taken">${esc(TRACK[s.track_status])}</span>` : "";
-  const d = (v) => v == null ? "" : `<span class="d ltr num">${v >= 0 ? "" : "−"}${fmt(Math.abs(v))} فاصله</span>`;
-  const note = actionText(s);
-  return `<div class="panel card ${side}">
-    <div class="card-top"><span class="side ${side} ltr">${esc((s.side || "").toUpperCase())}</span>
-      <span class="ltr muted">${esc(s.kind === "MARKET" ? "Market" : s.kind)}</span>${status}${mine}
-      <span class="spacer"></span><span class="faint" title="${hmUtc(s.placed_utc)} UTC">${hmTeh(s.placed_utc)}</span></div>
-    <div class="levels">
-      <div class="lv"><span class="k">ورود</span><span class="v ltr num">${entry}</span></div>
-      <div class="lv"><span class="k">حد ضرر</span><span class="v ltr num neg">${fmt(p ? p.sl : s.sl)}</span>${p ? d(p.to_sl) : ""}</div>
-      <div class="lv"><span class="k">حد سود</span><span class="v ltr num pos">${fmt(p ? p.tp : s.tp)}</span>${p ? d(p.to_tp) : ""}</div>
-    </div>
-    <div class="card-mid"><span>ریسک <span class="ltr num">${fmt(p ? p.risk_usd : s.risk_usd_001)}$</span> · حجم <span class="ltr num">${fmt(s.volume)}</span> · بلوک <span class="ltr">${esc(s.block)}</span></span>
-      ${p ? `<span class="float">${money(p.floating_usd)}</span>` : ""}</div>
-    ${note ? `<div class="note">${esc(note)}</div>` : ""}
-    <div class="card-act">
-      ${s.track_status !== "taken" ? `<button class="sm" data-act="taken" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}">وارد شدم</button>` : ""}
-      ${!s.track_status ? `<button class="sm ghost" data-act="skipped" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}">رد کردم</button>` : ""}
-      ${s.track_status === "taken" ? `<button class="sm primary" data-act="closed" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}">خارج شدم</button>` : ""}
-    </div></div>`;
+  const ids = `data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}"`;
+  return `<tr class="sigrow ${side}${need ? " need" : ""}" ${ids}>
+    <td>${when(s.placed_utc)}</td>
+    <td><span class="side ${side} ltr">${esc(side.toUpperCase())}</span> <span class="faint ltr">${esc(s.kind === "MARKET" ? "Market" : s.kind)}</span></td>
+    <td>${entryCell(s, p)}</td>
+    <td><span class="lvl ltr num neg">${fmt(p ? p.sl : s.sl)}</span>${p ? d(p.to_sl) : ""}</td>
+    <td><span class="lvl ltr num pos">${fmt(p ? p.tp : s.tp)}</span>${p ? d(p.to_tp) : ""}</td>
+    <td class="ltr num">${fmt(p ? p.risk_usd : s.risk_usd_001)}$</td><td class="ltr num">${fmt(s.volume)}</td>
+    <td>${p ? money(p.floating_usd) : `<span class="faint">-</span>`}</td>
+    <td>${status}${note ? `<span class="note-i">${esc(note)}</span>` : ""}</td>
+    <td>${s.track_status ? `<span class="tag taken">${esc(TRACK[s.track_status])}</span>` : `<span class="faint">ثبت‌نشده</span>`}</td>
+    <td><button class="sm ${need ? "primary" : ""}" data-act="report" ${ids}>ثبت گزارش</button>
+        <button class="sm ghost" data-act="detail" ${ids}>جزئیات</button></td></tr>`;
 }
 function renderActive() {
   const act = S.rows.filter(isActive); const need = act.filter(needsAction);
   const st = S.status || {};
-  $("cards").innerHTML = act.length ? act.map(card).join("") :
-    `<div class="panel empty" style="grid-column:1/-1"><b>${st.running ? "سیگنال فعالی نیست" : "جلسه‌ای در حال اجرا نیست"}</b>${st.running ? "با بسته شدن کندل‌های ۱۵ دقیقه‌ای، پیشنهاد جدید اینجا نمایش داده می‌شود." : "از منوی تنظیمات فایل بلوک را انتخاب و جلسه را شروع کنید."}</div>`;
+  act.sort((a, b) => (b.placed_utc || "").localeCompare(a.placed_utc || ""));  // newest suggestion first
+  $("cards").innerHTML = act.length ? `<table class="grid sig"><tr><th>زمان (${esc(tzLabel())})</th><th>نوع</th><th>ورود</th><th>حد ضرر</th><th>حد سود</th><th>ریسک</th><th>حجم</th><th>شناور</th><th>وضعیت</th><th>گزارش من</th><th></th></tr>${act.map(sigRow).join("")}</table>` :
+    `<div class="empty"><b>${st.running ? "سیگنال فعالی نیست" : "جلسه‌ای در حال اجرا نیست"}</b>${st.running ? "با بسته شدن کندل‌های ۱۵ دقیقه‌ای، پیشنهاد جدید اینجا نمایش داده می‌شود." : "نسخه و فایل بلوک را در تنظیمات انتخاب و با دکمه «شروع» بالای صفحه جلسه را آغاز کنید."}</div>`;
   $("activeInfo").textContent = act.length ? `${act.length} فعال${need.length ? ` · ${need.length} نیاز به اقدام` : ""}` : "";
   const bar = $("alertbar"); const badge = $("badgeAct");
-  if (need.length) { bar.className = "alertbar show bad"; bar.innerHTML = `<b>اقدام لازم:</b> ${need.length} پوزیشن باید بسته شود. جزئیات روی کارت‌ها.`;
+  if (need.length) { bar.className = "alertbar show bad"; bar.innerHTML = `<b>اقدام لازم:</b> ${need.length} پوزیشن باید بسته شود. جزئیات در ردیف‌های قرمز.`;
     badge.textContent = need.length; badge.className = "badge show"; }
   else if (!st.running && st.ended_reason === "day_end" && st.mode === "live") { bar.className = "alertbar show";
     bar.innerHTML = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید."; badge.className = "badge"; }
@@ -443,19 +491,19 @@ function renderActive() {
 
 // ------------------------------------------------------------------ tables
 function tradesTable(rows, full) {
-  if (!rows.length) return `<div class="empty">پیشنهادی برای این روز ثبت نشده است.</div>`;
-  const head = `<tr><th>زمان</th><th>شناسه</th><th>نوع</th><th>حجم</th><th>ورود</th><th>حد ضرر</th><th>حد سود</th><th>وضعیت</th><th>خروج</th><th>سود/زیان مجازی</th><th>من</th><th>سود/زیان واقعی</th>${full ? "<th>دلیل</th>" : ""}<th></th></tr>`;
+  if (!rows.length) return `<div class="empty">${full === "mine" ? "در این روز معامله‌ای ثبت نکرده‌اید." : "پیشنهادی برای این روز ثبت نشده است."}</div>`;
+  const head = `<tr><th>زمان (${esc(tzLabel())})</th><th>شناسه</th><th>نوع</th><th>حجم</th><th>ورود</th><th>حد ضرر</th><th>حد سود</th><th>وضعیت</th><th>خروج</th><th>سود/زیان مجازی</th><th>من</th><th>سود/زیان واقعی</th>${full ? "<th>دلیل</th>" : ""}<th></th></tr>`;
   const body = rows.map((s) => {
     const side = (s.side || "").toLowerCase();
     return `<tr><td>${when(s.placed_utc)}</td><td class="ltr faint">${esc(s.order_id)}</td>
       <td><span class="ltr ${side === "buy" ? "pos" : "neg"}">${esc((s.side || "").toLowerCase())}</span> <span class="faint">${esc(s.kind === "MARKET" ? "" : (s.kind || "").toLowerCase())}</span></td>
-      <td class="ltr num">${fmt(s.volume)}</td><td class="ltr num">${fmt(s.fill_price != null ? s.fill_price : (s.kind === "MARKET" ? s.ref_price : s.entry_price))}</td>
+      <td class="ltr num">${fmt(s.volume)}</td><td class="ltr num">${s.fill_price != null ? fmt(s.fill_price) : (s.kind === "MARKET" ? "≈ " + fmt(s.ref_price) : fmt(s.entry_price))}</td>
       <td class="ltr num">${fmt(s.sl)}</td><td class="ltr num">${fmt(s.tp)}</td>
       <td><span class="st ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span></td>
-      <td class="ltr num">${s.exit_price != null ? fmt(s.exit_price) + " · " + hmTeh(s.exit_utc) : "-"}</td>
+      <td class="ltr num">${s.exit_price != null ? fmt(s.exit_price) + " · " + hmZ(s.exit_utc) : "-"}</td>
       <td>${money(s.virtual_pnl)}</td><td>${s.track_status ? esc(TRACK[s.track_status]) : `<span class="faint">-</span>`}</td>
       <td>${money(s.actual_pnl_usd)}</td>${full ? `<td class="msg">${esc(s.reason_fa || "")}</td>` : ""}
-      <td>${s.mode !== "replay" ? `<button class="sm ghost" data-act="edit" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}">ثبت</button>` : ""}</td></tr>`;
+      <td>${s.mode !== "replay" ? `<button class="sm ghost" data-act="report" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}">ثبت گزارش</button>` : ""}<button class="sm ghost" data-act="detail" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}">جزئیات</button></td></tr>`;
   }).join("");
   return `<table class="grid">${head}${body}</table>`;
 }
@@ -463,16 +511,19 @@ function renderTermTrades() { $("tTrades").innerHTML = tradesTable(S.rows, false
 async function loadTrades() {
   const date = $("trDate").value || todayUtc(); const mode = $("trMode").value;
   try { const r = await api(`/api/suggestions?date=${encodeURIComponent(date)}&mode=${mode}`); S.tradeRows = r.suggestions;
-        $("trTable").innerHTML = tradesTable(r.suggestions, true); }
+        // "my trades" = only suggestions the user actually traded (skipped / unreported ones are left out)
+        const mine = $("trView").value === "mine";
+        const rows = mine ? r.suggestions.filter((x) => x.track_status === "taken" || x.track_status === "closed") : r.suggestions;
+        $("trTable").innerHTML = tradesTable(rows, mine ? "mine" : true); }
   catch (e) { toast(e.message, "err"); }
 }
-$("trReload").addEventListener("click", loadTrades);
+$("trReload").addEventListener("click", loadTrades); $("trView").addEventListener("change", loadTrades);
 
 const IMPORTANT = ["order", "exit", "stop", "start", "summary", "error", "session"];
 const JFILTER = { all: null, signals: ["order", "cancel"], trades: ["fill", "exit"], errors: ["error", "stop"], system: ["log", "session", "start", "summary"] };
 function journalTable(items) {
   if (!items.length) return `<div class="empty">رویدادی ثبت نشده است.</div>`;
-  const rows = items.slice(-600).reverse().map((e) => `<tr class="${e.body ? "clk" : ""}"><td class="ltr num" title="${hmUtc(e.time_utc)} UTC">${hmsTeh(e.time_utc)}</td>
+  const rows = items.slice(-600).reverse().map((e) => `<tr class="${e.body ? "clk" : ""}"><td class="ltr num" title="${hmUtc(e.time_utc)} UTC">${hmsZ(e.time_utc)}</td>
     <td class="k-${esc(e.kind)}">${esc(KINDS[e.kind] || e.kind)}</td>
     <td class="msg">${esc(e.title)}${e.body ? `<div class="b">${esc(e.body)}</div>` : ""}</td></tr>`).join("");
   return `<table class="grid"><tr><th style="width:90px">زمان</th><th style="width:90px">نوع</th><th>پیام</th></tr>${rows}</table>`;
@@ -505,47 +556,110 @@ async function pollEvents() {
 
 // ------------------------------------------------------------------ tracking dialogs
 function findRow(id, sid) { return S.rows.concat(S.tradeRows || []).find((r) => r.order_id === id && r.session_id === sid); }
-function openModal(title, html, onOk) { $("mTitle").textContent = title; $("mBody").innerHTML = html; S.modal = onOk; $("modal").classList.add("show");
-  const first = $("mBody").querySelector("input"); if (first) first.focus(); }
+function openModal(title, html, onOk, opts = {}) { $("mTitle").textContent = title; $("mBody").innerHTML = html; S.modal = onOk;
+  $("mOk").textContent = opts.okText || "ثبت"; $("mOk").style.display = onOk ? "" : "none"; $("mCancel").textContent = opts.cancelText || "انصراف";
+  document.querySelector("#modal .dialog").classList.toggle("wide", !!opts.wide); $("modal").classList.add("show");
+  const first = $("mBody").querySelector("input[type=number],input[type=text]"); if (first && !opts.wide) first.focus(); }
 function closeModal() { $("modal").classList.remove("show"); S.modal = null; }
 $("mCancel").addEventListener("click", closeModal);
 $("modal").addEventListener("click", (ev) => { if (ev.target === $("modal")) closeModal(); });
-$("mOk").addEventListener("click", async () => { if (S.modal) { try { await S.modal(); closeModal(); } catch (e) { toast(e.message, "err"); } } });
+$("mOk").addEventListener("click", async () => { if (S.modal) { try { if ((await S.modal()) !== "keep") closeModal(); } catch (e) { toast(e.message, "err"); } } });
 function numField(id, label, value) { return `<div class="field"><label>${label}</label><input type="number" step="0.01" id="${id}" value="${value == null ? "" : value}"></div>`; }
 function val(id) { const v = ($(id) && $(id).value || "").trim(); return v === "" ? null : Number(v); }
 async function track(s, status, extra) {
   await post("/api/track", { date: s.date, session_id: s.session_id, order_id: s.order_id, status, ...(extra || {}) });
   toast("ثبت شد.", "ok"); await loadRows(); if (S.page === "trades") loadTrades();
 }
-document.addEventListener("click", (ev) => {
-  const b = ev.target.closest("button[data-act]"); if (!b) return;
-  const s = findRow(b.dataset.id, b.dataset.sid); if (!s) return; const act = b.dataset.act;
+function openReport(s) {
   const m = (S.status && S.status.market) || {}; const side = (s.side || "").toLowerCase();
-  if (act === "skipped") { track(s, "skipped").catch((e) => toast(e.message, "err")); return; }
-  if (act === "taken" || act === "edit") {
-    openModal(`ثبت ورود — ${side.toUpperCase()}`, numField("fEntry", "قیمت ورود واقعی", s.actual_entry != null ? s.actual_entry : (s.fill_price != null ? s.fill_price : (side === "buy" ? m.ask : m.bid))) +
-      numField("fSl", "حد ضرر واقعی", s.actual_sl != null ? s.actual_sl : s.sl) + numField("fTp", "حد سود واقعی", s.actual_tp != null ? s.actual_tp : s.tp) +
-      `<div class="field"><label>یادداشت</label><input type="text" id="fNote" maxlength="500" value="${esc(s.note || "")}"></div>`,
-      () => track(s, act === "edit" && s.track_status ? s.track_status : "taken",
-                  { actual_entry: val("fEntry"), actual_sl: val("fSl"), actual_tp: val("fTp"), actual_exit: s.actual_exit, actual_pnl_usd: s.actual_pnl_usd, note: $("fNote").value }));
-    return;
-  }
-  if (act === "closed") {
-    const now = side === "buy" ? m.bid : m.ask;
-    openModal(`خروج دستی — ${side.toUpperCase()}`, numField("fExit", "قیمت خروج", now != null ? now : "") +
-      numField("fEntry", "قیمت ورود واقعی", s.actual_entry != null ? s.actual_entry : s.fill_price) +
-      numField("fPnl", "سود/زیان واقعی ($) — خالی = محاسبه خودکار", "") +
-      `<div class="field"><label>یادداشت</label><input type="text" id="fNote" maxlength="500" value="${esc(s.note || "")}"></div>
-       <span class="hint muted" style="font-size:12px">نتیجه مجازی سیستم با قواعد خودش ادامه پیدا می‌کند؛ این فقط معامله واقعی شما را ثبت می‌کند.</span>`,
-      () => track(s, "closed", { actual_exit: val("fExit"), actual_entry: val("fEntry"), actual_sl: s.actual_sl, actual_tp: s.actual_tp,
-                                 actual_pnl_usd: val("fPnl"), note: $("fNote").value }));
-  }
+  const nowExit = side === "buy" ? m.bid : m.ask;
+  const entry0 = s.actual_entry != null ? s.actual_entry : (s.fill_price != null ? s.fill_price : (s.kind === "MARKET" ? s.ref_price : s.entry_price));
+  const cur = s.track_status === "closed" ? "closed" : s.track_status === "skipped" ? "skipped" : s.track_status === "taken" ? "taken" : "closed";
+  const opt = (v, t, d) => `<label><input type="radio" name="rOut" value="${v}" ${cur === v ? "checked" : ""}><span><b>${t}</b><span class="sub">${d}</span></span></label>`;
+  openModal(`ثبت گزارش — ${side.toUpperCase()} ${hmZ(s.placed_utc)}`,
+    `<div class="choice">${opt("closed", "معامله کردم و بستم", "نقطه خروج و سود یا ضرر را بنویسید؛ کار با این سیگنال تمام می‌شود.")}
+       ${opt("taken", "وارد شدم، هنوز باز است", "سیگنال در فهرست فعال‌ها می‌ماند تا بعدا خروج را ثبت کنید.")}
+       ${opt("skipped", "از این سیگنال استفاده نکردم", "در «معاملات من» نمی‌آید؛ نتیجه مجازی فقط در آمار سیستم می‌ماند.")}</div>
+     <div id="rFields" style="display:grid;gap:10px">
+       ${numField("fEntry", "قیمت ورود واقعی", entry0)}
+       <div id="rOpen" style="display:grid;gap:10px">${numField("fSl", "حد ضرر واقعی", s.actual_sl != null ? s.actual_sl : s.sl)}${numField("fTp", "حد سود واقعی", s.actual_tp != null ? s.actual_tp : s.tp)}</div>
+       <div id="rClose" style="display:grid;gap:10px">${numField("fExit", "قیمت خروج", s.actual_exit != null ? s.actual_exit : (nowExit != null ? nowExit : ""))}
+         ${numField("fPnl", "سود/زیان واقعی ($) — خالی = محاسبه خودکار از ورود و خروج", s.actual_pnl_usd)}</div>
+       <div class="field"><label>یادداشت</label><input type="text" id="fNote" maxlength="500" value="${esc(s.note || "")}"></div></div>`,
+    () => { const out = (document.querySelector("input[name=rOut]:checked") || {}).value;
+      if (out === "skipped") return track(s, "skipped", { note: $("fNote").value });
+      if (out === "taken") return track(s, "taken", { actual_entry: val("fEntry"), actual_sl: val("fSl"), actual_tp: val("fTp"), note: $("fNote").value });
+      if (val("fExit") == null && val("fPnl") == null) throw new Error("قیمت خروج یا سود/زیان را بنویسید.");
+      return track(s, "closed", { actual_entry: val("fEntry"), actual_sl: s.actual_sl != null ? s.actual_sl : s.sl, actual_tp: s.actual_tp != null ? s.actual_tp : s.tp,
+                                  actual_exit: val("fExit"), actual_pnl_usd: val("fPnl"), note: $("fNote").value }); });
+  const sync = () => { const out = (document.querySelector("input[name=rOut]:checked") || {}).value;
+    $("rFields").querySelector("#fEntry").closest(".field").style.display = out === "skipped" ? "none" : "";
+    $("rOpen").style.display = out === "taken" ? "" : "none"; $("rClose").style.display = out === "closed" ? "" : "none"; };
+  for (const r of document.querySelectorAll("input[name=rOut]")) r.addEventListener("change", sync); sync();
+}
+const COLOR_FA = { red: "قرمز", blue: "آبی" };
+const EV_FA = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", cancel: "لغو", expire: "انقضا" };
+const PARAM_FA = { entry_mode: "نوع ورود", confirm_distance: "فاصله کندل تایید ($)", sl_buffer: "حد ضرر پشت لبه بلوک ($)", rr: "حد سود (R)",
+  near_distance: "فاصله نزدیک شدن ($)", min_risk: "حداقل ریسک ($)", max_risk: "حداکثر ریسک ($)", daily_loss_limit: "محافظ روزانه",
+  max_consecutive_losses: "توقف بعد از ضرر پشت‌سرهم", max_daily_losses: "توقف بعد از ضرر در روز", invalidation_exit: "خروج با باطل شدن سناریو",
+  max_open_risk_pct: "سقف ریسک باز (٪)", initial_balance: "موجودی ($)", lot: "حجم پایه" };
+async function openDetail(s, mode) {
+  let d; try { d = await api(`/api/suggestion?date=${encodeURIComponent(s.date)}&session_id=${encodeURIComponent(s.session_id)}&order_id=${encodeURIComponent(s.order_id)}&mode=${mode || s.mode || "live"}`); }
+  catch (e) { toast(e.message, "err"); return; }
+  const x = d.suggestion; const b = d.block; const side = (x.side || "").toLowerCase(); const ses = d.session || {};
+  const kv = (k, v) => `<div><span class="k">${k}</span>${v}</div>`;
+  const ref = x.kind === "MARKET" ? x.ref_price : x.entry_price;
+  const r = x.fill_price != null && x.sl != null && x.exit_price != null ? ((side === "buy" ? 1 : -1) * (x.exit_price - x.fill_price) / Math.abs(x.fill_price - x.sl)) : null;
+  const colours = b && b.importance && b.importance.length ? b.importance.map((c) => COLOR_FA[c] || c).join(" + ") : "بی‌رنگ";
+  const where = b && b.found && ref != null ? (ref > b.upper ? `قیمت ${fmt(ref - b.upper)}$ بالای بلوک` : ref < b.lower ? `قیمت ${fmt(b.lower - ref)}$ زیر بلوک` : "قیمت داخل بلوک") : "";
+  const params = Object.entries((ses.params) || {}).map(([k, v]) => kv(PARAM_FA[k] || k, `<span class="ltr">${esc(typeof v === "boolean" ? (v ? "بله" : "خیر") : v)}</span>`)).join("");
+  const evs = (d.events || []).map((e) => `<tr><td class="ltr num" title="${hmUtc(e.time_utc)} UTC">${dhmZ(e.time_utc)}</td><td>${esc(EV_FA[e.event] || e.event)}</td><td class="msg">${esc(e.message_fa || "")}</td></tr>`).join("");
+  const html = `
+    <div class="dsec"><h4>سطوح پیشنهاد</h4><div class="kv">
+      ${kv("نوع", `<span class="side ${side} ltr">${esc(side.toUpperCase())}</span> <span class="ltr">${esc(x.kind === "MARKET" ? "Market" : x.kind)}</span>`)}
+      ${kv("زمان پیشنهاد", `<span class="ltr num">${dhmZ(x.placed_utc)}</span> <span class="faint">(${esc(tzLabel())})</span>`)}
+      ${kv(x.kind === "MARKET" ? "ورود پیشنهادی (بازار، تقریبی)" : "ورود پیشنهادی", `<b class="ltr num">${fmt(ref)}</b>`)}
+      ${kv("Bid / Ask لحظه سیگنال", `<span class="ltr num">${fmt(x.market_bid)} / ${fmt(x.market_ask)}</span>`)}
+      ${kv("حد ضرر", `<b class="ltr num neg">${fmt(x.sl)}</b>`)}${kv("حد سود", `<b class="ltr num pos">${fmt(x.tp)}</b>`)}
+      ${kv("ریسک / سود هدف (۰٫۰۱ لات)", `<span class="ltr num">${fmt(x.risk_usd_001)}$ / ${fmt(x.reward_usd_001)}$</span>`)}
+      ${kv("حجم", `<span class="ltr num">${fmt(x.volume)}</span>`)}
+      ${kv("اعتبار تا", `<span class="ltr num">${dhmZ(x.expires_utc)}</span>`)}
+      ${x.tp_note ? kv("توضیح حد سود", esc(x.tp_note)) : ""}</div></div>
+    <div class="dsec"><h4>علت سیگنال</h4>
+      <div style="white-space:pre-line">${esc(x.reason_fa || "-")}</div>
+      <div class="kv" style="margin-top:8px">${kv("ستاپ", `<span class="ltr">${esc(x.strategy || "-")}</span>`)}
+        ${b ? kv("بلوک", `<span class="ltr">${esc(b.id)}</span>${b.parts.length > 1 ? ` <span class="faint">(${b.parts.length} بلوک چسبیده یکی شده)</span>` : ""}`) : ""}
+        ${b && b.found ? kv("محدوده بلوک", `<b class="ltr num">${fmt(b.lower)} – ${fmt(b.upper)}</b>`) : ""}
+        ${b && b.found ? kv("رنگ", esc(colours)) : ""}${where ? kv("جای قیمت", esc(where)) : ""}</div></div>
+    <div class="dsec"><h4>نتیجه</h4><div class="kv">
+      ${kv("وضعیت مجازی", `<span class="st ${esc(x.virtual_status)}">${esc(VSTATUS[x.virtual_status] || x.virtual_status)}</span>`)}
+      ${kv("ورود مجازی", x.fill_price != null ? `<span class="ltr num">${fmt(x.fill_price)} · ${hmZ(x.fill_utc)}</span>` : "-")}
+      ${kv("خروج مجازی", x.exit_price != null ? `<span class="ltr num">${fmt(x.exit_price)} · ${hmZ(x.exit_utc)}</span>` : "-")}
+      ${kv("سود/زیان مجازی", money(x.virtual_pnl))}${r != null ? kv("R", `<span class="ltr num">${r.toFixed(2)}</span>`) : ""}
+      ${kv("گزارش من", x.track_status ? esc(TRACK[x.track_status]) : "ثبت‌نشده")}
+      ${x.actual_entry != null ? kv("ورود / خروج واقعی", `<span class="ltr num">${fmt(x.actual_entry)} → ${fmt(x.actual_exit)}</span>`) : ""}
+      ${kv("سود/زیان واقعی", money(x.actual_pnl_usd))}${x.note ? kv("یادداشت", esc(x.note)) : ""}</div></div>
+    <div class="dsec"><h4>قواعد نسخه — ${esc(ses.preset || x.preset || "")}</h4>
+      ${ses.preset_title_fa ? `<div class="muted" style="font-size:12.5px;margin-bottom:6px">${esc(ses.preset_title_fa)}</div>` : ""}<div class="kv">${params}</div></div>
+    <div class="dsec"><h4>تاریخچه این سیگنال</h4>${evs ? `<table class="grid"><tr><th style="width:110px">زمان</th><th style="width:80px">رویداد</th><th>پیام</th></tr>${evs}</table>` : `<div class="faint">رویدادی نیست.</div>`}</div>`;
+  const canReport = (x.mode || mode) !== "replay";
+  openModal(`جزئیات سیگنال — ${side.toUpperCase()} ${hmZ(x.placed_utc)}`, html,
+            canReport ? () => { closeModal(); openReport(s); return "keep"; } : null,
+            { wide: true, okText: "ثبت گزارش", cancelText: "بستن" });
+}
+document.addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-act]"); const row = ev.target.closest("tr.sigrow");
+  const el = b || row; if (!el) return;
+  const s = findRow(el.dataset.id, el.dataset.sid); if (!s) return;
+  const act = b ? b.dataset.act : "detail";
+  if (act === "report") openReport(s);
+  else if (act === "detail") openDetail(s, S.page === "trades" ? $("trMode").value : null);
 });
 
 // ------------------------------------------------------------------ summary
 function sumTable(rows, label) {
   if (!rows.length) return `<div class="empty">داده‌ای نیست.</div>`;
-  const head = `<tr><th>${label}</th><th>پیشنهاد</th><th>وارد شدم</th><th>رد کردم</th><th>ثبت‌نشده</th><th>برد</th><th>باخت</th><th>درصد برد</th><th>خالص مجازی</th><th>مجازیِ واردشده‌ها</th><th>خالص واقعی</th><th>اختلاف</th></tr>`;
+  const head = `<tr><th>${label}</th><th>پیشنهاد</th><th>معامله کردم</th><th>استفاده نکردم</th><th>ثبت‌نشده</th><th>برد</th><th>باخت</th><th>درصد برد</th><th>خالص مجازی</th><th>مجازیِ واردشده‌ها</th><th>خالص واقعی</th><th>اختلاف</th></tr>`;
   return `<table class="grid">${head}${rows.map((r) => `<tr><td class="ltr">${esc(r.key === "total" ? "کل" : r.key)}</td><td>${r.suggestions}</td><td>${r.taken}</td><td>${r.skipped}</td>
     <td>${r.untracked}</td><td>${r.virtual_wins}</td><td>${r.virtual_losses}</td><td>${r.win_rate == null ? "-" : (r.win_rate * 100).toFixed(1) + "٪"}</td>
     <td>${money(r.virtual_net)}</td><td>${money(r.virtual_net_taken)}</td><td>${money(r.actual_net)}</td><td>${money(r.diff_actual_vs_virtual)}</td></tr>`).join("")}</table>`;
@@ -574,12 +688,22 @@ $("balance").addEventListener("input", riskHint); $("riskPct").addEventListener(
 async function loadSettings() {
   try { S.settings = await api("/api/settings"); } catch (e) { S.settings = { initial_balance: 1000, max_open_risk_pct: 10 }; }
   $("balance").value = S.settings.initial_balance; $("riskPct").value = S.settings.max_open_risk_pct; riskHint();
+  $("displayTz").value = S.settings.display_tz || "Asia/Tehran"; tzHint();
 }
-function settingsBody() { return { preset: $("preset").value || null, blocks_file: $("blocksFile").value || null,
-  initial_balance: Number($("balance").value), max_open_risk_pct: Number($("riskPct").value) }; }
-$("saveSettings").addEventListener("click", async () => {
-  try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }
+function tzHint() { $("tzHint").textContent = "اکنون: " + hmZ(new Date().toISOString()) + " · UTC " + hmUtc(new Date().toISOString()); }
+function rerenderTimes() { if (S.status) renderStatus(S.status); renderActive(); renderTermTrades(); renderTermJournal();
+  if (S.page === "journal") renderJournalPage(); if (S.page === "trades") loadTrades(); tzHint(); }
+$("displayTz").addEventListener("change", async () => {
+  S.settings = Object.assign({}, S.settings || {}, { display_tz: $("displayTz").value }); rerenderTimes();
+  try { S.settings = await post("/api/settings", { display_tz: $("displayTz").value }); toast(`ساعت‌ها به وقت ${tzLabel()} نمایش داده می‌شوند.`, "ok"); }
+  catch (e) { toast(e.message, "err"); }
 });
+function settingsBody() { return { preset: $("preset").value || null, blocks_file: $("blocksFile").value || null,
+  initial_balance: Number($("balance").value), max_open_risk_pct: Number($("riskPct").value), display_tz: $("displayTz").value }; }
+async function saveAll() {
+  try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }
+}
+$("saveSettings").addEventListener("click", saveAll); $("saveSession").addEventListener("click", saveAll);
 async function loadBlocks(select) {
   try { const files = await api("/api/blocks"); const sel = $("blocksFile"); const prev = select || sel.value || (S.settings && S.settings.blocks_file);
     sel.innerHTML = "";
@@ -597,21 +721,23 @@ $("upload").addEventListener("change", async (ev) => {
   ev.target.value = "";
 });
 $("replayMode").addEventListener("change", () => { $("replayOpts").style.display = $("replayMode").checked ? "" : "none"; });
-$("startBtn").addEventListener("click", async () => {
+async function startSession() {
   enableNotify(true);
   const body = { preset: $("preset").value, blocks_file: $("blocksFile").value, mode: $("replayMode").checked ? "replay" : "live",
                  initial_balance: Number($("balance").value) || null, max_open_risk_pct: $("riskPct").value === "" ? null : Number($("riskPct").value) };
-  if (!body.blocks_file) { toast("اول فایل بلوک را بارگذاری یا انتخاب کنید.", "err"); return; }
+  if (!body.blocks_file) { toast("اول در تنظیمات فایل بلوک را بارگذاری یا انتخاب کنید.", "err"); showPage("settings"); return; }
   if (body.mode === "replay") { body.replay_date = $("replayDate").value; body.from = $("replayFrom").value || "00:00";
-    if (!body.replay_date) { toast("روز بازپخش را انتخاب کنید.", "err"); return; } }
-  $("startBtn").disabled = true;
-  try { post("/api/settings", settingsBody()).catch(() => {}); renderStatus(await post("/api/session/start", body));
-        S.events = []; toast("جلسه شروع شد.", "ok"); showPage("dash"); }
-  catch (e) { toast("شروع نشد:\n" + e.message, "err"); $("startBtn").disabled = false; }
-});
-$("stopBtn").addEventListener("click", async () => {
-  $("stopBtn").disabled = true;
-  try { renderStatus(await post("/api/session/stop")); toast("جلسه متوقف شد.", "ok"); } catch (e) { toast(e.message, "err"); }
+    if (!body.replay_date) { toast("روز بازپخش را در تنظیمات انتخاب کنید.", "err"); showPage("settings"); return; } }
+  post("/api/settings", settingsBody()).catch(() => {});
+  renderStatus(await post("/api/session/start", body)); S.events = [];
+  toast(`جلسه شروع شد — ${body.preset} · ${body.blocks_file}`, "ok"); showPage("dash");
+}
+$("runBtn").addEventListener("click", async () => {
+  const rb = $("runBtn"); const running = !!(S.status && S.status.running);
+  rb.disabled = true; rb.dataset.busy = "1"; rb.textContent = running ? "در حال توقف…" : "در حال شروع…";
+  try { if (running) { renderStatus(await post("/api/session/stop")); toast("جلسه متوقف شد.", "ok"); } else await startSession(); }
+  catch (e) { toast((running ? "" : "شروع نشد:\n") + e.message, "err"); }
+  finally { rb.disabled = false; delete rb.dataset.busy; if (S.status) renderStatus(S.status); }
 });
 
 // ------------------------------------------------------------------ notifications
@@ -633,7 +759,7 @@ document.addEventListener("click", unlockSound, { once: true });
   const d = new Date(); d.setUTCDate(d.getUTCDate() - 30); $("sumFrom").value = d.toISOString().slice(0, 10);
   if ("Notification" in window && Notification.permission === "granted") { S.notify = true; $("notifyBtn").textContent = "اعلان مرورگر فعال است"; }
   await loadSettings(); await pollStatus(); await loadBlocks(); await loadRows(); pollEvents();
-  setInterval(pollStatus, 3000); setInterval(pollEvents, 3000); setInterval(loadRows, 30000);
+  setInterval(pollStatus, 3000); setInterval(pollEvents, 3000); setInterval(loadRows, 30000); setInterval(tzHint, 30000);
 })();
 </script>
 </body>
