@@ -91,7 +91,9 @@ def test_index_page_is_offline_rtl_and_shows_the_safety_banner(env) -> None:
     html = r.text
     assert 'dir="rtl"' in html and "فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود" in html
     assert "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید" in html
-    assert "بازپخش آزمایشی" in html and "خروجی CSV" in html and "وارد شدم" in html and "رد کردم" in html
+    assert "بازپخش آزمایشی" in html and "خروجی CSV" in html and "ثبت گزارش" in html
+    assert "از این سیگنال استفاده نکردم" in html and "معاملات من" in html and 'id="runBtn"' in html
+    assert 'id="displayTz"' in html and "Europe/London" in html and "خارج شدم" not in html
     assert not re.search(r"(src|href)=[\"']https?://", html)  # no CDN / remote asset: works offline
 
 
@@ -498,3 +500,56 @@ def test_track_closed_status_is_accepted(env) -> None:
     assert r.status_code == 200, r.text
     sign = 1 if s["side"] == "buy" else -1
     assert r.json()["row"]["actual_pnl_usd"] == pytest.approx(sign * 1.0)
+
+
+# ------------------------------------------------------------------------------------- ui v3 (2026-12-10)
+
+def test_display_time_zone_setting_roundtrip_and_refusal(env) -> None:
+    client = env["client"]
+    assert client.get("/api/settings").json()["display_tz"] == "Asia/Tehran"
+    r = client.post("/api/settings", json={"display_tz": "Europe/London"})
+    assert r.status_code == 200 and r.json()["display_tz"] == "Europe/London"
+    assert client.get("/api/settings").json()["display_tz"] == "Europe/London"
+    bad = client.post("/api/settings", json={"display_tz": "Mars/Olympus"})
+    assert bad.status_code == 400 and client.get("/api/settings").json()["display_tz"] == "Europe/London"
+    # other settings are kept when only the zone changes
+    client.post("/api/settings", json={"initial_balance": 300})
+    assert client.get("/api/settings").json()["display_tz"] == "Europe/London"
+
+
+def test_suggestion_detail_has_block_bounds_rules_and_own_events(env) -> None:
+    client, mgr = env["client"], env["mgr"]
+    upload(client, grid_blocks())
+    start_replay(client)
+    assert mgr.wait(30)
+    rows = client.get(f"/api/suggestions?date={DAY}&mode=replay").json()["suggestions"]
+    assert rows
+    s = rows[0]
+    q = f"/api/suggestion?date={DAY}&session_id={s['session_id']}&order_id={s['order_id']}&mode=replay"
+    r = client.get(q)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["suggestion"]["order_id"] == s["order_id"] and d["suggestion"]["reason_fa"]
+    block = d["block"]
+    assert block["found"] and block["id"] == s["block"] and block["lower"] < block["upper"]
+    assert block["parts"] == s["block"].split("+")
+    assert d["events"] and d["events"][0]["event"] == "order"
+    assert all(e["event"] in ("order", "fill", "exit", "cancel", "expire") for e in d["events"])
+    assert d["session"]["preset"] == PRESET and "rr" in d["session"]["params"]
+    missing = client.get(f"/api/suggestion?date={DAY}&session_id=x&order_id=y&mode=replay")
+    assert missing.status_code == 404
+    assert client.get("/api/suggestion?date=bad&session_id=x&order_id=y").status_code == 400
+
+
+def test_skipped_suggestion_leaves_the_active_list_and_keeps_virtual_result(env) -> None:
+    client, mgr = env["client"], env["mgr"]
+    upload(client, grid_blocks())
+    start_replay(client)
+    assert mgr.wait(30)
+    s = client.get(f"/api/suggestions?date={DAY}&mode=replay").json()["suggestions"][0]
+    r = client.post("/api/track", json={"date": DAY, "session_id": s["session_id"], "order_id": s["order_id"],
+                                        "status": "skipped"})
+    assert r.status_code == 200, r.text
+    again = [x for x in client.get(f"/api/suggestions?date={DAY}&mode=replay").json()["suggestions"]
+             if x["order_id"] == s["order_id"] and x["session_id"] == s["session_id"]][0]
+    assert again["track_status"] == "skipped" and again["virtual_status"] == s["virtual_status"]

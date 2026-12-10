@@ -49,8 +49,11 @@ logger = get_logger(__name__)
 
 TEHRAN_OFFSET = pd.Timedelta(hours=3, minutes=30)  # Iran Standard Time, no DST since 2022
 TRACK_STATUSES = ("taken", "skipped", "closed", "pending")  # closed = taken, then exited by hand
+# display time zones the page offers (IANA names; "local" = the browser/Windows clock). Display only: trading
+# days, blocks and journals stay on UTC.
+DISPLAY_TZS = ("Asia/Tehran", "Europe/London", "UTC", "America/New_York", "local")
 UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "initial_balance": 1000.0,
-                                        "max_open_risk_pct": 10.0}
+                                        "max_open_risk_pct": 10.0, "display_tz": "Asia/Tehran"}
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc")
 TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd")
@@ -128,6 +131,11 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
     for key in ("preset", "blocks_file"):
         if key in values and values[key] is not None:
             current[key] = str(values[key])[:200]
+    if values.get("display_tz") is not None:
+        if values["display_tz"] in DISPLAY_TZS:
+            current["display_tz"] = values["display_tz"]
+        else:
+            errors.append(f"منطقه زمانی باید یکی از {', '.join(DISPLAY_TZS)} باشد.")
     if not (1.0 <= float(current["initial_balance"]) <= 1e9):
         errors.append("موجودی حساب باید بین ۱ و ۱۰۰۰۰۰۰۰۰۰ دلار باشد.")
     if not (0.0 <= float(current["max_open_risk_pct"]) <= 100.0):
@@ -367,6 +375,67 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
     return out
 
 
+def _session_info(folder: Path, session_id: str) -> dict[str, Any]:
+    import json
+
+    path = folder / f"session-{session_id}.json"
+    if not path.is_file():
+        return {}
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+        return info if isinstance(info, dict) else {}
+    except (OSError, ValueError):
+        if is_dev_mode():
+            logger.debug("signals ui: unreadable session file %s", path, exc_info=True)
+        return {}
+
+
+def _block_info(info: Mapping[str, Any], block: str) -> dict[str, Any] | None:
+    """Bounds and colours of a (possibly merged ``a+b``) block, read from the session's own blocks files."""
+    parts = [p for p in (block or "").split("+") if p]
+    if not parts:
+        return None
+    blocks = (info.get("inputs") or {}).get("blocks") or {}
+    sources = [f.get("source") for f in blocks.get("files") or [] if f.get("source")] or \
+        ([blocks["source"]] if blocks.get("source") else [])
+    found: list[dict[str, str]] = []
+    for src in sources:
+        found += [r for r in _read_csv(Path(src)) if r.get("block_id") in parts]
+    uppers = [v for v in (_num(r.get("upper")) for r in found) if v is not None]
+    lowers = [v for v in (_num(r.get("lower")) for r in found) if v is not None]
+    if not uppers or not lowers:
+        return {"id": block, "parts": parts, "upper": None, "lower": None, "importance": [], "found": False}
+    colours = sorted({c for r in found for c in (r.get("importance") or "none").split("_") if c != "none"})
+    return {"id": block, "parts": parts, "upper": max(uppers), "lower": min(lowers), "importance": colours,
+            "found": True, "valid_from": min(r.get("valid_from", "") for r in found),
+            "valid_to": max(r.get("valid_to", "") for r in found)}
+
+
+DETAIL_PARAMS = ("entry_mode", "confirm_distance", "sl_buffer", "rr", "near_distance", "min_risk", "max_risk",
+                 "daily_loss_limit", "max_consecutive_losses", "max_daily_losses", "invalidation_exit",
+                 "max_open_risk_pct", "initial_balance", "lot")
+
+
+def suggestion_detail(data_dir: Path, system: str, day: dt.date, session_id: str, order_id: str, *,
+                      replay: bool = False) -> dict[str, Any]:
+    """Everything about one suggestion: the row, its block, the session's rules and its own journal events."""
+    rows = [r for r in day_suggestions(data_dir, system, day, replay=replay)
+            if r.get("session_id") == session_id and r.get("order_id") == order_id]
+    if not rows:
+        raise StoreError(["این پیشنهاد پیدا نشد."])
+    folder = _journal_dir(data_dir, system, day, replay)
+    info = _session_info(folder, session_id)
+    events = [{k: ev.get(k) for k in ("event", "time_utc", "logged_utc", "price", "sl", "tp", "net_pnl", "reason",
+                                      "message_fa")}
+              for ev in _read_csv(folder / "events.csv")
+              if ev.get("session_id") == session_id and ev.get("order_id") == order_id]
+    params = info.get("params") or {}
+    return {"suggestion": rows[0], "block": _block_info(info, rows[0].get("block") or ""), "events": events,
+            "session": {"preset": info.get("preset"), "preset_title_fa": info.get("preset_title_fa"),
+                        "started_at_utc": info.get("started_at_utc"), "symbol": info.get("symbol"),
+                        "params": {k: params[k] for k in DETAIL_PARAMS if k in params}}}
+
+
 def live_days(data_dir: Path, system: str, start: dt.date, end: dt.date) -> list[dt.date]:
     folder = live_dir(data_dir, system)
     if not folder.is_dir():
@@ -528,7 +597,7 @@ def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> byt
     return _csv_bytes(EXPORT_COLUMNS, collect(data_dir, system, start, end))
 
 
-__all__ = ["EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
+__all__ = ["DISPLAY_TZS", "EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
            "collect", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "parse_day",
-           "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "summary",
-           "tehran", "tracking_path", "ui_settings_path", "upsert_tracking", "write_ui_settings"]
+           "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "suggestion_detail",
+           "summary", "tehran", "tracking_path", "ui_settings_path", "upsert_tracking", "write_ui_settings"]
