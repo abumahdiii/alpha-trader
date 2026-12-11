@@ -638,3 +638,86 @@ def test_stop_rules_follow_settings_and_belong_to_one_session(env) -> None:
         assert f"{label} ({pct:g}٪ موجودی)" in stops3[0]["message_fa"]
         checked += 1
     assert checked, "fixture day must move the session P&L by at least $1.2"
+
+
+# ------------------------------------------------------------- actual volume, SL moves, short history
+
+def _write_trailed_example(data: Path) -> None:
+    """One buy filled at 3800, trailed twice (0.5R -> entry, 1R -> +0.5R), still open."""
+    j = Journal(Journal.dir_for(data, "price_blocks", dt.date(2026, 12, 7), replay=False), "101500")
+    j.write_session({"session_id": "101500", "costs": {"contract_size": 100.0}})
+    j.suggestion({"phase": "live", "order_id": "T", "placed_utc": "2026-12-07T10:00:00Z", "side": "buy",
+                  "kind": "MARKET", "ref_price": 3800.0, "sl": 3796.0, "tp": "", "volume": 0.05})
+    j.event({"phase": "live", "event": "fill", "order_id": "T", "time_utc": "2026-12-07T10:01:00Z", "price": 3800.0})
+    j.event({"phase": "live", "event": "modify", "order_id": "T", "time_utc": "2026-12-07T10:20:00Z",
+             "price": 3802.0, "sl": 3800.0, "tp": "", "reason": "0.5R"})
+    j.event({"phase": "live", "event": "modify", "order_id": "T", "time_utc": "2026-12-07T10:40:00Z",
+             "price": 3804.0, "sl": 3802.0, "tp": "", "reason": "1R"})
+
+
+def test_actual_volume_roundtrip_and_closed_pnl_uses_it(env) -> None:
+    client, data = env["client"], env["data"]
+    _write_worked_example(data)
+    base = {"date": "2026-12-07", "session_id": "101500", "order_id": "A"}
+    r = client.post("/api/track", json={**base, "status": "closed", "actual_entry": 3800.0, "actual_exit": 3806.0,
+                                        "actual_volume": 0.03})
+    assert r.status_code == 200, r.text
+    row = next(x for x in read_csv(store.tracking_path(data, "price_blocks")) if x["order_id"] == "A")
+    assert row["actual_volume"] == "0.03" and row["actual_pnl_usd"] == "18.0"  # 6 * 100 * 0.03, not 0.01
+    joined = {s["order_id"]: s for s in client.get("/api/suggestions?date=2026-12-07").json()["suggestions"]}
+    assert joined["A"]["actual_volume"] == pytest.approx(0.03)
+    assert client.post("/api/track", json={**base, "status": "taken", "actual_volume": 0}).status_code == 422
+    assert client.post("/api/track", json={**base, "status": "taken", "actual_volume": -1}).status_code == 422
+
+
+def test_old_tracking_file_without_actual_volume_still_reads(env) -> None:
+    client, data = env["client"], env["data"]
+    _write_worked_example(data)
+    path = store.tracking_path(data, "price_blocks")
+    old_cols = [c for c in store.TRACK_COLUMNS if c != "actual_volume"]
+    rows = read_csv(path)
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=old_cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    joined = {s["order_id"]: s for s in client.get("/api/suggestions?date=2026-12-07").json()["suggestions"]}
+    assert joined["A"]["track_status"] == "taken" and joined["A"]["actual_volume"] is None
+    assert client.get("/api/summary?from=2026-12-07&to=2026-12-07").json()["total"]["actual_net"] == pytest.approx(1.5)
+    # the next write upgrades the file to the new columns
+    client.post("/api/track", json={"date": "2026-12-07", "session_id": "101500", "order_id": "A",
+                                    "status": "taken", "actual_volume": 0.02})
+    assert tuple(read_csv(path)[0]) == store.TRACK_COLUMNS
+
+
+def test_sl_moves_give_current_levels_and_detail_has_them(env) -> None:
+    client, data = env["client"], env["data"]
+    _write_trailed_example(data)
+    s = client.get("/api/suggestions?date=2026-12-07").json()["suggestions"][0]
+    assert s["virtual_status"] == "open" and s["moves"] == 2
+    assert s["cur_sl"] == pytest.approx(3802.0) and s["cur_tp"] is None
+    assert s["last_move_r"] == "1R" and s["last_move_utc"] == "2026-12-07T10:40:00Z"
+    d = client.get("/api/suggestion?date=2026-12-07&session_id=101500&order_id=T").json()
+    assert [e["event"] for e in d["events"]].count("modify") == 2
+    # the user confirms the move: the confirmed SL now equals the trail's level
+    client.post("/api/track", json={"date": "2026-12-07", "session_id": "101500", "order_id": "T",
+                                    "status": "taken", "actual_sl": 3802.0, "actual_volume": 0.05})
+    s = client.get("/api/suggestions?date=2026-12-07").json()["suggestions"][0]
+    assert s["actual_sl"] == pytest.approx(s["cur_sl"])
+
+
+def test_trail_exit_maps_to_its_own_status(env) -> None:
+    client, data = env["client"], env["data"]
+    _write_trailed_example(data)
+    j = Journal(Journal.dir_for(data, "price_blocks", dt.date(2026, 12, 7), replay=False), "101500")
+    j.event({"phase": "live", "event": "exit", "order_id": "T", "time_utc": "2026-12-07T11:00:00Z",
+             "price": 3802.0, "net_pnl": 9.3, "reason": "TRAIL"})
+    s = client.get("/api/suggestions?date=2026-12-07").json()["suggestions"][0]
+    assert s["virtual_status"] == "trail" and s["virtual_pnl"] == pytest.approx(9.3)
+
+
+def test_page_has_the_action_marker_and_newest_first_history() -> None:
+    html = (Path(store.__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+    assert "fVol" in html and "actual_volume" in html
+    assert 'data-act="ack"' in html and "moveNeeded" in html and "اقدام: SL" in html
+    assert "<th>شناسه</th>" not in html and "<th>دلیل</th>" not in html
+    assert "localeCompare(a.time_utc" in html  # history sorted newest first

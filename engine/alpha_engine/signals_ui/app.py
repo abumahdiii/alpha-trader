@@ -90,6 +90,7 @@ class TrackRequest(BaseModel):
     actual_tp: float | None = None
     actual_exit: float | None = None
     actual_pnl_usd: float | None = None
+    actual_volume: float | None = Field(default=None, gt=0.0, le=1000.0)
     note: str | None = Field(default=None, max_length=2000)
 
 

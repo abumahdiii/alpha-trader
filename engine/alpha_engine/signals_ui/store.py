@@ -70,14 +70,15 @@ STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_profit_pct_enabled", "stop_profit_pct", 0.1, 1000.0, False),
 )
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
-                 "actual_exit", "actual_pnl_usd", "note", "updated_utc")
-TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd")
+                 "actual_exit", "actual_pnl_usd", "note", "updated_utc", "actual_volume")
+TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "actual_volume")
 EXPORT_COLUMNS = ("date", "mode", "session_id", "order_id", "phase", "placed_utc", "placed_tehran", "preset",
                   "params_hash", "strategy", "block", "side", "kind", "entry_price", "market_bid", "market_ask",
                   "ref_price", "ref_source", "sl", "tp", "tp_note", "volume", "expires_utc", "reason_fa",
                   "risk_usd_001", "reward_usd_001", "virtual_status", "fill_utc", "fill_price", "exit_utc",
                   "exit_price", "exit_reason", "virtual_pnl", "cancel_reason", "track_status", "actual_entry",
-                  "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "note", "track_updated_utc")
+                  "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "actual_volume", "note", "track_updated_utc",
+                  "cur_sl", "cur_tp", "moves", "last_move_utc", "last_move_r")
 DEFAULT_CONTRACT_SIZE = 100.0
 MAX_NOTE = 500
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._\-]+")
@@ -370,18 +371,23 @@ def _contract_sizes(folder: Path) -> dict[str, float]:
 
 def _outcome(events: list[dict[str, str]]) -> dict[str, Any]:
     out: dict[str, Any] = {"virtual_status": "pending", "fill_utc": None, "fill_price": None, "exit_utc": None,
-                           "exit_price": None, "exit_reason": None, "virtual_pnl": None, "cancel_reason": None}
+                           "exit_price": None, "exit_reason": None, "virtual_pnl": None, "cancel_reason": None,
+                           # R-step trail (Live 3): the latest virtual SL/TP after the "modify" events
+                           "cur_sl": None, "cur_tp": None, "moves": 0, "last_move_utc": None, "last_move_r": None}
     for ev in events:
         kind = ev.get("event")
         if kind == "fill":
             out.update(fill_utc=ev.get("time_utc"), fill_price=_num(ev.get("price")))
             if out["virtual_status"] == "pending":
                 out["virtual_status"] = "open"
+        elif kind == "modify":
+            out.update(cur_sl=_num(ev.get("sl")), cur_tp=_num(ev.get("tp")), moves=out["moves"] + 1,
+                       last_move_utc=ev.get("time_utc"), last_move_r=ev.get("reason") or None)
         elif kind == "exit":
             reason = ev.get("reason") or ""
             out.update(exit_utc=ev.get("time_utc"), exit_price=_num(ev.get("price")), exit_reason=reason,
                        virtual_pnl=_num(ev.get("net_pnl")),
-                       virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod",
+                       virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod", "TRAIL": "trail",
                                        "INVALIDATED": "invalidated"}.get(reason, "closed"))
         elif kind in ("cancel", "expire") and out["virtual_status"] in ("pending", "open"):
             out.update(virtual_status="expired" if kind == "expire" else "cancelled", cancel_reason=ev.get("reason"))
@@ -552,7 +558,7 @@ def upsert_tracking(data_dir: Path, system: str, entry: Mapping[str, Any]) -> di
             entry_price = fill
         if sugg is not None and entry_price not in ("", None):
             sign = 1.0 if (sugg.get("side") or "").lower() == "buy" else -1.0
-            volume = _num(sugg.get("volume")) or 0.01
+            volume = _num(row.get("actual_volume")) or _num(sugg.get("volume")) or 0.01
             contract = _contract_sizes(_journal_dir(data_dir, system, day, replay)).get(sid, DEFAULT_CONTRACT_SIZE)
             row["actual_pnl_usd"] = round((float(row["actual_exit"]) - float(entry_price)) * sign * contract * volume, 2)
             if row.get("actual_entry") in ("", None):
