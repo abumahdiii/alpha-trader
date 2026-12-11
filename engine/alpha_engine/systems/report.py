@@ -43,12 +43,13 @@ TRADE_COLUMNS = ("trade_id", "variant", "strategy", "block_id", "direction", "en
                  "exit_time", "exit_price", "exit_reason", "pnl_usd", "ambiguous_candle")
 EXTRA_COLUMNS = ("importance", "merged_block", "gross_pnl_usd", "spread_usd", "commission_usd", "volume", "gap_fill",
                  "spread_source", "placed_time", "activated_time", "session", "order_id", "initial_risk_usd",
-                 "r_multiple", "iso_week", "entry_mode")
+                 "r_multiple", "iso_week", "entry_mode", "initial_sl", "initial_tp", "max_favorable_r", "trail_steps",
+                 "signal_id", "leg", "risk_warning")
 STAT_COLUMNS = ("variant", "strategy", "trades", "wins", "losses", "win_rate_pct", "gross_pnl_usd", "net_pnl_usd",
                 "avg_win_usd", "avg_loss_usd", "profit_factor", "expectancy_usd", "max_consecutive_losses",
                 "max_drawdown_usd", "worst_day", "worst_day_pnl_usd", "max_concurrent", "ambiguous_candles",
                 "initial_balance", "return_pct", "max_drawdown_pct", "avg_r", "total_r", "trades_with_r",
-                "stopped_days")
+                "stopped_days", "signals", "best_r", "trail_exits")
 SESSIONS = (("asia", "آسیا ۰۰–۰۷", 0, 7), ("london", "لندن ۰۷–۱۲", 7, 12), ("new_york", "نیویورک ۱۲–۲۱", 12, 21),
             ("other", "سایر ۲۱–۲۴", 21, 24))
 COLOURS = ("#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#17becf", "#7f7f7f")
@@ -105,8 +106,10 @@ def trade_stats(trades: Sequence[TradeRecord], initial_balance: float | None = N
     if initial_balance:
         account.update(return_pct=math.fsum(pnls) / initial_balance * 100.0,
                        max_drawdown_pct=drawdown / initial_balance * 100.0)
+    signals = {str(t.meta.get("signal_id") or t.order_id) for t in ordered}
     return {**account, "avg_r": (math.fsum(rs) / len(rs)) if rs else None, "total_r": math.fsum(rs) if rs else None,
-            "trades_with_r": len(rs),
+            "trades_with_r": len(rs), "signals": len(signals), "best_r": max(rs) if rs else None,
+            "trail_exits": sum(1 for t in ordered if t.exit_reason == "TRAIL"),
         "trades": n, "wins": len(wins), "losses": len(losses),
         "win_rate_pct": (len(wins) / n * 100.0) if n else None,
         "gross_pnl_usd": math.fsum(t.gross_pnl for t in ordered), "net_pnl_usd": math.fsum(pnls),
@@ -193,6 +196,10 @@ def trade_rows(results: Sequence[SystemRunResult]) -> list[dict[str, str]]:
                 "activated_time": _fmt(t.activated_at), "session": session_of(t.entry_time), "order_id": t.order_id,
                 "initial_risk_usd": _fmt(t.initial_risk_usd), "r_multiple": _fmt(t.r_multiple, 3),
                 "iso_week": iso_week(t.entry_time), "entry_mode": str(t.meta.get("entry_mode", "")),
+                "initial_sl": _fmt(t.initial_sl, digits), "initial_tp": _fmt(t.initial_tp, digits),
+                "max_favorable_r": _fmt(t.max_favorable_r, 3), "trail_steps": str(t.trail_steps),
+                "signal_id": str(t.meta.get("signal_id", t.order_id)), "leg": str(t.meta.get("leg", 1)),
+                "risk_warning": _fmt(bool(t.meta.get("risk_warning", False))),
             })
     return rows
 
@@ -342,12 +349,14 @@ def comparison_rows(results: Sequence[SystemRunResult]) -> list[list[Any]]:
         out.append([r.variant, len(subset(r.trades, "S1")), len(subset(r.trades, "S2")), total["trades"],
                     total["win_rate_pct"], total["net_pnl_usd"], total["return_pct"], total["profit_factor"],
                     total["expectancy_usd"], total["avg_r"], total["max_drawdown_usd"], total["max_drawdown_pct"],
-                    total["max_consecutive_losses"], len(r.stopped_days)])
+                    total["max_consecutive_losses"], len(r.stopped_days), total["signals"], total["best_r"],
+                    total["trail_exits"]])
     return out
 
 
 COMPARISON_HEADERS = ("نسخه", "S1", "S2", "مجموع", "درصد برد", "سود خالص $", "بازده ٪", "PF", "امید ریاضی $",
-                      "میانگین R", "Max DD $", "Max DD ٪", "بیشترین ضرر پشت‌سرهم", "روزهای توقف")
+                      "میانگین R", "Max DD $", "Max DD ٪", "بیشترین ضرر پشت‌سرهم", "روزهای توقف", "سیگنال‌ها",
+                      "بهترین R", "خروج پله‌ای")
 
 
 def weekly_rows(results: Sequence[SystemRunResult]) -> list[list[Any]]:

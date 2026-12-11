@@ -27,6 +27,18 @@ class BlockState:
     open_tag: str | None = None
     s1_fills: int = 0
     breakouts: int = 0
+    # v5 entry ladder: extra legs of the current signal (the first leg is pending_order/open_position)
+    ladder_orders: list[str] = field(default_factory=list)  # working extra-leg orders
+    ladder_positions: list[int] = field(default_factory=list)  # open extra-leg positions
+    signal_id: str | None = None  # current signal group (all legs)
+    group_net: float = 0.0  # net P&L of the closed legs of the current signal
+    pyramided: bool = False  # the pyramid add-on of the current signal was issued
+
+    @property
+    def busy(self) -> bool:
+        """A leg of the current signal is still working or open."""
+        return (self.pending_order is not None or self.open_position is not None or bool(self.ladder_orders)
+                or bool(self.ladder_positions))
 
 
 @dataclass
@@ -48,6 +60,7 @@ class PriceBlocksState:
     skipped: dict[str, int] = field(default_factory=dict)  # reason -> count (orders not placed by a rule)
     contract_size: float = 100.0
     digits: int = 2
+    last_balance: float = 1000.0  # closed balance seen at the last sizing (pyramid add-ons size with it)
 
     def __post_init__(self) -> None:
         self.by_id = {b.block.block_id: b for b in self.blocks}

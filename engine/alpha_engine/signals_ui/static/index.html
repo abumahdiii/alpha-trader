@@ -280,6 +280,8 @@
                 <div class="field"><label>موجودی حساب (دلار)</label><input type="number" id="balance" min="1" step="1"></div>
                 <div class="field"><label>سقف ریسک همه پوزیشن‌های باز (درصد موجودی)</label><input type="number" id="riskPct" min="0" max="100" step="0.5">
                   <span class="hint" id="riskHint"></span></div>
+                <div class="field"><label>ریسک هر سیگنال برای حجم (درصد موجودی، لایو ۳)</label><input type="number" id="sigRisk" min="0.1" max="20" step="0.1">
+                  <span class="hint">حجم = ریسک ÷ فاصله ورود تا حد ضرر؛ کمتر از ۰٫۰۱ لات با هشدار ۰٫۰۱ پیشنهاد می‌شود.</span></div>
               </div>
               <h4 style="margin:18px 0 4px;font-size:13.5px">توقف خودکار جلسه</h4>
               <span class="hint muted" style="font-size:12px">با رسیدن به هر قانون فعال، پیشنهادهای در انتظار لغو و در همان جلسه پیشنهاد جدیدی داده نمی‌شود. با شروع دوباره جلسه (مثلا عصر) شمارش از صفر است. درصدها از موجودی حساب در شروع جلسه حساب می‌شوند.</span>
@@ -335,7 +337,7 @@ const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "ح
                   cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل" };
 const TRACK = { taken: "وارد شدم (باز)", skipped: "استفاده نکردم", closed: "بسته شد", pending: "-" };
 const TZ_FA = { "Asia/Tehran": "تهران", "Europe/London": "لندن", "UTC": "UTC", "America/New_York": "نیویورک", local: "ساعت ویندوز" };
-const KINDS = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", cancel: "لغو", stop: "توقف", start: "شروع",
+const KINDS = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", stop: "توقف", start: "شروع",
                 summary: "خلاصه", session: "جلسه", error: "خطا", log: "سیستم" };
 const MT5 = { connected: "MT5 وصل", disconnected: "MT5 قطع", connecting: "اتصال…", not_used: "بازپخش (بدون MT5)", error: "خطای MT5" };
 
@@ -559,11 +561,11 @@ async function pollEvents() {
   S.lastSeq = r.events[r.events.length - 1].seq;
   S.events.push(...r.events); if (S.events.length > 3000) S.events = S.events.slice(-3000);
   renderTermJournal(); if (S.page === "journal") renderJournalPage();
-  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop"].includes(x.kind) || (x.kind === "exit" && /باطل/.test(x.title)))) {
+  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify"].includes(x.kind) || (x.kind === "exit" && /باطل/.test(x.title)))) {
     beep(); if (S.notify && "Notification" in window && Notification.permission === "granted") {
       try { new Notification(e.title, { body: e.body, tag: "alpha-" + e.seq }); } catch (err) { /* ignore */ } } }
   S.first = false;
-  if (r.events.some((e) => ["order", "exit", "fill", "cancel", "stop", "start", "summary", "session"].includes(e.kind))) loadRows();
+  if (r.events.some((e) => ["order", "exit", "fill", "modify", "cancel", "stop", "start", "summary", "session"].includes(e.kind))) loadRows();
 }
 
 // ------------------------------------------------------------------ tracking dialogs
@@ -610,7 +612,7 @@ function openReport(s) {
   for (const r of document.querySelectorAll("input[name=rOut]")) r.addEventListener("change", sync); sync();
 }
 const COLOR_FA = { red: "قرمز", blue: "آبی" };
-const EV_FA = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", cancel: "لغو", expire: "انقضا" };
+const EV_FA = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", expire: "انقضا" };
 const PARAM_FA = { entry_mode: "نوع ورود", confirm_distance: "فاصله کندل تایید ($)", sl_buffer: "حد ضرر پشت لبه بلوک ($)", rr: "حد سود (R)",
   near_distance: "فاصله نزدیک شدن ($)", min_risk: "حداقل ریسک ($)", max_risk: "حداکثر ریسک ($)", daily_loss_limit: "محافظ روزانه",
   max_consecutive_losses: "توقف بعد از ضرر پشت‌سرهم", max_daily_losses: "توقف بعد از ضرر در روز", invalidation_exit: "خروج با باطل شدن سناریو",
@@ -712,6 +714,7 @@ $("balance").addEventListener("input", stopHint);
 async function loadSettings() {
   try { S.settings = await api("/api/settings"); } catch (e) { S.settings = { initial_balance: 1000, max_open_risk_pct: 10 }; }
   $("balance").value = S.settings.initial_balance; $("riskPct").value = S.settings.max_open_risk_pct; riskHint();
+  $("sigRisk").value = S.settings.risk_pct != null ? S.settings.risk_pct : 2;
   for (const [on, onKey, val, valKey] of STOP_FIELDS) { if (S.settings[onKey] != null) $(on).checked = !!S.settings[onKey];
     if (S.settings[valKey] != null) $(val).value = S.settings[valKey]; }
   stopHint();
@@ -727,6 +730,7 @@ $("displayTz").addEventListener("change", async () => {
 });
 function settingsBody() { return { preset: $("preset").value || null, blocks_file: $("blocksFile").value || null,
   initial_balance: Number($("balance").value), max_open_risk_pct: Number($("riskPct").value), display_tz: $("displayTz").value,
+  risk_pct: $("sigRisk").value === "" ? null : Number($("sigRisk").value),
   ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])) }; }
 async function saveAll() {
   try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }

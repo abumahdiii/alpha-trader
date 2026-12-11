@@ -354,7 +354,9 @@ def test_cli_accepts_several_block_files(tmp_path, make_settings) -> None:
 def test_new_variants_are_listed_with_base_and_a_to_f() -> None:
     assert list(SYSTEM.variants) == ["Base", "A", "B", "C", "D", "E", "F", "U", "U0", "V2-Base", "V2-3R",
                                      "V2-S2only", "V2-E", "V2-U", "XAU-Blocks-Live1",
-                                     "XAU-Blocks-Live2", "Live1-X"]
+                                     "XAU-Blocks-Live2", "Live1-X", "Live2-R2", "Live3-T",
+                                     "Live3-T-noTP", "Live3-E2", "Live3-E2-noTP", "Live3-E3", "Live3-P",
+                                     "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2"]
     for name in SYSTEM.variants:
         params, errors = SYSTEM.resolve_params(name)
         assert not errors, name

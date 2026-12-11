@@ -42,6 +42,12 @@ Open positions keep running to their own exits. A position whose fill is already
 Open-risk budget (``max_open_risk_pct`` > 0, :mod:`alpha_engine.systems.account`): a new order whose estimated
 risk would take open positions + working orders past the budget is refused (``Cancelled``, reason ``risk_budget``).
 
+R-step trail (``PlaceOrder.trail``, :class:`~alpha_engine.systems.orders.RTrail`): after a fill bar's exits were
+checked with the CURRENT levels, a surviving position's favourable excursion (bar high for a buy, low for a sell)
+may move its SL/TP; the new levels act from the next bar and a :class:`~alpha_engine.systems.orders.Modified` event
+is emitted. Never on the entry bar (the path before the fill is unknown). A stop hit after the trail moved it exits
+with reason ``TRAIL``. The open-risk budget counts the CURRENT risk of a position (0 once the SL is at/beyond entry).
+
 Market close (:class:`~alpha_engine.systems.orders.ClosePosition`): the position is closed at the OPEN of the
 next fill bar (before that bar's SL/TP checks), with the action's reason; ignored if it already exited.
 
@@ -78,6 +84,7 @@ from .orders import (
     CANCEL_END_OF_DATA,
     EXIT_END_OF_DATA,
     EXIT_SL,
+    EXIT_TRAIL,
     Action,
     CancelOrder,
     Cancelled,
@@ -86,6 +93,7 @@ from .orders import (
     Exited,
     Expired,
     Filled,
+    Modified,
     OrderView,
     PlaceOrder,
     PositionView,
@@ -149,6 +157,18 @@ class _OpenPosition:
     gap_fill: bool
     entry_seq: int
     initial_risk_usd: float | None
+    initial_sl: float | None = None
+    initial_tp: float | None = None
+    best_r: float = 0.0  # best favourable excursion after the entry bar, in R (trail only)
+    reached_r: float = 0.0  # last trail step applied
+    trail_steps: int = 0
+
+    def current_risk_usd(self, contract_size: float) -> float | None:
+        """Gross USD still at risk at the current SL (0 when it is at/beyond the entry)."""
+        if self.sl is None:
+            return None
+        sign = side_sign(self.order.side)
+        return max(0.0, (self.entry_price - self.sl) * sign) * contract_size * self.order.volume
 
 
 def _day(ns: int):  # noqa: ANN202 - datetime.date
@@ -221,8 +241,9 @@ class SystemSession:
         """Initial risk of the open positions + estimated risk of the working orders (USD, gross)."""
         total = 0.0
         for p in self._positions.values():
-            if p.initial_risk_usd is not None:
-                total += p.initial_risk_usd
+            risk = p.current_risk_usd(self.costs.contract_size)
+            if risk is not None:
+                total += risk
         for w in self._orders.values():
             if w.est_risk_usd is not None:
                 total += w.est_risk_usd
@@ -451,6 +472,8 @@ class SystemSession:
             if hit is not None:
                 price, reason, ambiguous = hit
                 self._close(pos, t, price, reason, ambiguous)
+            elif pos.order.trail is not None:
+                self._trail(pos, t, h, l)
         # 2) fills
         for oid in list(self._orders):
             working = self._orders.get(oid)
@@ -521,12 +544,16 @@ class SystemSession:
         else:
             tp = None
         risk = abs(price - sl) * self.costs.contract_size * order.volume if sl is not None else None
+        if order.trail is not None and (sl is None or abs(price - sl) <= EPS):
+            if self._dev:
+                logger.debug("trail of %s disabled: no positive initial risk (fill %.5f sl %s)", order.order_id,
+                             price, sl)
         spread_price, source = self.costs.spread_price(spread_points)
         self._seq += 1
         pos = _OpenPosition(position_id=self._next_position_id, order=order, placed_ns=working.placed_ns,
                             activated_ns=working.activated_ns, entry_ns=t, entry_price=float(price), sl=sl, tp=tp,
                             spread_price=spread_price, spread_source=source, gap_fill=gap, entry_seq=self._seq,
-                            initial_risk_usd=risk)
+                            initial_risk_usd=risk, initial_sl=sl, initial_tp=tp)
         self._next_position_id += 1
         self._positions[pos.position_id] = pos
         self.max_concurrent = max(self.max_concurrent, len(self._positions))
@@ -543,19 +570,59 @@ class SystemSession:
         buy = pos.order.side == "buy"
         sl, tp = pos.sl, pos.tp
         tp_reason = pos.order.tp_reason
+        sl_reason = EXIT_TRAIL if pos.trail_steps > 0 and sl != pos.initial_sl else EXIT_SL
         if sl is not None and ((o <= sl + EPS) if buy else (o >= sl - EPS)):
-            return float(o), EXIT_SL, False  # opened at/through the stop: exit at the open
+            return float(o), sl_reason, False  # opened at/through the stop: exit at the open
         if tp is not None and ((o >= tp - EPS) if buy else (o <= tp + EPS)):
             return float(o), tp_reason, False  # opened at/through the target: exit at the open
         sl_hit = sl is not None and ((l <= sl + EPS) if buy else (h >= sl - EPS))
         tp_hit = tp is not None and ((h >= tp - EPS) if buy else (l <= tp + EPS))
         if sl_hit:
             assert sl is not None
-            return float(sl), EXIT_SL, tp_hit  # both touched -> stop first, ambiguous
+            return float(sl), sl_reason, tp_hit  # both touched -> stop first, ambiguous
         if tp_hit:
             assert tp is not None
             return float(tp), tp_reason, False
         return None
+
+    def _trail(self, pos: _OpenPosition, t: int, h: float, l: float) -> None:  # noqa: E741
+        """R-step trail after the exits of bar ``t`` (see :class:`~alpha_engine.systems.orders.RTrail`)."""
+        trail = pos.order.trail
+        assert trail is not None
+        if pos.initial_sl is None:
+            return
+        r_dist = abs(pos.entry_price - pos.initial_sl)
+        if r_dist <= EPS:
+            return
+        buy = pos.order.side == "buy"
+        sign = 1 if buy else -1
+        excursion = ((h - pos.entry_price) if buy else (pos.entry_price - l)) / r_dist
+        if excursion > pos.best_r:
+            pos.best_r = float(excursion)
+        reached = np.floor(excursion / trail.step_r + 1e-9) * trail.step_r
+        if reached < trail.step_r - EPS or reached <= pos.reached_r + EPS:
+            return
+        digits = self.costs.digits
+        prev_sl, prev_tp = pos.sl, pos.tp
+        new_sl = round(pos.entry_price + sign * (reached - trail.lock_lag_r) * r_dist, digits)
+        if pos.sl is None or (new_sl > pos.sl + EPS if buy else new_sl < pos.sl - EPS):
+            pos.sl = new_sl
+        if trail.tp_extend and reached >= trail.tp_extend_from_r - EPS:
+            new_tp = round(pos.entry_price + sign * (reached + trail.tp_ahead_r) * r_dist, digits)
+            if pos.tp is None or (new_tp > pos.tp + EPS if buy else new_tp < pos.tp - EPS):
+                pos.tp = new_tp
+        pos.reached_r = float(reached)
+        if pos.sl == prev_sl and pos.tp == prev_tp:
+            return
+        pos.trail_steps += 1
+        level = round(pos.entry_price + sign * reached * r_dist, digits)
+        if self._dev:
+            logger.debug("trail %s pos %d at %s: reached %.2fR (%.5f, best %.2fR) sl %s->%s tp %s->%s",
+                         pos.order.order_id, pos.position_id, _ts(t), reached, level, pos.best_r, prev_sl, pos.sl,
+                         prev_tp, pos.tp)
+        self._emit(Modified(order_id=pos.order.order_id, position_id=pos.position_id, time=_ts(t),
+                            side=pos.order.side, reached_r=float(reached), level=level, sl=pos.sl, tp=pos.tp,
+                            prev_sl=prev_sl, prev_tp=prev_tp, tag=pos.order.tag, ref=pos.order.ref), t)
 
     def _close(self, pos: _OpenPosition, t: int, price: float, reason: str, ambiguous: bool) -> None:
         self._positions.pop(pos.position_id, None)
@@ -574,7 +641,9 @@ class SystemSession:
             exit_price=float(price), exit_reason=reason, gross_pnl=gross, spread_cost=spread_cost, commission=comm,
             net_pnl=net, ambiguous=ambiguous, gap_fill=pos.gap_fill, entry_spread_price=pos.spread_price,
             spread_source=pos.spread_source,  # type: ignore[arg-type]
-            entry_seq=pos.entry_seq, exit_seq=self._seq, meta=dict(order.meta), initial_risk_usd=pos.initial_risk_usd)
+            entry_seq=pos.entry_seq, exit_seq=self._seq, meta=dict(order.meta), initial_risk_usd=pos.initial_risk_usd,
+            initial_sl=pos.initial_sl, initial_tp=pos.initial_tp,
+            max_favorable_r=round(pos.best_r, 4) if order.trail is not None else None, trail_steps=pos.trail_steps)
         self.trades.append(trade)
         balance_before = self.balance
         self.balance += net

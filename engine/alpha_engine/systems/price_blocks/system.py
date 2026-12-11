@@ -32,6 +32,22 @@ cancelled when the session ends); a refused bar is counted in ``skipped_orders["
 Live presets (:attr:`TradingSystem.live_presets`): only ``XAU-Blocks-Live1`` may be run by the live suggestion
 runner (:mod:`alpha_engine.systems.live`). Its params are ONE dict entry in :data:`VARIANTS`.
 
+Version 5 (Live 3, user 2026-12-11), all opt-in (defaults keep every older variant unchanged):
+
+* ``sizing="risk"``: volume = floor(closed balance x ``risk_pct`` % x leg share / (estimated |entry - SL| x
+  contract), ``lot_step``); below ``min_lot`` -> ``min_lot`` with ``meta.risk_warning`` (the real risk is higher);
+* ``entry_ladder`` (confirmed entries only): ``edge2`` = MARKET 50 % + LIMIT at the near edge 50 %; ``edge_mid3`` =
+  MARKET 40 % + edge 30 % + block middle 30 %; ``pyramid`` = MARKET 100 %, then one MARKET add-on (``pyramid_share``)
+  when the first leg reached ``pyramid_at_r`` and its SL is at/beyond the entry, with the first leg's current SL.
+  Every leg shares the structural SL (the add-on: the first leg's current SL) and has its own ``rr`` TP. Working
+  extra legs are cancelled when the first leg closes, on a breakout and at block expiry. The daily loss count (E)
+  counts ONE result per signal (net of all its legs, when the last leg closed);
+* ``trail``: R-step SL/TP of every leg (:class:`~alpha_engine.systems.orders.RTrail`, run by the core).
+
+Worked example of the sizing (balance 1000, risk 2 %, edge2, buy confirmed at close 3803.20, block 3801/3800,
+SL 3797.50): leg 1 risk 10.00 USD / (5.70 x 100) = 0.0175 -> 0.01 lot; leg 2 buy limit 3801.00, 10.00 / (3.50 x
+100) = 0.0286 -> 0.02 lot.
+
 Worked example (Base, block 3800/3799, near 1.00): M15 closes 3803.20 -> side above, buy limit 3800.00 armed
 and working. An M1 bar with low 3800.80 activates it (0.80 < 1.00); a later M1 low 3799.90 fills at 3800.00,
 SL 3793.00, TP 3807.00. TP hit later -> gross 7.00, spread 0.30, commission 0.04 -> net 6.66. The block is
@@ -40,6 +56,7 @@ then disarmed until an M15 close >= 3801.00 (above) or <= 3798.00 (below).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
@@ -63,7 +80,9 @@ from ..orders import (
     Exited,
     Expired,
     Filled,
+    Modified,
     PlaceOrder,
+    RTrail,
 )
 from .inputs import BlockSet, PriceBlock, combine_block_sets, load_block_set
 from .state import BlockState, BreakDir, PriceBlocksState
@@ -74,12 +93,22 @@ EPS = 1e-9
 CANCEL_BREAKOUT = "breakout"
 CANCEL_TREND = "trend_filter"
 CANCEL_DAILY_LOSS = "daily_loss_limit"
+CANCEL_FIRST_LEG = "first_leg_done"  # extra ladder legs withdrawn: the signal's first leg closed / never filled
 
 # Session filter (v3): window of the decision-bar CLOSE time of day (UTC, minutes, half-open [lo, hi)).
 SESSION_FILTERS = ("all", "asia", "no_ny")
 SESSION_ASIA = (0, 7 * 60)  # new orders ONLY when the close is in 00:00 <= t < 07:00
 SESSION_NY = (12 * 60, 21 * 60)  # no_ny: NO new orders when the close is in 12:00 <= t < 21:00
 SKIP_SESSION = "session_filter"
+
+# v5 entry ladders: (risk share, where) per leg; the first leg is always the confirmed MARKET entry
+ENTRY_LADDERS = ("single", "edge2", "edge_mid3", "pyramid")
+LADDER_LEGS: dict[str, tuple[tuple[float, str], ...]] = {
+    "single": ((1.0, "market"),),
+    "edge2": ((0.5, "market"), (0.5, "edge")),
+    "edge_mid3": ((0.4, "market"), (0.3, "edge"), (0.3, "mid")),
+    "pyramid": ((1.0, "market"),),
+}
 
 
 def session_allows(session_filter: str, close_time: pd.Timestamp) -> bool:
@@ -147,12 +176,47 @@ SCHEMA = ParamSchema([
     # --- v4: leave early when the scenario fails
     ParamSpec(name="invalidation_exit", type="bool", default=False, label_fa="خروج زودتر با باطل شدن سناریو",
               description_fa="اگر کندل M15 برخلاف جهت پوزیشن آن طرف بلوک بسته شود، پوزیشن در open کندل M1 بعد بسته می‌شود."),
+    # --- v5: risk-based volume, entry ladder, R-step trail (Live 3)
+    ParamSpec(name="sizing", type="choice", default="fixed", choices=("fixed", "risk"), label_fa="روش حجم",
+              description_fa="fixed = همان lot؛ risk = حجم از درصد ریسک موجودی و فاصله ورود تا حد ضرر"),
+    ParamSpec(name="risk_pct", type="float", default=2.0, min=0.01, max=50.0,
+              label_fa="ریسک هر سیگنال (درصد موجودی، برای حجم ریسکی)"),
+    ParamSpec(name="min_lot", type="float", default=0.01, min=0.01, max=100.0, label_fa="حداقل حجم (لات)"),
+    ParamSpec(name="lot_step", type="float", default=0.01, min=0.01, max=100.0, label_fa="گام حجم (لات)"),
+    ParamSpec(name="entry_ladder", type="choice", default="single", choices=ENTRY_LADDERS,
+              label_fa="ورود پله‌ای",
+              description_fa="single = یک ورود؛ edge2 = Market + Limit لبه؛ edge_mid3 = Market + لبه + وسط بلوک؛ "
+                             "pyramid = افزودن در سود"),
+    ParamSpec(name="pyramid_at_r", type="float", default=1.0, min=0.1, max=100.0, label_fa="افزودن هرمی در (R)"),
+    ParamSpec(name="pyramid_share", type="float", default=0.5, min=0.01, max=10.0,
+              label_fa="ریسک پله هرمی (ضریب ریسک سیگنال)"),
+    ParamSpec(name="trail", type="bool", default=False, label_fa="حد ضرر و سود پله‌ای (R)"),
+    ParamSpec(name="trail_step_r", type="float", default=0.5, min=0.05, max=100.0, label_fa="گام پله (R)"),
+    ParamSpec(name="trail_lock_lag_r", type="float", default=0.5, min=0.0, max=100.0,
+              label_fa="فاصله حد ضرر از آخرین پله (R)"),
+    ParamSpec(name="trail_tp_extend", type="bool", default=True, label_fa="بالا بردن حد سود"),
+    ParamSpec(name="trail_tp_from_r", type="float", default=1.0, min=0.05, max=100.0,
+              label_fa="بالا بردن حد سود از (R)"),
+    ParamSpec(name="use_tp", type="bool", default=True, label_fa="حد سود دارد",
+              description_fa="خاموش = بدون حد سود؛ خروج فقط با حد ضرر (پله‌ای) یا باطل شدن سناریو"),
+    ParamSpec(name="trail_tp_ahead_r", type="float", default=1.0, min=0.05, max=100.0,
+              label_fa="حد سود جلوتر از آخرین پله (R)"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
 LIVE_PRESET_1 = "XAU-Blocks-Live1"
 LIVE_PRESET_2 = "XAU-Blocks-Live2"
-LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2)
+# Live 3 presets (user 2026-12-11): R-step SL without a TP (the user only moves the SL) and the two-leg entry
+LIVE_PRESET_3R = "XAU-Blocks-Live3-R"
+LIVE_PRESET_3E2 = "XAU-Blocks-Live3-E2"
+LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2)
+
+_LIVE2: dict[str, Any] = {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
+                          "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
+                          "max_daily_losses": 3, "invalidation_exit": True, "max_open_risk_pct": 10.0}
+# Live 3 family (user 2026-12-11): Live 2 + risk-based volume 2 % per signal (min 0.01 with a warning) + the R-step
+# trail; open-risk budget 15 % (the trail lowers the risk counted for a position once its SL moved).
+_LIVE3: dict[str, Any] = {**_LIVE2, "sizing": "risk", "risk_pct": 2.0, "max_open_risk_pct": 15.0, "trail": True}
 
 VARIANTS: dict[str, dict[str, Any]] = {
     "Base": {},
@@ -183,6 +247,16 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "Live1-X": {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
                 "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
                 "max_daily_losses": 3, "invalidation_exit": True},
+    # v5 comparison set (backtest 2026-12-11)
+    "Live2-R2": {**_LIVE3, "trail": False},
+    "Live3-T": {**_LIVE3},
+    "Live3-T-noTP": {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
+    "Live3-E2": {**_LIVE3, "entry_ladder": "edge2"},
+    "Live3-E2-noTP": {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
+    "Live3-E3": {**_LIVE3, "entry_ladder": "edge_mid3"},
+    "Live3-P": {**_LIVE3, "entry_ladder": "pyramid"},
+    LIVE_PRESET_3R: {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
+    LIVE_PRESET_3E2: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
 }
 
 VARIANT_TITLES_FA = {
@@ -203,12 +277,21 @@ VARIANT_TITLES_FA = {
     LIVE_PRESET_1: "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱",
     LIVE_PRESET_2: "لایو ۱ + خروج با باطل شدن سناریو + سقف ریسک باز ۱۰٪ — لایو ۲",
     "Live1-X": "لایو ۱ + خروج با باطل شدن سناریو (بدون سقف ریسک)",
+    "Live2-R2": "لایو ۲ با حجم ریسکی ۲٪ (بدون مدیریت پله‌ای)",
+    "Live3-T": "لایو ۲ + حجم ریسکی ۲٪ + حد ضرر و سود پله‌ای",
+    "Live3-T-noTP": "لایو ۲ + حجم ریسکی ۲٪ + فقط حد ضرر پله‌ای (بدون حد سود)",
+    "Live3-E2": "Live3-T + ورود دوپله‌ای (Market + Limit لبه)",
+    "Live3-E2-noTP": "ورود دوپله‌ای + فقط حد ضرر پله‌ای (بدون حد سود)",
+    "Live3-E3": "Live3-T + ورود سه‌پله‌ای (Market + لبه + وسط بلوک)",
+    "Live3-P": "Live3-T + افزودن هرمی در +1R",
+    LIVE_PRESET_3R: "حجم ریسکی ۲٪ + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ R",
+    LIVE_PRESET_3E2: "حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ دوپله‌ای",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 4
+    version: ClassVar[int] = 5
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -375,6 +458,26 @@ class PriceBlocksSystem(TradingSystem):
             out.append(f"سقف ریسک باز {float(params['max_open_risk_pct']):g}٪ موجودی بسته‌شده: جمع ریسک پوزیشن‌های باز و "
                        "سفارش‌های در انتظار (|ورود − حد ضرر| × اندازه قرارداد × لات) از آن بیشتر نمی‌شود؛ سفارش اضافی رد "
                        "می‌شود (risk_budget). ورود Market با close کندل تایید تخمین زده می‌شود.")
+        if params.get("sizing") == "risk":
+            out.append(f"حجم ریسکی: ریسک هر سیگنال {float(params['risk_pct']):g}٪ موجودی بسته‌شده؛ حجم هر پله = ریسک سهم آن "
+                       "پله ÷ (فاصله تخمینی ورود تا حد ضرر × اندازه قرارداد)، رو به پایین به گام "
+                       f"{float(params['lot_step']):g}. کمتر از {float(params['min_lot']):g} لات → همان حداقل با هشدار "
+                       "(ریسک واقعی بیشتر است). ورود Market با close کندل تایید تخمین زده می‌شود.")
+        ladder = params.get("entry_ladder", "single")
+        if ladder != "single" and params["entry_mode"] == "confirm":
+            text = {"edge2": "پله ۱ Market ۵۰٪ ریسک + پله ۲ Limit روی لبه نزدیک بلوک ۵۰٪",
+                    "edge_mid3": "پله ۱ Market ۴۰٪ + Limit لبه نزدیک ۳۰٪ + Limit وسط بلوک ۳۰٪",
+                    "pyramid": f"پله ۱ Market؛ وقتی به {float(params['pyramid_at_r']):g}R رسید و حد ضررش به نقطه ورود یا "
+                               f"جلوتر رفت، یک Market با {float(params['pyramid_share']):g}× ریسک و حد ضرر فعلی پله ۱"}[ladder]
+            out.append(f"ورود پله‌ای: {text}. همه پله‌ها حد ضرر ساختاری مشترک دارند و حد سود {float(params['rr']):g}R "
+                       "از ورود خودشان. پله‌های پرنشده با بسته شدن پله ۱، شکست بلوک یا انقضای بلوک لغو می‌شوند. در شمارش "
+                       "ضرر روزانه هر سیگنال (جمع همه پله‌ها) یک نتیجه حساب می‌شود.")
+        if params.get("trail"):
+            tp = (f"از {float(params['trail_tp_from_r']):g}R حد سود همیشه {float(params['trail_tp_ahead_r']):g}R جلوتر از "
+                  "آخرین پله" if params.get("trail_tp_extend") else "حد سود جابه‌جا نمی‌شود")
+            out.append(f"حد ضرر و سود پله‌ای: با هر {float(params['trail_step_r']):g}R حرکت به سود، حد ضرر به آخرین پله منهای "
+                       f"{float(params['trail_lock_lag_r']):g}R می‌رود (در 0.5R = نقطه ورود)؛ {tp}. سطح جدید از کندل M1 بعد "
+                       "فعال است (ترتیب high/low داخل کندل معلوم نیست). خروج با حد ضرر جابه‌جاشده: TRAIL.")
         if params["daily_loss_limit"]:
             rules = [f"{int(params[k])} {label}" for k, label in
                      (("max_consecutive_losses", "ضرر پشت‌سرهم"), ("max_daily_losses", "ضرر در یک روز UTC"))
@@ -411,6 +514,7 @@ class PriceBlocksSystem(TradingSystem):
         close = float(ctx.bar["close"])
         now = ctx.now
         actions: list[Action] = []
+        state.last_balance = ctx.balance
 
         live: list[BlockState] = []
         broke_now: set[str] = set()
@@ -436,13 +540,14 @@ class PriceBlocksSystem(TradingSystem):
                 broke_now.add(b.block_id)
                 if bs.pending_order is not None:
                     actions.append(CancelOrder(bs.pending_order, CANCEL_BREAKOUT))
+                actions.extend(CancelOrder(oid, CANCEL_BREAKOUT) for oid in bs.ladder_orders)
                 reverse = bs.broken_dir is not None and bs.broken_dir != direction
                 bs.broken_dir = direction
                 bs.s2_placed = False
                 self._register_breakout(state, now, b, direction)
-                if p.get("invalidation_exit") and bs.open_position is not None:
-                    pos = next((x for x in ctx.positions if x.position_id == bs.open_position), None)
-                    if pos is not None and (pos.side == "buy") != (direction == "up"):
+                held = ([bs.open_position] if bs.open_position is not None else []) + list(bs.ladder_positions)
+                for pos in (x for x in ctx.positions if p.get("invalidation_exit") and x.position_id in held):
+                    if (pos.side == "buy") != (direction == "up"):
                         actions.append(ClosePosition(pos.position_id))
                         state.skip("invalidation_exit")
                         if dev:
@@ -464,6 +569,7 @@ class PriceBlocksSystem(TradingSystem):
             for bs in live:
                 if bs.pending_order is not None and bs.pending_tag == "S1" and _against(bs, trend):
                     actions.append(CancelOrder(bs.pending_order, CANCEL_TREND))
+                    actions.extend(CancelOrder(oid, CANCEL_TREND) for oid in bs.ladder_orders)
                     bs.pending_order, bs.pending_tag = None, None  # cleared now; the event confirms it
 
         halted = p["daily_loss_limit"] and bar_open.date() in state.halted_days
@@ -477,16 +583,18 @@ class PriceBlocksSystem(TradingSystem):
             b = bs.block
             if bs.pending_order in cancelled:
                 bs.pending_order, bs.pending_tag = None, None
+            if bs.ladder_orders:
+                bs.ladder_orders = [oid for oid in bs.ladder_orders if oid not in cancelled]
             if bs.side is None:
                 continue
-            if not bs.armed and bs.open_position is None:
+            if not bs.armed and bs.open_position is None and not bs.ladder_positions:
                 distance = close - b.upper if bs.side == "above" else b.lower - close
                 if distance >= float(p["rearm_distance"]) - EPS:
                     bs.armed = True
                     if dev:
                         logger.debug("[%s] %s block %s re-armed (close=%.2f, %.2f from edge)", state.variant, now,
                                      b.block_id, close, distance)
-            if bs.open_position is not None or bs.pending_order is not None:
+            if bs.busy:
                 continue
             if halted or ctx.entries_blocked:
                 state.skip("daily_loss_limit" if halted else "account_guard")
@@ -507,6 +615,7 @@ class PriceBlocksSystem(TradingSystem):
                     order = self._make_market(state, bs, "S2", up, close, now, ctx.balance)
                     if order is None:
                         continue
+                    actions.extend(self._ladder_legs(state, bs, order, close, now, ctx.balance))
                 else:
                     if not in_session:
                         _session_skip(state, now, b.block_id, "S2")
@@ -537,6 +646,8 @@ class PriceBlocksSystem(TradingSystem):
                         _session_skip(state, now, b.block_id, "S1")
                         continue
                     order = self._make_market(state, bs, "S1", direction == "up", close, now, ctx.balance)
+                    if order is not None:
+                        actions.extend(self._ladder_legs(state, bs, order, close, now, ctx.balance))
                 else:
                     if not in_session:
                         _session_skip(state, now, b.block_id, "S1")
@@ -620,18 +731,66 @@ class PriceBlocksSystem(TradingSystem):
                                  close, sl)
                 return None
         tp_distance, tp_r, tp_reason = _take_profit(state, balance, None, float(p["rr"]))
+        if not p["use_tp"]:
+            tp_distance = tp_r = None
+        est_distance = (close - sl if buy else sl - close) if sl is not None else float(sl_distance or 0.0)
+        legs = _legs(state)
+        volume, size_meta = _size(state, balance, legs[0][0], est_distance)
         order_id = state.next_order_id(tag, b.block_id)
         bs.pending_order, bs.pending_tag = order_id, tag
+        bs.signal_id, bs.group_net, bs.pyramided, bs.ladder_orders, bs.ladder_positions = order_id, 0.0, False, [], []
+        meta = {**_meta(state, b, "confirm"), **size_meta, "signal_id": order_id}
+        if len(legs) > 1 or p["entry_ladder"] == "pyramid":
+            meta.update({"leg": 1, "legs": len(legs) + (1 if p["entry_ladder"] == "pyramid" else 0)})
         what = "برگشت تاییدشده از بلوک" if tag == "S1" else f"پولبک تاییدشده بعد از شکست به {'بالا' if buy else 'پایین'}"
         if is_dev_mode():
             logger.debug("[%s] %s %s' confirmed on %s (%.2f/%.2f) close=%.2f -> market %s sl=%s/%s tp_r=%s tp_d=%s",
                          state.variant, now, tag, b.block_id, b.upper, b.lower, close, "buy" if buy else "sell", sl,
                          sl_distance, tp_r, tp_distance)
         return PlaceOrder(
-            order_id=order_id, kind="MARKET", side="buy" if buy else "sell", volume=float(p["lot"]), sl=sl,
+            order_id=order_id, kind="MARKET", side="buy" if buy else "sell", volume=volume, sl=sl,
             sl_distance=sl_distance, tp_distance=tp_distance, tp_r_multiple=tp_r, tp_reason=tp_reason,
-            expires_at=b.expires_at, tag=tag, ref=b.block_id, meta=_meta(state, b, "confirm"),
+            expires_at=b.expires_at, tag=tag, ref=b.block_id, meta=meta, trail=_trail(state),
             reason_fa=f"{tag}′: {'Buy' if buy else 'Sell'} Market در open کندل بعد، {what} {b.block_id}")
+
+    def _ladder_legs(self, state: PriceBlocksState, bs: BlockState, first: PlaceOrder, close: float,
+                     now: pd.Timestamp, balance: float) -> list[Action]:
+        """Extra LIMIT legs of a confirmed signal (edge / middle of the block), same SL as the first leg.
+
+        Returned BEFORE the first leg in the action list: if the core refuses the first leg, its ``Cancelled``
+        event cancels these (already working) legs."""
+        p = state.params
+        legs = _legs(state)
+        if len(legs) == 1 or first.sl is None:
+            return []
+        b = bs.block
+        buy = first.side == "buy"
+        out: list[Action] = []
+        for n, (share, where) in enumerate(legs[1:], start=2):
+            price = (b.upper if buy else b.lower) if where == "edge" else round((b.upper + b.lower) / 2, state.digits)
+            if (close <= price + EPS) if buy else (close >= price - EPS):
+                state.skip("ladder_wrong_side")
+                continue
+            distance = price - first.sl if buy else first.sl - price
+            if distance < float(p["min_risk"]) - EPS:
+                state.skip("ladder_risk_out_of_range")
+                continue
+            volume, size_meta = _size(state, balance, share, distance)
+            order_id = state.next_order_id(f"{first.tag}L{n}", b.block_id)
+            bs.ladder_orders.append(order_id)
+            if is_dev_mode():
+                logger.debug("[%s] %s ladder leg %d/%d of %s: %s limit %.2f vol %s sl %.2f (risk %.2f)", state.variant,
+                             now, n, len(legs), first.order_id, first.side, price, volume, first.sl, distance)
+            out.append(PlaceOrder(
+                order_id=order_id, kind="LIMIT", side=first.side, volume=volume, price=price, sl=first.sl,
+                tp_r_multiple=first.tp_r_multiple, tp_distance=first.tp_distance, tp_reason=first.tp_reason,
+                expires_at=b.expires_at, tag=first.tag, ref=b.block_id,
+                meta={**_meta(state, b, "confirm"), **size_meta, "signal_id": first.order_id, "leg": n,
+                      "legs": len(legs), "leg_at": where},
+                trail=first.trail,
+                reason_fa=f"پله {n} سیگنال {first.order_id}: {first.side.capitalize()} Limit در {price:.2f} "
+                          f"({'لبه نزدیک' if where == 'edge' else 'وسط'} بلوک {b.block_id})"))
+        return out
 
     @staticmethod
     def _register_breakout(state: PriceBlocksState, now: pd.Timestamp, block: PriceBlock, direction: BreakDir) -> None:
@@ -650,33 +809,91 @@ class PriceBlocksSystem(TradingSystem):
         if isinstance(event, Filled):
             if bs.pending_order == event.order_id:
                 bs.pending_order, bs.pending_tag = None, None
-            bs.open_position, bs.open_tag = event.position_id, event.tag
-            if event.tag == "S1":
-                bs.s1_fills += 1
-            elif event.tag == "S2":
-                bs.broken_dir, bs.s2_placed = None, False  # back to normal with the new side
+                bs.open_position, bs.open_tag = event.position_id, event.tag
+                if event.tag == "S1":
+                    bs.s1_fills += 1
+                elif event.tag == "S2":
+                    bs.broken_dir, bs.s2_placed = None, False  # back to normal with the new side
+            elif event.order_id in bs.ladder_orders:
+                bs.ladder_orders.remove(event.order_id)
+                bs.ladder_positions.append(event.position_id)
+            else:  # a fill the block does not know (should not happen): track it like the old single-leg code
+                bs.open_position, bs.open_tag = event.position_id, event.tag
             return []
+        if isinstance(event, Modified):
+            return self._pyramid(state, bs, event)
         if isinstance(event, (Cancelled, Expired)):
-            if bs.pending_order == event.order_id:
+            out: list[Action] = []
+            primary = bs.pending_order == event.order_id
+            if primary:
                 bs.pending_order, bs.pending_tag = None, None
+                # the first leg never filled: its extra legs go with it
+                out = [CancelOrder(oid, event.reason if isinstance(event, Cancelled) else CANCEL_FIRST_LEG)
+                       for oid in bs.ladder_orders]
+                bs.ladder_orders = []
+            elif event.order_id in bs.ladder_orders:
+                bs.ladder_orders.remove(event.order_id)
             if (isinstance(event, Cancelled)
                     and event.reason in (CANCEL_DAILY_LOSS, CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET)
-                    and event.tag == "S2"):
+                    and event.tag == "S2" and primary):
                 bs.s2_placed = False  # the pullback may be re-placed once the daily stop is over
-            return []
+            return out
         if isinstance(event, Exited):
+            out = []
             if bs.open_position == event.position_id:
                 bs.open_position, bs.open_tag = None, None
+                # the first leg is out: unfilled extra legs of the signal are withdrawn
+                out = [CancelOrder(oid, CANCEL_FIRST_LEG) for oid in bs.ladder_orders]
+                bs.ladder_orders = []
+            elif event.position_id in bs.ladder_positions:
+                bs.ladder_positions.remove(event.position_id)
             bs.armed = False
-            return self._daily_loss(state, event)
+            bs.group_net += event.net_pnl
+            if bs.busy:
+                return out  # the signal is not finished yet: one result per signal for the loss count
+            net, bs.group_net = bs.group_net, 0.0
+            return out + self._daily_loss(state, event.time.date(), net, event.time)
         return []
 
-    def _daily_loss(self, state: PriceBlocksState, event: Exited) -> list[Action]:
+    def _pyramid(self, state: PriceBlocksState, bs: BlockState, event: Modified) -> list[Action]:
+        """Pyramid add-on: one MARKET leg once the first leg reached ``pyramid_at_r`` with its SL at/beyond entry."""
         p = state.params
+        if (p["entry_ladder"] != "pyramid" or bs.pyramided or event.position_id != bs.open_position
+                or event.reached_r < float(p["pyramid_at_r"]) - EPS or event.sl is None):
+            return []
         day = event.time.date()
+        if p["daily_loss_limit"] and day in state.halted_days:
+            state.skip("pyramid_halted")
+            return []
+        buy = event.side == "buy"
+        distance = event.level - event.sl if buy else event.sl - event.level
+        if distance < float(p["min_risk"]) - EPS:
+            state.skip("pyramid_risk_out_of_range")
+            return []
+        bs.pyramided = True
+        volume, size_meta = _size(state, state.last_balance, float(p["pyramid_share"]), distance)
+        order_id = state.next_order_id(f"{event.tag}P", bs.block.block_id)
+        bs.ladder_orders.append(order_id)
+        if is_dev_mode():
+            logger.debug("[%s] %s pyramid add-on of %s at %.2fR (level %.2f): %s market vol %s sl %.2f", state.variant,
+                         event.time, event.order_id, event.reached_r, event.level, event.side, volume, event.sl)
+        _, tp_r, tp_reason = _take_profit(state, state.last_balance, None, float(p["rr"]))
+        return [PlaceOrder(
+            order_id=order_id, kind="MARKET", side=event.side, volume=volume, sl=event.sl,
+            tp_r_multiple=(tp_r if tp_r is not None else float(p["rr"])) if p["use_tp"] else None, tp_reason=tp_reason,
+            tag=event.tag,
+            ref=bs.block.block_id, trail=_trail(state),
+            meta={**_meta(state, bs.block, "confirm"), **size_meta, "signal_id": bs.signal_id or event.order_id,
+                  "leg": 2, "legs": 2, "leg_at": "pyramid"},
+            reason_fa=f"افزودن هرمی به سیگنال {event.order_id}: قیمت به {event.reached_r:g}R رسید، حد ضرر پله ۱ "
+                      f"در {event.sl:.2f} (بدون ریسک)")]
+
+    def _daily_loss(self, state: PriceBlocksState, day: Any, net_pnl: float, time: pd.Timestamp) -> list[Action]:
+        """Count one finished signal (all its legs) in the daily loss cap (variant E)."""
+        p = state.params
         if state.loss_day != day:
             state.loss_day, state.day_losses, state.day_consecutive_losses = day, 0, 0
-        if event.net_pnl < 0:
+        if net_pnl < 0:
             state.day_losses += 1
             state.day_consecutive_losses += 1
         else:
@@ -687,11 +904,12 @@ class PriceBlocksSystem(TradingSystem):
         if ((max_consec > 0 and state.day_consecutive_losses >= max_consec)
                 or (max_losses > 0 and state.day_losses >= max_losses)):
             state.halted_days.append(day)
-            cancels: list[Action] = [CancelOrder(bs.pending_order, CANCEL_DAILY_LOSS)
-                                     for bs in state.blocks if bs.pending_order is not None]
+            cancels: list[Action] = [CancelOrder(oid, CANCEL_DAILY_LOSS) for bs in state.blocks
+                                     for oid in ([bs.pending_order] if bs.pending_order is not None else [])
+                                     + list(bs.ladder_orders)]
             if is_dev_mode():
                 logger.debug("[%s] %s daily loss cap hit (losses=%d consecutive=%d): %d order(s) cancelled",
-                             state.variant, event.time, state.day_losses, state.day_consecutive_losses, len(cancels))
+                             state.variant, time, state.day_losses, state.day_consecutive_losses, len(cancels))
             return cancels
         return []
 
@@ -708,6 +926,42 @@ def _confirmed(block: PriceBlock, buy: bool, bar: Mapping[str, Any], distance: f
     if buy:
         return bar["low"] <= block.upper + EPS and bar["close"] >= block.upper + distance - EPS
     return bar["high"] >= block.lower - EPS and bar["close"] <= block.lower - distance + EPS
+
+
+def _legs(state: PriceBlocksState) -> tuple[tuple[float, str], ...]:
+    p = state.params
+    if p["entry_mode"] != "confirm":
+        return LADDER_LEGS["single"]
+    return LADDER_LEGS[str(p["entry_ladder"])]
+
+
+def _size(state: PriceBlocksState, balance: float, share: float, distance: float) -> tuple[float, dict[str, Any]]:
+    """Volume of one leg and its sizing facts: ``fixed`` -> ``lot``; ``risk`` -> see the module docstring."""
+    p = state.params
+    state.last_balance = balance
+    if p["sizing"] != "risk":
+        return float(p["lot"]), {}
+    step, min_lot = float(p["lot_step"]), float(p["min_lot"])
+    budget = balance * float(p["risk_pct"]) / 100.0 * share
+    raw = budget / (distance * state.contract_size) if distance > EPS else 0.0
+    volume = round(math.floor(raw / step + 1e-9) * step, 8)
+    warning = volume < min_lot - EPS
+    if warning:
+        volume = min_lot
+        state.skip("min_lot_warning")
+    volume = round(volume, 2)
+    risk_usd = distance * state.contract_size * volume
+    return volume, {"risk_usd": round(risk_usd, 2), "risk_pct_actual": round(risk_usd / balance * 100.0, 3)
+                    if balance > 0 else None, "risk_share": share, "risk_warning": warning}
+
+
+def _trail(state: PriceBlocksState) -> RTrail | None:
+    p = state.params
+    if not p["trail"]:
+        return None
+    return RTrail(step_r=float(p["trail_step_r"]), lock_lag_r=float(p["trail_lock_lag_r"]),
+                  tp_extend=bool(p["trail_tp_extend"]), tp_extend_from_r=float(p["trail_tp_from_r"]),
+                  tp_ahead_r=float(p["trail_tp_ahead_r"]))
 
 
 def _pct_distance(state: PriceBlocksState, balance: float, pct: float) -> float:
