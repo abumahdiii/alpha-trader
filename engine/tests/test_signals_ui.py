@@ -482,7 +482,7 @@ def test_replay_uses_saved_account_settings_and_reports_market(env) -> None:
     assert r.status_code == 200, r.text
     assert mgr.wait(30)
     st = client.get("/api/status").json()
-    assert st["overrides"] == {"initial_balance": 250.0, "max_open_risk_pct": 4.0, "daily_loss_limit": True,
+    assert st["overrides"] == {"initial_balance": 250.0, "max_open_risk_pct": 4.0, "risk_pct": 2.0, "daily_loss_limit": True,
                                "max_consecutive_losses": 2, "max_daily_losses": 3, "daily_loss_stop_pct": 0.0,
                                "daily_profit_stop_pct": 0.0}  # default stop rules = the presets' own guard
     assert st["market"] is not None and st["market"]["initial_balance"] == 250.0

@@ -43,6 +43,7 @@ EXIT_SL = "SL"
 EXIT_MANUAL = "MANUAL"
 EXIT_END_OF_DATA = "END_OF_DATA"
 EXIT_INVALIDATED = "INVALIDATED"  # the system closed the position at market: its scenario failed
+EXIT_TRAIL = "TRAIL"  # the stop-loss was hit after the R-step trail had moved it (see RTrail)
 
 CANCEL_BY_SYSTEM = "system"
 CANCEL_END_OF_DATA = "end_of_data"
@@ -53,6 +54,42 @@ def side_sign(side: Side) -> int:
 
 
 # --------------------------------------------------------------------------------------------- actions
+
+@dataclass(frozen=True)
+class RTrail:
+    """R-step management of an open position's stop-loss and take-profit (executed by the core).
+
+    ``R`` = ``|fill - initial SL|`` (price units). ``reached`` = the favourable excursion of the bar path, in R,
+    rounded DOWN to a multiple of ``step_r``. On every fill bar AFTER the entry bar, once the exits of that bar
+    were checked with the CURRENT levels and the position is still open:
+
+    * ``reached >= step_r`` -> SL moves to ``entry + sign * (reached - lock_lag_r) * R`` (never backwards);
+    * ``tp_extend`` and ``reached >= tp_extend_from_r`` -> TP moves to ``entry + sign * (reached + tp_ahead_r) * R``
+      (never closer).
+
+    The new levels act from the NEXT fill bar (the order of high/low inside one bar is unknown: conservative).
+
+    Worked example (defaults, buy filled at 3800.00, SL 3795.00 -> R 5.00, TP 1.5R = 3807.50): a bar with high
+    3802.60 (0.52R -> reached 0.5R) -> SL 3800.00 (entry). A later high 3805.10 (1.02R -> 1R) -> SL 3802.50
+    (+0.5R) and TP 3810.00 (2R). High 3807.60 (1.52R -> 1.5R) -> SL 3805.00, TP 3812.50.
+    """
+
+    step_r: float = 0.5
+    lock_lag_r: float = 0.5
+    tp_extend: bool = True
+    tp_extend_from_r: float = 1.0
+    tp_ahead_r: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not (self.step_r > 0):
+            raise ValueError("step_r must be > 0")
+        if self.lock_lag_r < 0 or self.tp_ahead_r <= 0 or self.tp_extend_from_r <= 0:
+            raise ValueError("lock_lag_r must be >= 0, tp_ahead_r and tp_extend_from_r > 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"step_r": self.step_r, "lock_lag_r": self.lock_lag_r, "tp_extend": self.tp_extend,
+                "tp_extend_from_r": self.tp_extend_from_r, "tp_ahead_r": self.tp_ahead_r}
+
 
 @dataclass(frozen=True)
 class PlaceOrder:
@@ -68,6 +105,7 @@ class PlaceOrder:
     * ``activate_within``: the order only becomes live once price came within that distance of ``price``
       (checked on the fill-bar path; a bar that activates and touches fills).
     * ``expires_at``: unfilled orders are expired at the first fill bar whose open time is >= this.
+    * ``trail``: R-step stop-loss / take-profit management of the position (:class:`RTrail`; needs a SL).
     """
 
     order_id: str
@@ -87,6 +125,7 @@ class PlaceOrder:
     ref: str = ""
     meta: Mapping[str, Any] = field(default_factory=dict)
     reason_fa: str = ""
+    trail: RTrail | None = None
 
     def __post_init__(self) -> None:
         if not self.order_id:
@@ -101,6 +140,8 @@ class PlaceOrder:
             raise ValueError(f"{self.kind} order needs a price")
         if self.tp_r_multiple is not None and self.sl is None and self.sl_distance is None:
             raise ValueError("tp_r_multiple needs a stop-loss (sl or sl_distance)")
+        if self.trail is not None and self.sl is None and self.sl_distance is None:
+            raise ValueError("trail needs a stop-loss (sl or sl_distance)")
         for name in ("sl_distance", "tp_distance", "tp_r_multiple", "activate_within"):
             value = getattr(self, name)
             if value is not None and not (value > 0):
@@ -173,7 +214,28 @@ class Expired:
     ref: str
 
 
-Event = Filled | Exited | Cancelled | Expired
+@dataclass(frozen=True)
+class Modified:
+    """The core moved the SL and/or TP of an open position (R-step trail, :class:`RTrail`).
+
+    ``time`` = open time of the bar whose path reached ``reached_r``; the new levels act from the next bar.
+    ``level`` = the price at ``reached_r`` (entry + sign * reached_r * R)."""
+
+    order_id: str
+    position_id: int
+    time: pd.Timestamp
+    side: Side
+    reached_r: float
+    level: float
+    sl: float | None
+    tp: float | None
+    prev_sl: float | None
+    prev_tp: float | None
+    tag: str
+    ref: str
+
+
+Event = Filled | Exited | Cancelled | Expired | Modified
 
 
 # -------------------------------------------------------------------------------------- views / records
@@ -238,6 +300,10 @@ class TradeRecord:
     exit_seq: int
     meta: Mapping[str, Any] = field(default_factory=dict)
     initial_risk_usd: float | None = None  # |fill - sl| x contract x volume at entry (gross); None without SL
+    initial_sl: float | None = None  # SL at entry (``sl`` is the FINAL one when a trail moved it)
+    initial_tp: float | None = None
+    max_favorable_r: float | None = None  # best favourable excursion seen after the entry bar, in R (trail only)
+    trail_steps: int = 0  # how many times the trail moved the levels
 
     @property
     def r_multiple(self) -> float | None:
@@ -293,6 +359,6 @@ class ExecutionCosts:
 
 __all__ = [
     "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CancelOrder", "Cancelled", "ClosePosition",
-    "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
-    "OrderView", "PlaceOrder", "PositionView", "Side", "TradeRecord", "side_sign",
+    "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "EXIT_TRAIL", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
+    "Modified", "OrderView", "PlaceOrder", "PositionView", "RTrail", "Side", "TradeRecord", "side_sign",
 ]

@@ -71,7 +71,7 @@ def test_live2_equals_live1_plus_the_rule_and_a_10_pct_budget() -> None:
     p2, _ = SYSTEM.resolve_params(LIVE2)
     assert {k for k in p1 if p1[k] != p2[k]} == {"invalidation_exit", "max_open_risk_pct"}
     assert p2["invalidation_exit"] is True and p2["max_open_risk_pct"] == 10.0
-    assert LIVE2 in SYSTEM.live_presets and SYSTEM.version == 4
+    assert LIVE2 in SYSTEM.live_presets and SYSTEM.version == 5
 
 
 # ------------------------------------------------------------------------------------- risk budget

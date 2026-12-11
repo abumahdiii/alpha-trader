@@ -55,6 +55,8 @@ TRACK_STATUSES = ("taken", "skipped", "closed", "pending")  # closed = taken, th
 DISPLAY_TZS = ("Asia/Tehran", "Europe/London", "UTC", "America/New_York", "local")
 UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "initial_balance": 1000.0,
                                         "max_open_risk_pct": 10.0, "display_tz": "Asia/Tehran",
+                                        # risk per signal for presets with risk-based volume (Live 3, 2026-12-11)
+                                        "risk_pct": 2.0,
                                         # session auto-stop (user 2026-12-11): each rule on/off + its number
                                         "stop_consec_enabled": True, "stop_consec_count": 2,
                                         "stop_losses_enabled": True, "stop_losses_count": 3,
@@ -149,7 +151,7 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
 
     current = read_ui_settings(data_dir, system)
     errors: list[str] = []
-    for key in ("initial_balance", "max_open_risk_pct"):
+    for key in ("initial_balance", "max_open_risk_pct", "risk_pct"):
         if key in values and values[key] is not None:
             num = _num(values[key])
             if num is None:
@@ -178,6 +180,8 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
         errors.append("موجودی حساب باید بین ۱ و ۱۰۰۰۰۰۰۰۰۰ دلار باشد.")
     if not (0.0 <= float(current["max_open_risk_pct"]) <= 100.0):
         errors.append("سقف ریسک باید بین ۰ و ۱۰۰ درصد باشد.")
+    if not (0.1 <= float(current["risk_pct"]) <= 20.0):
+        errors.append("ریسک هر سیگنال باید بین ۰٫۱ و ۲۰ درصد باشد.")
     if errors:
         raise StoreError(errors)
     _atomic_write(ui_settings_path(data_dir, system),
@@ -470,7 +474,7 @@ def _block_info(info: Mapping[str, Any], block: str) -> dict[str, Any] | None:
 
 DETAIL_PARAMS = ("entry_mode", "confirm_distance", "sl_buffer", "rr", "near_distance", "min_risk", "max_risk",
                  "daily_loss_limit", "max_consecutive_losses", "max_daily_losses", "invalidation_exit",
-                 "max_open_risk_pct", "initial_balance", "lot")
+                 "max_open_risk_pct", "initial_balance", "lot", "sizing", "risk_pct", "entry_ladder", "trail")
 
 
 def suggestion_detail(data_dir: Path, system: str, day: dt.date, session_id: str, order_id: str, *,

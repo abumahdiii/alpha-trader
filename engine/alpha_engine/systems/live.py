@@ -7,6 +7,7 @@ UTC day at a time, and turns what the session does into Persian suggestions for 
   "همین الان در قیمت بازار" for a MARKET/confirmation entry, plus the current bid/ask), SL, TP, volume, strategy,
   block, expiry and the system's reason;
 * ``Cancelled`` / ``Expired`` -> the suggestion is withdrawn; ``Exited`` -> virtual close with its net P&L;
+* ``Modified`` (R-step trail) -> "move your SL/TP" alert (the user manages the real position by hand);
   ``Filled`` -> journal + console only (the virtual entry the backtest would have made);
 * a session stop (core account guard or the system's own loss-count cap) -> "توقف پیشنهادها در این جلسه"; a new session counts from zero.
 
@@ -81,12 +82,14 @@ from .orders import (
     EXIT_INVALIDATED,
     EXIT_MANUAL,
     EXIT_SL,
+    EXIT_TRAIL,
     EXIT_TP,
     Cancelled,
     Event,
     Exited,
     Expired,
     Filled,
+    Modified,
     PlaceOrder,
     side_sign,
 )
@@ -107,9 +110,9 @@ CANCEL_REASONS_FA = {
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
 }
 EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)",
-                   EXIT_INVALIDATED: "سناریو باطل شد"}
+                   EXIT_INVALIDATED: "سناریو باطل شد", EXIT_TRAIL: "حد ضرر جابه‌جاشده"}
 # Params the user may change for a live session (settings page); everything else is the preset.
-LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct",
+LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
                     # session auto-stop rules of the settings page (user 2026-12-11); 0 = rule off
                     "daily_loss_limit", "max_consecutive_losses", "max_daily_losses",
                     "daily_loss_stop_pct", "daily_profit_stop_pct")
@@ -240,7 +243,7 @@ class ToastNotifier:
 
     console: ConsoleNotifier = field(default_factory=ConsoleNotifier)
     runner: Callable[[list[str]], int] = _run_hidden
-    kinds: frozenset[str] = frozenset({"order", "cancel", "exit", "stop", "start"})
+    kinds: frozenset[str] = frozenset({"order", "cancel", "exit", "stop", "start", "modify"})
     background: bool = True
     failures: int = 0
 
@@ -450,7 +453,7 @@ class Mt5Feed:
 
 @dataclass
 class Alert:
-    kind: str  # order | cancel | exit | fill | stop | start | summary | error
+    kind: str  # order | cancel | exit | fill | modify | stop | start | summary | error
     title: str
     body: str
     phase: str
@@ -754,6 +757,16 @@ class LiveSystemRunner:
                  + (f" ({tp_note})" if tp_note else ""),
                  f"حجم: {order.volume:g} لات | استراتژی: {order.tag} | بلوک: {order.ref}",
                  f"اعتبار تا: {_hm(order.expires_at)} UTC | زمان پیشنهاد: {placed_at:%H:%M} UTC"]
+        leg = order.meta.get("leg") if order.meta else None
+        if leg:
+            lines.append(f"پله {leg} از {order.meta.get('legs')} سیگنال {order.meta.get('signal_id', '')}"
+                         f" | ریسک برنامه‌ریزی‌شده ≈ {order.meta.get('risk_usd', 0):.2f} دلار")
+        if order.meta and order.meta.get("risk_warning"):
+            lines.append(f"هشدار حجم: حجم محاسبه‌شده کمتر از حداقل بود؛ با {order.volume:g} لات ریسک واقعی ≈ "
+                         f"{order.meta.get('risk_pct_actual', 0):.2f}٪ موجودی است.")
+        if order.trail is not None:
+            lines.append("مدیریت پله‌ای: در +0.5R حد ضرر به نقطه ورود، از آن به بعد هر 0.5R جلوتر؛ از 1R حد سود همیشه "
+                         "1R جلوتر از آخرین پله. هر جابه‌جایی جدا اعلام می‌شود.")
         if order.reason_fa:
             lines.append(f"دلیل: {order.reason_fa}")
         if late:
@@ -829,6 +842,31 @@ class LiveSystemRunner:
             self._emit_alert(alert, journal_row={**base_row, "event": "exit", "price": event.price,
                                                  "net_pnl": round(event.net_pnl, 2), "reason": event.reason},
                              notify=phase != "warmup")
+            return alert if phase != "warmup" else None
+        if isinstance(event, Modified):
+            side = event.side.capitalize()
+            parts = []
+            if event.sl != event.prev_sl:
+                parts.append(f"حد ضرر را به {_fmt_price(event.sl, self.digits)} ببرید "
+                             f"(قبلی {_fmt_price(event.prev_sl, self.digits)})")
+            if event.tp != event.prev_tp:
+                parts.append(f"حد سود را به {_fmt_price(event.tp, self.digits)} ببرید "
+                             f"(قبلی {_fmt_price(event.prev_tp, self.digits)})")
+            title = f"{self._prefix}جابه‌جایی SL/TP {side} {self.symbol} — رسید به {event.reached_r:g}R"
+            body = (f"قیمت به {_fmt_price(event.level, self.digits)} رسید ({event.time:%H:%M} UTC).\n" + "\n".join(parts)
+                    + f"\n{event.tag} بلوک {event.ref} | سفارش {event.order_id}")
+            short = (f"{self._prefix}{side} {self.symbol}: {event.reached_r:g}R",
+                     " / ".join(x for x in (f"SL → {_fmt_price(event.sl, self.digits)}"
+                                            if event.sl != event.prev_sl else "",
+                                            f"TP → {_fmt_price(event.tp, self.digits)}"
+                                            if event.tp != event.prev_tp else "") if x))
+            alert = Alert("modify", title, body, phase, toast=short,
+                          en=f"MOVE  {event.side.upper()} {self.symbol} reached {event.reached_r:g}R "
+                             f"@ {_fmt_price(event.level, self.digits)} SL {_fmt_price(event.prev_sl, self.digits)}->"
+                             f"{_fmt_price(event.sl, self.digits)} TP {_fmt_price(event.prev_tp, self.digits)}->"
+                             f"{_fmt_price(event.tp, self.digits)} {event.tag} block {event.ref} (virtual)")
+            self._emit_alert(alert, journal_row={**base_row, "event": "modify", "price": event.level, "sl": event.sl,
+                                                 "tp": event.tp, "reason": f"{event.reached_r:g}R"})
             return alert if phase != "warmup" else None
         if isinstance(event, (Cancelled, Expired)):
             expired = isinstance(event, Expired)
