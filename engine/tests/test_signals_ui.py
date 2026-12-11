@@ -721,3 +721,106 @@ def test_page_has_the_action_marker_and_newest_first_history() -> None:
     assert 'data-act="ack"' in html and "moveNeeded" in html and "اقدام: SL" in html
     assert "<th>شناسه</th>" not in html and "<th>دلیل</th>" not in html
     assert "localeCompare(a.time_utc" in html  # history sorted newest first
+
+
+# ---------------------------------------------------- restart on the same day: continue the last session
+
+def test_continued_session_rows_replace_the_old_ones_and_keep_tracking(env) -> None:
+    client, data = env["client"], env["data"]
+    day = dt.date(2026, 12, 7)
+    folder = Journal.dir_for(data, "price_blocks", day, replay=False)
+    a = Journal(folder, "100000")
+    a.write_session({"session_id": "100000", "costs": {"contract_size": 100.0}})
+    for oid in ("X", "Y"):
+        a.suggestion({"phase": "live", "order_id": oid, "placed_utc": "2026-12-07T10:15:00Z", "side": "buy",
+                      "kind": "MARKET", "ref_price": 3800.0, "market_bid": 3800.0, "sl": 3796.0, "volume": 0.02})
+    a.event({"phase": "live", "event": "fill", "order_id": "X", "time_utc": "2026-12-07T10:15:00Z", "price": 3800.1})
+    b = Journal(folder, "120000")
+    b.write_session({"session_id": "120000", "costs": {"contract_size": 100.0}, "continues": ["100000"]})
+    b.suggestion({"phase": "warmup", "order_id": "X", "placed_utc": "2026-12-07T10:15:00Z", "side": "buy",
+                  "kind": "MARKET", "ref_price": 3811.0, "market_bid": 3811.0, "sl": 3796.0, "volume": 0.02})
+    b.event({"phase": "warmup", "event": "fill", "order_id": "X", "time_utc": "2026-12-07T10:15:00Z", "price": 3800.1})
+    b.event({"phase": "live", "event": "exit", "order_id": "X", "time_utc": "2026-12-07T12:30:00Z", "price": 3804.0,
+             "net_pnl": 7.8, "reason": "TRAIL"})
+    b.suggestion({"phase": "live", "order_id": "Z", "placed_utc": "2026-12-07T12:15:00Z", "side": "sell",
+                  "kind": "LIMIT", "entry_price": 3810.0, "sl": 3813.0, "volume": 0.03})
+    store.upsert_tracking(data, "price_blocks", {"date": "2026-12-07", "session_id": "100000", "order_id": "X",
+                                                 "status": "taken", "actual_volume": 0.02, "actual_entry": 3800.2})
+    rows = {(s["session_id"], s["order_id"]): s
+            for s in client.get("/api/suggestions?date=2026-12-07").json()["suggestions"]}
+    assert set(rows) == {("120000", "X"), ("100000", "Y"), ("120000", "Z")}  # one row per order
+    x = rows[("120000", "X")]
+    assert x["continued_from"] == "100000" and x["ref_price"] == pytest.approx(3800.0)  # original placement
+    assert x["track_status"] == "taken" and x["actual_volume"] == pytest.approx(0.02)  # report carried over
+    assert x["virtual_status"] == "trail"  # the new session's outcome
+    s = client.get("/api/summary?from=2026-12-07&to=2026-12-07").json()["total"]
+    assert s["suggestions"] == 3
+    # open orders + the candidate of a later restart
+    assert store.open_orders(folder, "100000") == ["X"]
+    assert store.open_orders(folder, "120000") == []
+
+
+def _previous_session(env, overrides=None):
+    from alpha_engine.signals_ui.worker import build_live_runner
+
+    today = pd.Timestamp.now(tz="UTC").floor("D")
+    data = env["data"]
+    path = store.resolve_blocks_file(data, "price_blocks", "today.csv")
+    prev, _ = build_live_runner(PriceBlocksSystem(), preset=PRESET, symbol="XAUUSD.x",
+                                inputs=_load_inputs(path), settings=env["settings"], notifier=Recorder(),
+                                now=today + pd.Timedelta(seconds=1), overrides=overrides)
+    prev.journal.write_session(prev.session_info())
+    prev.journal.event({"phase": "live", "event": "order", "order_id": "S1-T1-1", "time_utc": iso_today(today)})
+    return prev
+
+
+def _load_inputs(path):
+    from alpha_engine.systems.runner import load_inputs
+
+    return load_inputs(PriceBlocksSystem(), {"blocks": path})
+
+
+def iso_today(today) -> str:
+    return (today + pd.Timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_restart_asks_then_continues_or_refuses(env) -> None:
+    from alpha_engine.signals_ui.worker import StartRefused
+
+    class DownAdapter:
+        def connect(self) -> Any:
+            class S:
+                state, server, login_masked, message = "error", "X", None, "terminal not running"
+
+            return S()
+
+        def shutdown(self) -> None:
+            pass
+
+    client, mgr = env["build"](adapter_factory=DownAdapter)
+    try:
+        today = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
+        upload(client, blocks_csv([("T1", 3800.0, 3799.0, "blue")], day=today), "today.csv")
+        prev = _previous_session(env)
+        r = mgr.start(preset=PRESET, blocks_file="today.csv", resume="ask")
+        c = r["choice_needed"]
+        assert not r["running"] and c["continuable"] and c["continues"] == [prev.journal.session_id] and c["open"] == 1
+        r = mgr.start(preset=PRESET, blocks_file="today.csv", resume="continue")
+        assert r.get("choice_needed") is None and mgr._runner.start_mode == "continue"
+        assert mgr._runner.run.start == prev.run.start and mgr._runner.continues == (prev.journal.session_id,)
+        assert mgr.wait(15)
+        # other settings: continuing is not allowed (and the API asks before starting)
+        r = client.post("/api/session/start", json={"preset": PRESET, "blocks_file": "today.csv", "resume": "ask",
+                                                    "initial_balance": 4321.0})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["running"] is False and body["choice_needed"]["continuable"] is False
+        assert body["choice_needed"]["reasons_fa"]
+        with pytest.raises(StartRefused):
+            mgr.start(preset=PRESET, blocks_file="today.csv", resume="continue", overrides={"initial_balance": 4321.0})
+        # a fresh start never asks
+        mgr.wait(15)
+        body = client.post("/api/session/start", json={"preset": PRESET, "blocks_file": "today.csv"}).json()
+        assert body.get("choice_needed") is None and body["session_id"] and mgr._runner.start_mode == "now"
+    finally:
+        mgr.stop(timeout=10)

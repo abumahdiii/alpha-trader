@@ -222,8 +222,13 @@ class SessionManager:
     # ------------------------------------------------------------------------------------ start
     def start(self, *, preset: str, blocks_file: str, mode: str = "live", replay_date: str | None = None,
               from_time: str | None = None, symbol: str | None = None,
-              overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+              overrides: dict[str, Any] | None = None, resume: str = "fresh") -> dict[str, Any]:
+        """``resume`` (live only; user decision 2026-12-11): ``fresh`` = start from now; ``continue`` = continue the
+        day's latest session (same orders, busy blocks, open risk, daily counts); ``ask`` = when that session left
+        orders/positions open, start nothing and return ``choice_needed`` so the page can ask the user."""
         with self._lock:
+            if resume not in ("fresh", "continue", "ask"):
+                raise StartRefused([f"حالت شروع نامعتبر: {resume}"])
             if self.running():
                 raise StartRefused(["یک جلسه در حال اجراست؛ اول آن را متوقف کنید."], status_code=409)
             if mode not in ("live", "replay"):
@@ -251,10 +256,32 @@ class SessionManager:
                 except SystemRunError as exc:
                     raise StartRefused(exc.messages_fa) from None
             notifier = UiNotifier(self.log, self._notifier_factory())
+            now = pd.Timestamp.now(tz="UTC")
             try:
                 runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
                                                  settings=self.settings, notifier=notifier, replay_day=replay_day,
-                                                 from_offset=from_offset, start_mode="now", overrides=overrides)
+                                                 from_offset=from_offset, start_mode="now", overrides=overrides,
+                                                 now=now)
+                cand = None
+                if replay_day is None and resume != "fresh":
+                    blocks_in = runner.inputs.get("blocks")
+                    cand = store.continue_candidate(self.data_dir, self.system.name, runner.day, preset=preset,
+                                                    params_hash=runner.params_hash,
+                                                    blocks_sha256=blocks_in.sha256 if blocks_in is not None else None)
+                if resume == "ask" and cand is not None:
+                    if is_dev_mode():
+                        logger.debug("signals ui: start needs a choice: %s", cand)
+                    return {**self.status(), "choice_needed": cand}
+                if resume == "continue":
+                    if cand is None:
+                        raise StartRefused(["جلسه قبلی امروز کار بازی ندارد که ادامه داده شود؛ شروع تازه بزنید."])
+                    if not cand["continuable"]:
+                        raise StartRefused(["ادامه جلسه قبلی ممکن نیست:", *cand["reasons_fa"]])
+                    run_from = pd.Timestamp(cand["run_start_utc"] or cand["started_at_utc"])
+                    runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
+                                                     settings=self.settings, notifier=notifier, start_mode="continue",
+                                                     overrides=overrides, now=now, run_from=run_from,
+                                                     continues=tuple(cand["continues"]))
             except LiveRefused as exc:
                 raise StartRefused(exc.messages_fa) from None
             notifier.session_id = runner.journal.session_id

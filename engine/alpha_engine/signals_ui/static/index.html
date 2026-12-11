@@ -107,6 +107,9 @@
   table.grid.sig tr.need td { background: #fff7f6; }
   table.grid.sig tr.move td { background: #fff8e6; }
   .tag.move { background: #fde9bd; color: #8a5a00; }
+  .tag.stale { background: #e9ebef; color: #5b6170; }
+  .choice { display: block; padding: 10px 12px; border: 1px solid var(--line, #e3e6ec); border-radius: 8px; margin: 8px 0; cursor: pointer; }
+  .choice.off { opacity: .55; cursor: not-allowed; }
   .note-s { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
   .lvl { font-weight: bold; font-size: 13.5px; }
   .sub { display: block; font-size: 11px; color: var(--faint); font-weight: normal; }
@@ -454,7 +457,13 @@ function needsAction(s) {
   const p = posFor(s); return !!(p && (p.action === "sl_hit" || p.action === "tp_hit"));
 }
 // R-step trail moved the virtual SL/TP and the user has not confirmed the new level yet ("انجام شد")
+// a live row whose session is no longer running: its virtual status is frozen at the session's stop
+function isStale(s) {
+  if (s.mode !== "live" || !["pending", "open"].includes(s.virtual_status)) return false;
+  return !(S.status && S.status.running && S.status.mode === "live" && S.status.session_id === s.session_id);
+}
 function moveNeeded(s) {
+  if (isStale(s)) return false;
   if (s.virtual_status !== "open" || !s.moves || s.cur_sl == null || s.track_status === "skipped") return false;
   const mySl = s.actual_sl != null ? s.actual_sl : s.sl;
   if (mySl == null || Math.abs(mySl - s.cur_sl) > 0.001) return true;
@@ -496,10 +505,11 @@ function entryCell(s, p) {
 }
 function sigRow(s) {
   const side = (s.side || "").toLowerCase(); const p = posFor(s); const need = needsAction(s); const note = actionText(s);
-  const move = !need && moveNeeded(s); const line = statusLine(s, p);
+  const move = !need && moveNeeded(s); const stale = isStale(s); const line = stale ? "جلسه این سیگنال متوقف شده؛ وضعیت مجازی به‌روز نیست. در MT5 بررسی کنید." : statusLine(s, p);
   const d = (v) => v == null ? "" : `<span class="sub ltr">${fmt(Math.abs(v))} فاصله</span>`;
   const status = need ? `<span class="tag act">اقدام: بستن</span>` : move ? `<span class="tag move">اقدام: SL</span>` :
-    `<span class="tag ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span>`;
+    `<span class="tag ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span>` +
+    (stale ? ` <span class="tag stale" title="جلسه ${esc(s.session_id)} دیگر اجرا نمی‌شود">جلسه متوقف شد</span>` : "");
   const ids = `data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}"`;
   return `<tr class="sigrow ${side}${need ? " need" : move ? " move" : ""}" ${ids}>
     <td>${when(s.placed_utc)}</td>
@@ -544,7 +554,7 @@ function tradesTable(rows, full) {
       <td><span class="ltr ${side === "buy" ? "pos" : "neg"}">${esc((s.side || "").toLowerCase())}</span> <span class="faint">${esc(s.kind === "MARKET" ? "" : (s.kind || "").toLowerCase())}</span></td>
       <td class="ltr num">${s.actual_volume != null ? fmt(s.actual_volume) : fmt(s.volume)}</td><td class="ltr num">${s.fill_price != null ? fmt(s.fill_price) : (s.kind === "MARKET" ? "≈ " + fmt(s.ref_price) : fmt(s.entry_price))}</td>
       <td class="ltr num">${fmt(s.cur_sl != null ? s.cur_sl : s.sl)}</td><td class="ltr num">${fmt(s.cur_tp != null ? s.cur_tp : s.tp)}</td>
-      <td><span class="st ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span></td>
+      <td><span class="st ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span>${isStale(s) ? ` <span class="tag stale">جلسه متوقف شد</span>` : ""}</td>
       <td class="ltr num">${s.exit_price != null ? fmt(s.exit_price) : "-"}</td>
       <td>${money(s.virtual_pnl)}</td><td>${s.track_status ? esc(TRACK[s.track_status]) : `<span class="faint">-</span>`}</td>
       <td>${money(s.actual_pnl_usd)}</td>
@@ -823,8 +833,31 @@ async function startSession() {
     if (!body.replay_date) { toast("روز بازپخش را در تنظیمات انتخاب کنید.", "err"); showPage("settings"); return; } }
   try { S.settings = await post("/api/settings", settingsBody()); }  // the session reads its stop rules from the saved settings
   catch (e) { toast("تنظیمات ذخیره نشد:\n" + e.message, "err"); showPage("settings"); return; }
-  renderStatus(await post("/api/session/start", body)); S.events = [];
-  toast(`جلسه شروع شد — ${body.preset} · ${body.blocks_file}`, "ok"); showPage("dash");
+  body.resume = body.mode === "live" ? "ask" : "fresh";
+  const r = await post("/api/session/start", body);
+  if (r.choice_needed) return askResume(body, r.choice_needed);
+  started(r, body);
+}
+function started(r, body) {
+  renderStatus(r); S.events = [];
+  toast(`جلسه شروع شد — ${body.preset} · ${body.blocks_file}${body.resume === "continue" ? " (ادامه جلسه قبلی)" : ""}`, "ok"); showPage("dash");
+}
+// a restart on a day whose last session left orders/positions open: continue it, or start fresh (user 2026-12-11)
+function askResume(body, c) {
+  const can = c.continuable;
+  const html = `<p>جلسه <b class="ltr">${esc(c.session_id)}</b> امروز (شروع ${dhmZ(c.started_at_utc)}) هنوز
+      <b>${c.open}</b> سفارش یا پوزیشن مجازی باز دارد.</p>
+    <label class="choice${can ? "" : " off"}"><input type="radio" name="resume" value="continue" ${can ? "checked" : "disabled"}>
+      <b>ادامه جلسه امروز</b> — از شروع همان جلسه بازسازی می‌شود: همان سیگنال‌ها و پوزیشن‌ها، بلوک‌های مشغول، ریسک باز و شمارش ضرر روزانه ادامه دارند. گزارش‌های ثبت‌شده شما حفظ می‌شوند.
+      ${can ? "" : `<span class="note-i">ممکن نیست: ${c.reasons_fa.map(esc).join(" ")}</span>`}</label>
+    <label class="choice"><input type="radio" name="resume" value="fresh" ${can ? "" : "checked"}>
+      <b>شروع تازه از همین لحظه</b> — سیگنال‌ها و ضررهای قبلی حساب نمی‌شوند؛ ممکن است روی بلوکی که پوزیشن باز دارد دوباره سیگنال بیاید.
+      ردیف‌های جلسه قبلی با «جلسه متوقف شد» علامت می‌خورند.</label>`;
+  openModal("استارت دوباره در همان روز", html, async () => {
+    body.resume = document.querySelector('input[name="resume"]:checked').value;
+    const r = await post("/api/session/start", body);
+    started(r, body);
+  }, { okText: "شروع" });
 }
 $("runBtn").addEventListener("click", async () => {
   const rb = $("runBtn"); const running = !!(S.status && S.status.running);

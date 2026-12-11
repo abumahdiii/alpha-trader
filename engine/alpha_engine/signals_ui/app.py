@@ -58,6 +58,7 @@ class StartRequest(BaseModel):
     symbol: str | None = None
     initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
     max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    resume: Literal["fresh", "continue", "ask"] = "fresh"
 
     model_config = {"populate_by_name": True}
 
@@ -125,6 +126,7 @@ class StatusResponse(BaseModel):
     last_error: str | None = None
     polls: int = 0
     daily_stop: bool = False
+    choice_needed: dict[str, Any] | None = None  # start refused until the user picks continue/fresh
     daily_stop_days: list[str] = []
     virtual_pnl_today: float = 0.0
     suggestions_today: int = 0
@@ -282,7 +284,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             overrides["risk_pct"] = float(saved.get("risk_pct", 2.0))  # used by presets with risk-based volume
             overrides.update(store.session_stop_params(saved))  # the settings page's session auto-stop rules
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
-                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides)
+                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
+                             resume=req.resume)
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 

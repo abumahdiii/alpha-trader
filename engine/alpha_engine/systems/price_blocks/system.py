@@ -187,6 +187,12 @@ SCHEMA = ParamSchema([
               label_fa="ورود پله‌ای",
               description_fa="single = یک ورود؛ edge2 = Market + Limit لبه؛ edge_mid3 = Market + لبه + وسط بلوک؛ "
                              "pyramid = افزودن در سود"),
+    ParamSpec(name="ladder_min_gap", type="float", default=0.0, min=0.0, max=1000.0,
+              label_fa="کمترین فاصله بازار تا لبه برای پله لبه (دلار قیمت، ۰ = خاموش)",
+              description_fa="اگر close کندل تایید کمتر از این مقدار از لبه نزدیک فاصله داشته باشد، پله لبه به "
+                             "ladder_near_to (وسط یا لبه دور بلوک) می‌رود تا دو پله روی یک قیمت نیفتند"),
+    ParamSpec(name="ladder_near_to", type="choice", default="mid", choices=("mid", "far"),
+              label_fa="جای پله لبه وقتی بازار نزدیک لبه است", description_fa="mid = وسط بلوک؛ far = لبه دور بلوک"),
     ParamSpec(name="pyramid_at_r", type="float", default=1.0, min=0.1, max=100.0, label_fa="افزودن هرمی در (R)"),
     ParamSpec(name="pyramid_share", type="float", default=0.5, min=0.01, max=10.0,
               label_fa="ریسک پله هرمی (ضریب ریسک سیگنال)"),
@@ -257,6 +263,10 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "Live3-P": {**_LIVE3, "entry_ladder": "pyramid"},
     LIVE_PRESET_3R: {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
     LIVE_PRESET_3E2: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
+    # v6 comparison set (user 2026-12-11): the edge leg moves deeper when the market is already near the edge
+    **{f"Live3-E2-g{g:g}{w[0]}": {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
+                                   "ladder_min_gap": g, "ladder_near_to": w}
+       for g in (0.5, 1.0, 1.5) for w in ("mid", "far")},
 }
 
 VARIANT_TITLES_FA = {
@@ -285,13 +295,15 @@ VARIANT_TITLES_FA = {
     "Live3-E3": "Live3-T + ورود سه‌پله‌ای (Market + لبه + وسط بلوک)",
     "Live3-P": "Live3-T + افزودن هرمی در +1R",
     LIVE_PRESET_3R: "حجم ریسکی ۲٪ + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ R",
+    **{f"Live3-E2-g{g:g}{w[0]}": f"دوپله‌ای بدون حد سود؛ بازار کمتر از {g:g}$ تا لبه → پله ۲ در "
+                                  f"{'وسط' if w == 'mid' else 'لبه دور'} بلوک" for g in (0.5, 1.0, 1.5) for w in ("mid", "far")},
     LIVE_PRESET_3E2: "حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ دوپله‌ای",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 5
+    version: ClassVar[int] = 6
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -469,6 +481,10 @@ class PriceBlocksSystem(TradingSystem):
                     "edge_mid3": "پله ۱ Market ۴۰٪ + Limit لبه نزدیک ۳۰٪ + Limit وسط بلوک ۳۰٪",
                     "pyramid": f"پله ۱ Market؛ وقتی به {float(params['pyramid_at_r']):g}R رسید و حد ضررش به نقطه ورود یا "
                                f"جلوتر رفت، یک Market با {float(params['pyramid_share']):g}× ریسک و حد ضرر فعلی پله ۱"}[ladder]
+            if float(params.get("ladder_min_gap", 0.0)) > 0 and ladder in ("edge2", "edge_mid3"):
+                text += (f"؛ اگر close کندل تایید کمتر از {float(params['ladder_min_gap']):g}$ از لبه نزدیک فاصله داشته باشد، "
+                         f"پله لبه در {'وسط' if params.get('ladder_near_to') == 'mid' else 'لبه دور'} بلوک گذاشته می‌شود "
+                         "(اگر فاصله‌اش تا حد ضرر از کمترین ریسک کمتر شود، همان لبه نزدیک)")
             out.append(f"ورود پله‌ای: {text}. همه پله‌ها حد ضرر ساختاری مشترک دارند و حد سود {float(params['rr']):g}R "
                        "از ورود خودشان. پله‌های پرنشده با بسته شدن پله ۱، شکست بلوک یا انقضای بلوک لغو می‌شوند. در شمارش "
                        "ضرر روزانه هر سیگنال (جمع همه پله‌ها) یک نتیجه حساب می‌شود.")
@@ -766,8 +782,20 @@ class PriceBlocksSystem(TradingSystem):
         b = bs.block
         buy = first.side == "buy"
         out: list[Action] = []
+        mid = round((b.upper + b.lower) / 2, state.digits)
         for n, (share, where) in enumerate(legs[1:], start=2):
-            price = (b.upper if buy else b.lower) if where == "edge" else round((b.upper + b.lower) / 2, state.digits)
+            price = (b.upper if buy else b.lower) if where == "edge" else mid
+            gap = float(p.get("ladder_min_gap", 0.0))
+            if where == "edge" and gap > 0 and abs(close - price) < gap - EPS:
+                # the market is already at the edge: both legs would be one entry -> put this leg deeper (v6)
+                deeper = mid if p.get("ladder_near_to", "mid") == "mid" else (b.lower if buy else b.upper)
+                room = deeper - first.sl if buy else first.sl - deeper
+                if room >= float(p["min_risk"]) - EPS:
+                    if is_dev_mode():
+                        logger.debug("[%s] %s ladder leg %d: close %.2f within %.2f of edge %.2f -> %s %.2f",
+                                     state.variant, now, n, close, gap, price, p.get("ladder_near_to"), deeper)
+                    price, where = deeper, ("mid" if p.get("ladder_near_to", "mid") == "mid" else "far")
+                    state.skip("ladder_moved_deeper")
             if (close <= price + EPS) if buy else (close >= price - EPS):
                 state.skip("ladder_wrong_side")
                 continue
@@ -789,7 +817,7 @@ class PriceBlocksSystem(TradingSystem):
                       "legs": len(legs), "leg_at": where},
                 trail=first.trail,
                 reason_fa=f"پله {n} سیگنال {first.order_id}: {first.side.capitalize()} Limit در {price:.2f} "
-                          f"({'لبه نزدیک' if where == 'edge' else 'وسط'} بلوک {b.block_id})"))
+                          f"({ {'edge': 'لبه نزدیک', 'mid': 'وسط', 'far': 'لبه دور'}[where]} بلوک {b.block_id})"))
         return out
 
     @staticmethod

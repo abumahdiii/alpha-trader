@@ -311,3 +311,81 @@ def test_live3_runner_alerts_sl_moves(tmp_path) -> None:
     moves = [en for kind, en in notifier.seen if kind == "modify"]
     assert moves and all(en.startswith("MOVE") and all(ord(c) < 128 for c in en) for en in moves)
     assert any(isinstance(e, Modified) for e in runner.session.events)
+
+
+# ------------------------------------------- v6: edge leg deeper when the market is near the edge
+
+def test_near_edge_moves_the_edge_leg_deeper() -> None:
+    # confirmation close 3801.00 is 1.00 above the edge 3800.00 (block 3800/3799, SL 3796.50)
+    def leg2(variant: str) -> float:
+        return next(o.price for o in placed(session(CONFIRM + [[flat(3801.2)]], variant)) if o.meta["leg"] == 2)
+
+    assert leg2("Live3-E2") == 3800.0
+    assert leg2("Live3-E2-g1m") == 3800.0  # gap 1.00 is not below 1.00: unchanged
+    assert leg2("Live3-E2-g1.5m") == 3799.5  # middle of the block
+    assert leg2("Live3-E2-g1.5f") == 3799.0  # far edge
+    s = session(CONFIRM + [[flat(3801.2)]], "Live3-E2-g1.5f")
+    assert s.state.skipped["ladder_moved_deeper"] == 1
+    assert SYSTEM.version == 6 and "XAU-Blocks-Live3-E2" in SYSTEM.live_presets
+    p, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-E2")
+    assert p["ladder_min_gap"] == 0.0  # the live preset keeps the backtested behaviour
+
+
+def test_deeper_leg_falls_back_to_the_edge_when_too_close_to_the_stop() -> None:
+    # min_risk 3.0: far edge 3799.00 is only 2.50 above the SL 3796.50 -> keep the near edge (3.50 away)
+    legs = placed(session(CONFIRM + [[flat(3801.2)]], "Live3-E2-g1.5f", {"min_risk": 3.0}))
+    assert [o.price for o in legs if o.meta.get("leg") == 2] == [3800.0]
+
+
+# ------------------------------------------------- restart on the same day: continue the last session
+
+def _runner(tmp_path, sid: str, started: str, **kw) -> LiveSystemRunner:
+    journal = Journal(Journal.dir_for(tmp_path, SYSTEM.name, dt.date.fromisoformat(DAY), replay=False), sid)
+
+    class Quiet:
+        def notify(self, title, body, *, kind, en=None):  # noqa: ANN001
+            pass
+
+    return LiveSystemRunner(SYSTEM, preset="XAU-Blocks-Live3-E2", symbol="XAUUSD.x",
+                            inputs=load_inputs(SYSTEM, {"blocks": grid_blocks()}), day=dt.date.fromisoformat(DAY),
+                            started_at=pd.Timestamp(f"{DAY} {started}", tz="UTC"), journal=journal, notifier=Quiet(),
+                            **kw)
+
+
+def _drive(runner: LiveSystemRunner, frames, start: str, stop: str) -> None:
+    at = pd.Timestamp(f"{DAY} {start}", tz="UTC")
+    runner.warm_up(Snapshot(frames=closed_frames(frames, at), until=at, source="replay"))
+    t = at
+    while t < pd.Timestamp(f"{DAY} {stop}", tz="UTC"):
+        t += pd.Timedelta(minutes=15)
+        runner.step(Snapshot(frames=closed_frames(frames, t), until=t, bid=3800.0, ask=3800.3, tick_utc=t,
+                             source="replay", fill_until=t))
+
+
+def test_continue_reproduces_the_stopped_session(tmp_path) -> None:
+    frames = random_walk_frames(seed=7, start=f"{DAY} 00:00", minutes=24 * 60, vol=0.9)
+    first = _runner(tmp_path, "060000", "06:00", start_mode="now")
+    _drive(first, frames, "06:00", "14:00")
+    assert first.session.placed_log, "fixture must place orders"
+    again = _runner(tmp_path, "140000", "14:00", start_mode="continue", run_from=first.run.start,
+                    continues=("060000",))
+    _drive(again, frames, "14:00", "14:00")
+    assert again.run.start == first.run.start
+    assert [o.order_id for o, _ in again.session.placed_log] == [o.order_id for o, _ in first.session.placed_log]
+    assert [p.position_id for p in again.session.position_views()] == \
+        [p.position_id for p in first.session.position_views()]
+    assert [o.order_id for o in again.session.pending_views()] == [o.order_id for o in first.session.pending_views()]
+    info = again.session_info()
+    assert info["start_mode"] == "continue" and info["continues"] == ["060000"]
+    assert info["run_start_utc"] == first.session_info()["run_start_utc"]
+    # a fresh start instead knows nothing of the earlier orders
+    fresh = _runner(tmp_path, "140001", "14:00", start_mode="now")
+    _drive(fresh, frames, "14:00", "14:00")
+    assert not fresh.session.placed_log
+
+
+def test_continue_needs_run_from() -> None:
+    with pytest.raises(ValueError):
+        LiveSystemRunner(SYSTEM, preset="XAU-Blocks-Live3-E2", symbol="XAUUSD.x", inputs={}, day=dt.date(2026, 12, 1),
+                         started_at=pd.Timestamp("2026-12-01 10:00", tz="UTC"), journal=None, notifier=None,
+                         start_mode="continue")

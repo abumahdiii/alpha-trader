@@ -147,7 +147,8 @@ def build_live_runner(system: TradingSystem, *, preset: str, symbol: str, inputs
                       notifier: Notifier, replay_day: dt.date | None = None,
                       from_offset: pd.Timedelta = pd.Timedelta(0), start_mode: str = "now",
                       now: pd.Timestamp | None = None,
-                      overrides: dict[str, Any] | None = None) -> tuple[LiveSystemRunner, Any]:
+                      overrides: dict[str, Any] | None = None, run_from: pd.Timestamp | None = None,
+                      continues: tuple[str, ...] = ()) -> tuple[LiveSystemRunner, Any]:
     """The runner + journal of one session, exactly as the CLI builds it (shared with the signals UI).
 
     Live: today's UTC day, started now, journal ``live/<day>/`` appended with session id ``HHMMSS``. Replay: the
@@ -166,7 +167,8 @@ def build_live_runner(system: TradingSystem, *, preset: str, symbol: str, inputs
                       fresh=replay_day is not None)
     runner = LiveSystemRunner(system, preset=preset, symbol=symbol, inputs=inputs, day=day, started_at=started_at,
                               journal=journal, notifier=notifier, symbol_spec=symbol_spec,
-                              replay=replay_day is not None, start_mode=start_mode, overrides=overrides)
+                              replay=replay_day is not None, start_mode=start_mode, overrides=overrides,
+                              run_from=run_from, continues=continues)
     return runner, symbol_spec
 
 

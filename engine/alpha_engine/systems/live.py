@@ -467,9 +467,12 @@ class LiveSystemRunner:
     def __init__(self, system: TradingSystem, *, preset: str, symbol: str, inputs: Mapping[str, LoadedInput],
                  day: dt.date, started_at: pd.Timestamp, journal: Journal, notifier: Notifier,
                  symbol_spec: SymbolSpec | None = None, replay: bool = False, start_mode: str = "day",
-                 overrides: Mapping[str, Any] | None = None) -> None:
-        if start_mode not in ("day", "now"):
+                 overrides: Mapping[str, Any] | None = None, run_from: pd.Timestamp | None = None,
+                 continues: Sequence[str] = ()) -> None:
+        if start_mode not in ("day", "now", "continue"):
             raise ValueError(f"unknown start_mode {start_mode!r}")
+        if (start_mode == "continue") != (run_from is not None):
+            raise ValueError("start_mode 'continue' needs run_from (and only it)")
         if preset not in system.live_presets:
             allowed = "، ".join(system.live_presets) or "هیچ"
             raise LiveRefused([f"نسخه «{preset}» برای لایو مجاز نیست؛ فقط پریست‌های لایو اجرا می‌شوند ({allowed})."])
@@ -507,8 +510,17 @@ class LiveSystemRunner:
         # time rounded down to the decision timeframe -- trades, losses and the daily guard before the user pressed
         # start do not count; it equals a backtest from that time to the end of the day.
         self.start_mode = start_mode
-        run_start = self.day_start if start_mode == "day" else max(
-            self.day_start, floor_to(self.started_at, system.decision_timeframe))
+        # start_mode "continue" (user decision 2026-12-11): a restart on the same day re-runs from the run start of the
+        # day's earlier session (same preset, params and blocks) -- the same orders, ids, open positions, busy blocks,
+        # open risk and daily counts, as if that session had never stopped.
+        self.continues = tuple(continues)
+        if start_mode == "continue":
+            run_start = min(max(self.day_start, floor_to(_ts(run_from), system.decision_timeframe)),
+                            floor_to(self.started_at, system.decision_timeframe))
+        elif start_mode == "day":
+            run_start = self.day_start
+        else:
+            run_start = max(self.day_start, floor_to(self.started_at, system.decision_timeframe))
         self.run = RunSpec(symbol=symbol, start=run_start, end=self.day_end, variant=preset, costs=self.costs)
         self.session = SystemSession(system, params, self.inputs, self.run)
         self.until: pd.Timestamp | None = None
@@ -544,7 +556,8 @@ class LiveSystemRunner:
                 "params": self.params, "params_hash": self.params_hash, "overrides": self.overrides,
                 "inputs": {k: {"source": v.source, "sha256": v.sha256, "files": list(v.files)}
                            for k, v in self.inputs.items()},
-                "costs": self.costs.to_dict(), "signal_only": True}
+                "costs": self.costs.to_dict(), "signal_only": True, "start_mode": self.start_mode,
+                "run_start_utc": iso_z(self.run.start), "continues": list(self.continues)}
 
     def warm_up(self, snapshot: Snapshot) -> list[Alert]:
         """Replay the closed bars up to the start (journal-only), then announce the current picture once."""
@@ -567,6 +580,10 @@ class LiveSystemRunner:
                  f"نماد {self.symbol}، روز {self.day.isoformat()} (UTC)، شروع {self.started_at:%H:%M} UTC",
                  (f"گرم‌کردن تا {cut:%H:%M} UTC: {len(self.session.trades)} معامله مجازی بسته‌شده، "
                   f"{len(pending)} سفارش فعال، {len(positions)} پوزیشن مجازی باز." if self.start_mode == "day" else
+                  f"ادامه جلسه {', '.join(self.continues) or '-'} از {self.run.start:%H:%M} UTC: "
+                  f"{len(self.session.trades)} معامله مجازی بسته‌شده، {len(pending)} سفارش فعال، "
+                  f"{len(positions)} پوزیشن مجازی باز (بلوک‌های مشغول و شمارش ضرر روزانه ادامه دارند)."
+                  if self.start_mode == "continue" else
                   f"شروع تازه از {self.run.start:%H:%M} UTC: معاملات و ضررهای پیش از شروع حساب نمی‌شوند.")]
         for o in pending:
             price = "بازار" if o.kind == "MARKET" else _fmt_price(o.price, self.digits)
