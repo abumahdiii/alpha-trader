@@ -54,7 +54,19 @@ TRACK_STATUSES = ("taken", "skipped", "closed", "pending")  # closed = taken, th
 # days, blocks and journals stay on UTC.
 DISPLAY_TZS = ("Asia/Tehran", "Europe/London", "UTC", "America/New_York", "local")
 UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "initial_balance": 1000.0,
-                                        "max_open_risk_pct": 10.0, "display_tz": "Asia/Tehran"}
+                                        "max_open_risk_pct": 10.0, "display_tz": "Asia/Tehran",
+                                        # session auto-stop (user 2026-12-11): each rule on/off + its number
+                                        "stop_consec_enabled": True, "stop_consec_count": 2,
+                                        "stop_losses_enabled": True, "stop_losses_count": 3,
+                                        "stop_loss_pct_enabled": False, "stop_loss_pct": 3.0,
+                                        "stop_profit_pct_enabled": False, "stop_profit_pct": 6.0}
+# session auto-stop rules: (enabled key, value key, min, max, integer?)
+STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
+    ("stop_consec_enabled", "stop_consec_count", 1, 100, True),
+    ("stop_losses_enabled", "stop_losses_count", 1, 100, True),
+    ("stop_loss_pct_enabled", "stop_loss_pct", 0.1, 100.0, False),
+    ("stop_profit_pct_enabled", "stop_profit_pct", 0.1, 1000.0, False),
+)
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc")
 TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd")
@@ -116,6 +128,21 @@ def read_ui_settings(data_dir: Path, system: str) -> dict[str, Any]:
     return out
 
 
+def session_stop_params(ui: Mapping[str, Any]) -> dict[str, Any]:
+    """The settings page's session auto-stop rules -> live parameter overrides of the price-blocks system.
+
+    A rule that is off maps to 0 (= off): ``max_consecutive_losses`` / ``max_daily_losses`` (counts; both off ->
+    ``daily_loss_limit`` False) and ``daily_loss_stop_pct`` / ``daily_profit_stop_pct`` (% of the balance at the
+    session start). Example: consecutive 2 on, total 3 off, loss 3 % on, profit off -> ``daily_loss_limit`` True,
+    ``max_consecutive_losses`` 2, ``max_daily_losses`` 0, ``daily_loss_stop_pct`` 3.0, ``daily_profit_stop_pct`` 0.0."""
+    d = {**UI_SETTINGS_DEFAULTS, **{k: v for k, v in ui.items() if v is not None}}
+    consec = int(d["stop_consec_count"]) if d["stop_consec_enabled"] else 0
+    losses = int(d["stop_losses_count"]) if d["stop_losses_enabled"] else 0
+    return {"daily_loss_limit": bool(consec or losses), "max_consecutive_losses": consec, "max_daily_losses": losses,
+            "daily_loss_stop_pct": float(d["stop_loss_pct"]) if d["stop_loss_pct_enabled"] else 0.0,
+            "daily_profit_stop_pct": float(d["stop_profit_pct"]) if d["stop_profit_pct_enabled"] else 0.0}
+
+
 def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and save; returns the stored settings. Balance > 0, budget 0..100 % (0 = no cap)."""
     import json
@@ -132,6 +159,16 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
     for key in ("preset", "blocks_file"):
         if key in values and values[key] is not None:
             current[key] = str(values[key])[:200]
+    for flag, key, lo, hi, integer in STOP_RULES:
+        if values.get(flag) is not None:
+            current[flag] = bool(values[flag])
+        if values.get(key) is not None:
+            num = _num(values[key])
+            if num is None or not (lo <= num <= hi) or (integer and num != int(num)):
+                kind = "عدد صحیح" if integer else "عدد"
+                errors.append(f"مقدار {key} باید {kind} بین {lo:g} و {hi:g} باشد.")
+                continue
+            current[key] = int(num) if integer else num
     if values.get("display_tz") is not None:
         if values["display_tz"] in DISPLAY_TZS:
             current["display_tz"] = values["display_tz"]

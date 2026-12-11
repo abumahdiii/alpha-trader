@@ -482,7 +482,9 @@ def test_replay_uses_saved_account_settings_and_reports_market(env) -> None:
     assert r.status_code == 200, r.text
     assert mgr.wait(30)
     st = client.get("/api/status").json()
-    assert st["overrides"] == {"initial_balance": 250.0, "max_open_risk_pct": 4.0}
+    assert st["overrides"] == {"initial_balance": 250.0, "max_open_risk_pct": 4.0, "daily_loss_limit": True,
+                               "max_consecutive_losses": 2, "max_daily_losses": 3, "daily_loss_stop_pct": 0.0,
+                               "daily_profit_stop_pct": 0.0}  # default stop rules = the presets' own guard
     assert st["market"] is not None and st["market"]["initial_balance"] == 250.0
     assert client.post("/api/session/refresh").status_code == 200  # no live session: just the status
 
@@ -553,3 +555,86 @@ def test_skipped_suggestion_leaves_the_active_list_and_keeps_virtual_result(env)
     again = [x for x in client.get(f"/api/suggestions?date={DAY}&mode=replay").json()["suggestions"]
              if x["order_id"] == s["order_id"] and x["session_id"] == s["session_id"]][0]
     assert again["track_status"] == "skipped" and again["virtual_status"] == s["virtual_status"]
+
+
+# ---------------------------------------------------------------------------------- session auto-stop rules
+
+ALL_OFF = {"stop_consec_enabled": False, "stop_losses_enabled": False, "stop_loss_pct_enabled": False,
+           "stop_profit_pct_enabled": False}
+
+
+def test_session_stop_params_mapping_and_validation(env) -> None:
+    client = env["client"]
+    assert store.session_stop_params({}) == {"daily_loss_limit": True, "max_consecutive_losses": 2,
+                                             "max_daily_losses": 3, "daily_loss_stop_pct": 0.0,
+                                             "daily_profit_stop_pct": 0.0}
+    assert store.session_stop_params({"stop_losses_enabled": False, "stop_loss_pct_enabled": True,
+                                      "stop_loss_pct": 3}) == {
+        "daily_loss_limit": True, "max_consecutive_losses": 2, "max_daily_losses": 0, "daily_loss_stop_pct": 3.0,
+        "daily_profit_stop_pct": 0.0}
+    assert store.session_stop_params(ALL_OFF)["daily_loss_limit"] is False
+    r = client.post("/api/settings", json={"stop_consec_count": 4, "stop_profit_pct_enabled": True,
+                                           "stop_profit_pct": 2.5})
+    assert r.status_code == 200 and r.json()["stop_consec_count"] == 4 and r.json()["stop_profit_pct"] == 2.5
+    got = client.get("/api/settings").json()
+    assert got["stop_profit_pct_enabled"] is True and got["stop_losses_count"] == 3
+    for bad in ({"stop_consec_count": 0}, {"stop_losses_count": 2.5}, {"stop_loss_pct": 0}, {"stop_loss_pct": 150}):
+        assert client.post("/api/settings", json=bad).status_code == 400, bad
+
+
+def _replay_events(env, settings: dict[str, Any], from_: str = "00:00") -> tuple[str, list[dict[str, str]]]:
+    client, mgr = env["client"], env["mgr"]
+    assert client.post("/api/settings", json={"initial_balance": 1000, **ALL_OFF, **settings}).status_code == 200
+    r = start_replay(client, **{"from": from_})
+    assert r.status_code == 200, r.text
+    assert mgr.wait(30)
+    sid = client.get("/api/status").json()["session_id"]
+    jdir = Journal.dir_for(env["data"], SYSTEM.name, dt.date.fromisoformat(DAY), replay=True)
+    return sid, [e for e in read_csv(jdir / "events.csv") if e["session_id"] == sid]
+
+
+def test_stop_rules_follow_settings_and_belong_to_one_session(env) -> None:
+    upload(env["client"], grid_blocks())
+    _, free = _replay_events(env, {})  # every rule off: never stops
+    assert not [e for e in free if e["event"] == "daily_stop"]
+    losses = [e for e in free if e["event"] == "exit" and float(e["net_pnl"]) < 0]
+    assert losses, "fixture day must have a losing trade"
+    first_loss = pd.Timestamp(losses[0]["time_utc"])
+
+    # one loss in a row stops the session at the first loss; nothing new is suggested after it
+    _, ev = _replay_events(env, {"stop_consec_enabled": True, "stop_consec_count": 1})
+    stops = [e for e in ev if e["event"] == "daily_stop"]
+    assert len(stops) == 1 and stops[0]["reason"] == "daily_loss_limit"
+    assert "در این جلسه" in stops[0]["message_fa"] and "1 ضرر پشت‌سرهم" in stops[0]["message_fa"]
+    stop_at = pd.Timestamp(stops[0]["time_utc"])
+    assert stop_at >= first_loss
+    assert not [e for e in ev if e["event"] == "order" and pd.Timestamp(e["time_utc"]) > stop_at]
+
+    # a NEW session later the same day starts counting from zero: it is not halted by the first session's stop
+    later = (stop_at + pd.Timedelta(minutes=15)).floor("15min")
+    if later.date() == stop_at.date():
+        _, ev2 = _replay_events(env, {"stop_consec_enabled": True, "stop_consec_count": 1},
+                                from_=later.strftime("%H:%M"))
+        free_after = [e for e in free if e["event"] == "order" and pd.Timestamp(e["time_utc"]) >= later]
+        stop2 = [pd.Timestamp(e["time_utc"]) for e in ev2 if e["event"] == "daily_stop"]
+        orders2 = [e for e in ev2 if e["event"] == "order" and e["phase"] != "warmup"]
+        assert not stop2 or stop2[0] > later
+        if free_after:
+            assert orders2, "the second session must suggest again"
+
+    # % of the balance (1000) on the session's running net P&L: just past its worst dip -> "loss"; just below its
+    # best peak -> "profit"; the stop comes at the exit that crosses the line
+    nets = [float(e["net_pnl"]) for e in free if e["event"] == "exit"]
+    running = pd.Series(nets).cumsum()
+    checked = 0
+    for rule, extreme, reason, label in (("stop_loss_pct", -running.min(), "loss", "حد ضرر جلسه"),
+                                         ("stop_profit_pct", running.max(), "profit", "حد سود جلسه")):
+        if extreme < 1.2:  # 0.1 % of 1000 = $1 is the smallest rule
+            continue
+        pct = round(extreme * 0.9 / 1000 * 100, 2)
+        _, ev3 = _replay_events(env, {f"{rule}_enabled": True, rule: pct})
+        stops3 = [e for e in ev3 if e["event"] == "daily_stop"]
+        assert len(stops3) == 1 and stops3[0]["reason"] == reason, (rule, pct, stops3)
+        assert f"{label} ({pct:g}٪ موجودی)" in stops3[0]["message_fa"]
+        checked += 1
+    assert checked, "fixture day must move the session P&L by at least $1.2"
