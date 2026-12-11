@@ -752,8 +752,9 @@ class LiveSystemRunner:
             entry_line = f"ورود: همین الان در قیمت بازار ({market})"
         else:
             entry_line = f"ورود: {side} {order.kind.capitalize()} در {_fmt_price(order.price, self.digits)}"
+        tp_text = "ندارد (خروج فقط با حد ضرر پله‌ای)" if tp is None and order.trail is not None else _fmt_price(tp, self.digits)
         lines = [entry_line,
-                 f"حد ضرر: {_fmt_price(sl, self.digits)} | حد سود: {_fmt_price(tp, self.digits)}"
+                 f"حد ضرر: {_fmt_price(sl, self.digits)} | حد سود: {tp_text}"
                  + (f" ({tp_note})" if tp_note else ""),
                  f"حجم: {order.volume:g} لات | استراتژی: {order.tag} | بلوک: {order.ref}",
                  f"اعتبار تا: {_hm(order.expires_at)} UTC | زمان پیشنهاد: {placed_at:%H:%M} UTC"]
@@ -765,8 +766,9 @@ class LiveSystemRunner:
             lines.append(f"هشدار حجم: حجم محاسبه‌شده کمتر از حداقل بود؛ با {order.volume:g} لات ریسک واقعی ≈ "
                          f"{order.meta.get('risk_pct_actual', 0):.2f}٪ موجودی است.")
         if order.trail is not None:
-            lines.append("مدیریت پله‌ای: در +0.5R حد ضرر به نقطه ورود، از آن به بعد هر 0.5R جلوتر؛ از 1R حد سود همیشه "
-                         "1R جلوتر از آخرین پله. هر جابه‌جایی جدا اعلام می‌شود.")
+            lines.append("مدیریت پله‌ای: در +0.5R حد ضرر به نقطه ورود، از آن به بعد هر 0.5R جلوتر"
+                         + ("؛ از 1R حد سود همیشه 1R جلوتر از آخرین پله" if order.trail.tp_extend and tp is not None
+                            else "؛ حد سود ندارد") + ". هر جابه‌جایی جدا اعلام می‌شود.")
         if order.reason_fa:
             lines.append(f"دلیل: {order.reason_fa}")
         if late:

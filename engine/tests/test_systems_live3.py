@@ -260,11 +260,25 @@ def test_old_variants_keep_fixed_single_entries() -> None:
         assert [(o.volume, o.trail) for o in orders] == [(0.01, None)]
 
 
-def test_live3_preset_is_edge2_with_trail() -> None:
-    p, _ = SYSTEM.resolve_params("XAU-Blocks-Live3")
-    assert (p["sizing"], p["risk_pct"], p["entry_ladder"], p["trail"], p["max_open_risk_pct"]) == (
-        "risk", 2.0, "edge2", True, 15.0)
-    assert "XAU-Blocks-Live3" in SYSTEM.live_presets
+def test_live3_presets_r_without_tp_and_two_legs() -> None:
+    r, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-R")
+    assert (r["sizing"], r["risk_pct"], r["entry_ladder"], r["trail"], r["use_tp"], r["max_open_risk_pct"]) == (
+        "risk", 2.0, "single", True, False, 15.0)
+    e2, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-E2")
+    assert (e2["entry_ladder"], e2["trail"], e2["use_tp"]) == ("edge2", True, True)
+    assert {"XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2"} <= set(SYSTEM.live_presets)
+
+
+def test_no_tp_orders_have_no_take_profit_and_exit_on_the_trailed_stop() -> None:
+    # market 3801 (R 4.50): 1.8R high would hit a 1.5R TP; without TP it trails and exits on the stop
+    s = session(CONFIRM + [[(3801.0, 3801.2, 3800.9, 3801.0), (3801.0, 3809.2, 3801.0, 3809.0),
+                            (3809.0, 3809.0, 3803.0, 3803.5)]], "XAU-Blocks-Live3-R")
+    order = placed(s)[0]
+    assert order.tp_r_multiple is None and order.tp is None and order.tp_distance is None
+    t = s.trades[0]
+    assert t.tp is None and t.exit_reason == "TRAIL" and t.exit_price == 3805.5  # 1.5R step -> SL +1R
+    legs = placed(session(CONFIRM + [[flat(3801.2)]], "Live3-E2-noTP"))
+    assert [o.tp_r_multiple for o in legs] == [None, None]
 
 
 # ------------------------------------------------------------------------------------------- live alerts
@@ -282,7 +296,7 @@ def test_live3_runner_alerts_sl_moves(tmp_path) -> None:
             self.seen.append((kind, en or ""))
 
     notifier = Collect()
-    runner = LiveSystemRunner(SYSTEM, preset="XAU-Blocks-Live3", symbol="XAUUSD.x",
+    runner = LiveSystemRunner(SYSTEM, preset="XAU-Blocks-Live3-E2", symbol="XAUUSD.x",
                               inputs=load_inputs(SYSTEM, {"blocks": grid_blocks()}), day=dt.date.fromisoformat(DAY),
                               started_at=pd.Timestamp(f"{DAY} 00:00", tz="UTC"), journal=journal, notifier=notifier,
                               replay=True, overrides={"risk_pct": 1.0})

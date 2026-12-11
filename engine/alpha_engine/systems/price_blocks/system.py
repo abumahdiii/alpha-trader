@@ -197,6 +197,8 @@ SCHEMA = ParamSchema([
     ParamSpec(name="trail_tp_extend", type="bool", default=True, label_fa="بالا بردن حد سود"),
     ParamSpec(name="trail_tp_from_r", type="float", default=1.0, min=0.05, max=100.0,
               label_fa="بالا بردن حد سود از (R)"),
+    ParamSpec(name="use_tp", type="bool", default=True, label_fa="حد سود دارد",
+              description_fa="خاموش = بدون حد سود؛ خروج فقط با حد ضرر (پله‌ای) یا باطل شدن سناریو"),
     ParamSpec(name="trail_tp_ahead_r", type="float", default=1.0, min=0.05, max=100.0,
               label_fa="حد سود جلوتر از آخرین پله (R)"),
     *ACCOUNT_PARAM_SPECS,
@@ -204,8 +206,10 @@ SCHEMA = ParamSchema([
 
 LIVE_PRESET_1 = "XAU-Blocks-Live1"
 LIVE_PRESET_2 = "XAU-Blocks-Live2"
-LIVE_PRESET_3 = "XAU-Blocks-Live3"
-LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3)
+# Live 3 presets (user 2026-12-11): R-step SL without a TP (the user only moves the SL) and the two-leg entry
+LIVE_PRESET_3R = "XAU-Blocks-Live3-R"
+LIVE_PRESET_3E2 = "XAU-Blocks-Live3-E2"
+LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2)
 
 _LIVE2: dict[str, Any] = {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
                           "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
@@ -246,12 +250,13 @@ VARIANTS: dict[str, dict[str, Any]] = {
     # v5 comparison set (backtest 2026-12-11)
     "Live2-R2": {**_LIVE3, "trail": False},
     "Live3-T": {**_LIVE3},
-    "Live3-T-noTP": {**_LIVE3, "rr": 50.0, "trail_tp_extend": False},
+    "Live3-T-noTP": {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
     "Live3-E2": {**_LIVE3, "entry_ladder": "edge2"},
+    "Live3-E2-noTP": {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
     "Live3-E3": {**_LIVE3, "entry_ladder": "edge_mid3"},
     "Live3-P": {**_LIVE3, "entry_ladder": "pyramid"},
-    # Live preset 3 = Live3-E2 until the user picks the winner of the comparison
-    LIVE_PRESET_3: {**_LIVE3, "entry_ladder": "edge2"},
+    LIVE_PRESET_3R: {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
+    LIVE_PRESET_3E2: {**_LIVE3, "entry_ladder": "edge2"},
 }
 
 VARIANT_TITLES_FA = {
@@ -276,9 +281,11 @@ VARIANT_TITLES_FA = {
     "Live3-T": "لایو ۲ + حجم ریسکی ۲٪ + حد ضرر و سود پله‌ای",
     "Live3-T-noTP": "لایو ۲ + حجم ریسکی ۲٪ + فقط حد ضرر پله‌ای (بدون حد سود)",
     "Live3-E2": "Live3-T + ورود دوپله‌ای (Market + Limit لبه)",
+    "Live3-E2-noTP": "ورود دوپله‌ای + فقط حد ضرر پله‌ای (بدون حد سود)",
     "Live3-E3": "Live3-T + ورود سه‌پله‌ای (Market + لبه + وسط بلوک)",
     "Live3-P": "Live3-T + افزودن هرمی در +1R",
-    LIVE_PRESET_3: "لایو ۲ + حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر و سود پله‌ای — لایو ۳",
+    LIVE_PRESET_3R: "حجم ریسکی ۲٪ + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ R",
+    LIVE_PRESET_3E2: "حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر و سود پله‌ای — لایو ۳ دوپله‌ای",
 }
 
 
@@ -724,6 +731,8 @@ class PriceBlocksSystem(TradingSystem):
                                  close, sl)
                 return None
         tp_distance, tp_r, tp_reason = _take_profit(state, balance, None, float(p["rr"]))
+        if not p["use_tp"]:
+            tp_distance = tp_r = None
         est_distance = (close - sl if buy else sl - close) if sl is not None else float(sl_distance or 0.0)
         legs = _legs(state)
         volume, size_meta = _size(state, balance, legs[0][0], est_distance)
@@ -871,7 +880,8 @@ class PriceBlocksSystem(TradingSystem):
         _, tp_r, tp_reason = _take_profit(state, state.last_balance, None, float(p["rr"]))
         return [PlaceOrder(
             order_id=order_id, kind="MARKET", side=event.side, volume=volume, sl=event.sl,
-            tp_r_multiple=tp_r if tp_r is not None else float(p["rr"]), tp_reason=tp_reason, tag=event.tag,
+            tp_r_multiple=(tp_r if tp_r is not None else float(p["rr"])) if p["use_tp"] else None, tp_reason=tp_reason,
+            tag=event.tag,
             ref=bs.block.block_id, trail=_trail(state),
             meta={**_meta(state, bs.block, "confirm"), **size_meta, "signal_id": bs.signal_id or event.order_id,
                   "leg": 2, "legs": 2, "leg_at": "pyramid"},
