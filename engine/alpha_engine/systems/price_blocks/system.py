@@ -256,7 +256,7 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "Live3-E3": {**_LIVE3, "entry_ladder": "edge_mid3"},
     "Live3-P": {**_LIVE3, "entry_ladder": "pyramid"},
     LIVE_PRESET_3R: {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
-    LIVE_PRESET_3E2: {**_LIVE3, "entry_ladder": "edge2"},
+    LIVE_PRESET_3E2: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
 }
 
 VARIANT_TITLES_FA = {
@@ -285,7 +285,7 @@ VARIANT_TITLES_FA = {
     "Live3-E3": "Live3-T + ورود سه‌پله‌ای (Market + لبه + وسط بلوک)",
     "Live3-P": "Live3-T + افزودن هرمی در +1R",
     LIVE_PRESET_3R: "حجم ریسکی ۲٪ + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ R",
-    LIVE_PRESET_3E2: "حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر و سود پله‌ای — لایو ۳ دوپله‌ای",
+    LIVE_PRESET_3E2: "حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ دوپله‌ای",
 }
 
 

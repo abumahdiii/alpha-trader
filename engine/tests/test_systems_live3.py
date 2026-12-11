@@ -265,7 +265,8 @@ def test_live3_presets_r_without_tp_and_two_legs() -> None:
     assert (r["sizing"], r["risk_pct"], r["entry_ladder"], r["trail"], r["use_tp"], r["max_open_risk_pct"]) == (
         "risk", 2.0, "single", True, False, 15.0)
     e2, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-E2")
-    assert (e2["entry_ladder"], e2["trail"], e2["use_tp"]) == ("edge2", True, True)
+    assert (e2["entry_ladder"], e2["trail"], e2["use_tp"]) == ("edge2", True, False)
+    assert e2 == SYSTEM.resolve_params("Live3-E2-noTP")[0]
     assert {"XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2"} <= set(SYSTEM.live_presets)
 
 
