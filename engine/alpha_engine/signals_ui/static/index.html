@@ -105,6 +105,9 @@
   table.grid.sig tr.sigrow.buy td:first-child { box-shadow: inset -3px 0 0 var(--buy); }
   table.grid.sig tr.sigrow.sell td:first-child { box-shadow: inset -3px 0 0 var(--sell); }
   table.grid.sig tr.need td { background: #fff7f6; }
+  table.grid.sig tr.move td { background: #fff8e6; }
+  .tag.move { background: #fde9bd; color: #8a5a00; }
+  .note-s { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
   .lvl { font-weight: bold; font-size: 13.5px; }
   .sub { display: block; font-size: 11px; color: var(--faint); font-weight: normal; }
   .note-i { display: block; font-size: 11.5px; color: var(--sell); white-space: normal; max-width: 260px; margin-top: 2px; }
@@ -334,7 +337,7 @@ const $ = (id) => document.getElementById(id);
 const S = { status: null, rows: [], events: [], lastSeq: 0, first: true, notify: false, audio: null, page: "dash",
             settings: null, modal: null };
 const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", closed: "بسته", eod: "پایان روز",
-                  cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل" };
+                  cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل", trail: "حد ضرر پله‌ای" };
 const TRACK = { taken: "وارد شدم (باز)", skipped: "استفاده نکردم", closed: "بسته شد", pending: "-" };
 const TZ_FA = { "Asia/Tehran": "تهران", "Europe/London": "لندن", "UTC": "UTC", "America/New_York": "نیویورک", local: "ساعت ویندوز" };
 const KINDS = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", stop: "توقف", start: "شروع",
@@ -447,8 +450,31 @@ async function loadRows() {
 function posFor(s) { const m = (S.status && S.status.market) || {}; return (m.positions || []).find((p) => p.order_id === s.order_id); }
 function needsAction(s) {
   // the user is in (taken) but the virtual trade is over -> close the real one
-  if (s.track_status === "taken" && ["tp", "sl", "closed", "eod", "invalidated"].includes(s.virtual_status)) return true;
+  if (s.track_status === "taken" && ["tp", "sl", "closed", "eod", "invalidated", "trail"].includes(s.virtual_status)) return true;
   const p = posFor(s); return !!(p && (p.action === "sl_hit" || p.action === "tp_hit"));
+}
+// R-step trail moved the virtual SL/TP and the user has not confirmed the new level yet ("انجام شد")
+function moveNeeded(s) {
+  if (s.virtual_status !== "open" || !s.moves || s.cur_sl == null || s.track_status === "skipped") return false;
+  const mySl = s.actual_sl != null ? s.actual_sl : s.sl;
+  if (mySl == null || Math.abs(mySl - s.cur_sl) > 0.001) return true;
+  const myTp = s.actual_tp != null ? s.actual_tp : s.tp;
+  return s.cur_tp != null && (myTp == null || Math.abs(myTp - s.cur_tp) > 0.001);
+}
+function moveText(s) {
+  const parts = [`SL را به <b class="ltr num">${fmt(s.cur_sl)}</b> ببرید`];
+  const myTp = s.actual_tp != null ? s.actual_tp : s.tp;
+  if (s.cur_tp != null && (myTp == null || Math.abs(myTp - s.cur_tp) > 0.001)) parts.push(`TP → <b class="ltr num">${fmt(s.cur_tp)}</b>`);
+  return parts.join(" · ") + (s.last_move_r ? ` <span class="faint">(رسید به ${esc(s.last_move_r)})</span>` : "");
+}
+// one short sentence: the latest state of the suggestion
+function statusLine(s, p) {
+  if (s.virtual_status === "pending") return s.kind === "MARKET" ? "ورود در کندل بعد" : "در انتظار رسیدن قیمت";
+  if (s.virtual_status !== "open") return "";
+  const entry = p ? p.entry_price : s.fill_price; const sl = p ? p.sl : (s.cur_sl != null ? s.cur_sl : s.sl);
+  if (!s.moves || entry == null || sl == null) return "حد ضرر اولیه";
+  const gain = ((s.side || "").toLowerCase() === "buy" ? 1 : -1) * (sl - entry);
+  return Math.abs(gain) < 0.01 ? "SL روی نقطه ورود (بدون ریسک)" : gain > 0 ? `SL در سود (+${fmt(gain)}$ قیمت)` : "SL جلو رفته";
 }
 function isActive(s) {
   if (s.track_status === "skipped" || s.track_status === "closed") return false;
@@ -470,11 +496,12 @@ function entryCell(s, p) {
 }
 function sigRow(s) {
   const side = (s.side || "").toLowerCase(); const p = posFor(s); const need = needsAction(s); const note = actionText(s);
+  const move = !need && moveNeeded(s); const line = statusLine(s, p);
   const d = (v) => v == null ? "" : `<span class="sub ltr">${fmt(Math.abs(v))} فاصله</span>`;
-  const status = need ? `<span class="tag act">اقدام لازم</span>` :
+  const status = need ? `<span class="tag act">اقدام: بستن</span>` : move ? `<span class="tag move">اقدام: SL</span>` :
     `<span class="tag ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span>`;
   const ids = `data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}"`;
-  return `<tr class="sigrow ${side}${need ? " need" : ""}" ${ids}>
+  return `<tr class="sigrow ${side}${need ? " need" : move ? " move" : ""}" ${ids}>
     <td>${when(s.placed_utc)}</td>
     <td><span class="side ${side} ltr">${esc(side.toUpperCase())}</span> <span class="faint ltr">${esc(s.kind === "MARKET" ? "Market" : s.kind)}</span></td>
     <td>${entryCell(s, p)}</td>
@@ -482,21 +509,25 @@ function sigRow(s) {
     <td><span class="lvl ltr num pos">${fmt(p ? p.tp : s.tp)}</span>${p ? d(p.to_tp) : ""}</td>
     <td class="ltr num">${fmt(p ? p.risk_usd : s.risk_usd_001)}$</td><td class="ltr num">${fmt(s.volume)}</td>
     <td>${p ? money(p.floating_usd) : `<span class="faint">-</span>`}</td>
-    <td>${status}${note ? `<span class="note-i">${esc(note)}</span>` : ""}</td>
+    <td>${status}${note ? `<span class="note-i">${esc(note)}</span>` : move ? `<span class="note-i">${moveText(s)}</span>` : line ? `<span class="note-s">${esc(line)}</span>` : ""}</td>
     <td>${s.track_status ? `<span class="tag taken">${esc(TRACK[s.track_status])}</span>` : `<span class="faint">ثبت‌نشده</span>`}</td>
-    <td><button class="sm ${need ? "primary" : ""}" data-act="report" ${ids}>ثبت گزارش</button>
+    <td>${move ? `<button class="sm primary" data-act="ack" ${ids} title="حد ضرر/سود را در MT5 جابه‌جا کردم">انجام شد</button>` : ""}<button class="sm ${need ? "primary" : ""}" data-act="report" ${ids}>ثبت گزارش</button>
         <button class="sm ghost" data-act="detail" ${ids}>جزئیات</button></td></tr>`;
 }
 function renderActive() {
-  const act = S.rows.filter(isActive); const need = act.filter(needsAction);
+  const act = S.rows.filter(isActive); const need = act.filter(needsAction); const moves = act.filter((s) => !needsAction(s) && moveNeeded(s));
   const st = S.status || {};
   act.sort((a, b) => (b.placed_utc || "").localeCompare(a.placed_utc || ""));  // newest suggestion first
   $("cards").innerHTML = act.length ? `<table class="grid sig"><tr><th>زمان (${esc(tzLabel())})</th><th>نوع</th><th>ورود</th><th>حد ضرر</th><th>حد سود</th><th>ریسک</th><th>حجم</th><th>شناور</th><th>وضعیت</th><th>گزارش من</th><th></th></tr>${act.map(sigRow).join("")}</table>` :
     `<div class="empty"><b>${st.running ? "سیگنال فعالی نیست" : "جلسه‌ای در حال اجرا نیست"}</b>${st.running ? "با بسته شدن کندل‌های ۱۵ دقیقه‌ای، پیشنهاد جدید اینجا نمایش داده می‌شود." : "نسخه و فایل بلوک را در تنظیمات انتخاب و با دکمه «شروع» بالای صفحه جلسه را آغاز کنید."}</div>`;
-  $("activeInfo").textContent = act.length ? `${act.length} فعال${need.length ? ` · ${need.length} نیاز به اقدام` : ""}` : "";
+  const nAct = need.length + moves.length;
+  $("activeInfo").textContent = act.length ? `${act.length} فعال${nAct ? ` · ${nAct} نیاز به اقدام` : ""}` : "";
   const bar = $("alertbar"); const badge = $("badgeAct");
-  if (need.length) { bar.className = "alertbar show bad"; bar.innerHTML = `<b>اقدام لازم:</b> ${need.length} پوزیشن باید بسته شود. جزئیات در ردیف‌های قرمز.`;
-    badge.textContent = need.length; badge.className = "badge show"; }
+  if (nAct) { const parts = [];
+    if (need.length) parts.push(`${need.length} پوزیشن باید بسته شود (ردیف قرمز)`);
+    if (moves.length) parts.push(`${moves.length} حد ضرر باید جابه‌جا شود (ردیف نارنجی، بعد «انجام شد»)`);
+    bar.className = "alertbar show" + (need.length ? " bad" : ""); bar.innerHTML = `<b>اقدام لازم:</b> ${parts.join(" · ")}`;
+    badge.textContent = nAct; badge.className = "badge show"; }
   else if (!st.running && st.ended_reason === "day_end" && st.mode === "live") { bar.className = "alertbar show";
     bar.innerHTML = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید."; badge.className = "badge"; }
   else if (st.daily_stop) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف پیشنهادها در این جلسه.</b> قانون توقف خودکار رسید. برای ادامه در ساعت دیگر، جلسه را متوقف و دوباره شروع کنید (شمارش از صفر)."; badge.className = "badge"; }
@@ -506,17 +537,17 @@ function renderActive() {
 // ------------------------------------------------------------------ tables
 function tradesTable(rows, full) {
   if (!rows.length) return `<div class="empty">${full === "mine" ? "در این روز معامله‌ای ثبت نکرده‌اید." : "پیشنهادی برای این روز ثبت نشده است."}</div>`;
-  const head = `<tr><th>زمان (${esc(tzLabel())})</th><th>شناسه</th><th>نوع</th><th>حجم</th><th>ورود</th><th>حد ضرر</th><th>حد سود</th><th>وضعیت</th><th>خروج</th><th>سود/زیان مجازی</th><th>من</th><th>سود/زیان واقعی</th>${full ? "<th>دلیل</th>" : ""}<th></th></tr>`;
+  const head = `<tr><th>زمان (${esc(tzLabel())})</th><th>نوع</th><th>حجم</th><th>ورود</th><th>حد ضرر</th><th>حد سود</th><th>وضعیت</th><th>خروج</th><th>سود/زیان مجازی</th><th>من</th><th>سود/زیان واقعی</th><th></th></tr>`;
   const body = rows.map((s) => {
     const side = (s.side || "").toLowerCase();
-    return `<tr><td>${when(s.placed_utc)}</td><td class="ltr faint">${esc(s.order_id)}</td>
+    return `<tr><td>${when(s.placed_utc)}</td>
       <td><span class="ltr ${side === "buy" ? "pos" : "neg"}">${esc((s.side || "").toLowerCase())}</span> <span class="faint">${esc(s.kind === "MARKET" ? "" : (s.kind || "").toLowerCase())}</span></td>
-      <td class="ltr num">${fmt(s.volume)}</td><td class="ltr num">${s.fill_price != null ? fmt(s.fill_price) : (s.kind === "MARKET" ? "≈ " + fmt(s.ref_price) : fmt(s.entry_price))}</td>
-      <td class="ltr num">${fmt(s.sl)}</td><td class="ltr num">${fmt(s.tp)}</td>
+      <td class="ltr num">${s.actual_volume != null ? fmt(s.actual_volume) : fmt(s.volume)}</td><td class="ltr num">${s.fill_price != null ? fmt(s.fill_price) : (s.kind === "MARKET" ? "≈ " + fmt(s.ref_price) : fmt(s.entry_price))}</td>
+      <td class="ltr num">${fmt(s.cur_sl != null ? s.cur_sl : s.sl)}</td><td class="ltr num">${fmt(s.cur_tp != null ? s.cur_tp : s.tp)}</td>
       <td><span class="st ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span></td>
-      <td class="ltr num">${s.exit_price != null ? fmt(s.exit_price) + " · " + hmZ(s.exit_utc) : "-"}</td>
+      <td class="ltr num">${s.exit_price != null ? fmt(s.exit_price) : "-"}</td>
       <td>${money(s.virtual_pnl)}</td><td>${s.track_status ? esc(TRACK[s.track_status]) : `<span class="faint">-</span>`}</td>
-      <td>${money(s.actual_pnl_usd)}</td>${full ? `<td class="msg">${esc(s.reason_fa || "")}</td>` : ""}
+      <td>${money(s.actual_pnl_usd)}</td>
       <td>${s.mode !== "replay" ? `<button class="sm ghost" data-act="report" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}">ثبت گزارش</button>` : ""}<button class="sm ghost" data-act="detail" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}">جزئیات</button></td></tr>`;
   }).join("");
   return `<table class="grid">${head}${body}</table>`;
@@ -596,21 +627,46 @@ function openReport(s) {
        ${opt("skipped", "از این سیگنال استفاده نکردم", "در «معاملات من» نمی‌آید؛ نتیجه مجازی فقط در آمار سیستم می‌ماند.")}</div>
      <div id="rFields" style="display:grid;gap:10px">
        ${numField("fEntry", "قیمت ورود واقعی", entry0)}
+       ${numField("fVol", "حجم واقعی (لات)", s.actual_volume != null ? s.actual_volume : s.volume)}
        <div id="rOpen" style="display:grid;gap:10px">${numField("fSl", "حد ضرر واقعی", s.actual_sl != null ? s.actual_sl : s.sl)}${numField("fTp", "حد سود واقعی", s.actual_tp != null ? s.actual_tp : s.tp)}</div>
        <div id="rClose" style="display:grid;gap:10px">${numField("fExit", "قیمت خروج", s.actual_exit != null ? s.actual_exit : (nowExit != null ? nowExit : ""))}
          ${numField("fPnl", "سود/زیان واقعی ($) — خالی = محاسبه خودکار از ورود و خروج", s.actual_pnl_usd)}</div>
        <div class="field"><label>یادداشت</label><input type="text" id="fNote" maxlength="500" value="${esc(s.note || "")}"></div></div>`,
     () => { const out = (document.querySelector("input[name=rOut]:checked") || {}).value;
       if (out === "skipped") return track(s, "skipped", { note: $("fNote").value });
-      if (out === "taken") return track(s, "taken", { actual_entry: val("fEntry"), actual_sl: val("fSl"), actual_tp: val("fTp"), note: $("fNote").value });
+      if (val("fVol") != null && !(val("fVol") > 0)) throw new Error("حجم واقعی باید بیشتر از صفر باشد.");
+      if (out === "taken") return track(s, "taken", { actual_entry: val("fEntry"), actual_volume: val("fVol"), actual_sl: val("fSl"), actual_tp: val("fTp"), note: $("fNote").value });
       if (val("fExit") == null && val("fPnl") == null) throw new Error("قیمت خروج یا سود/زیان را بنویسید.");
-      return track(s, "closed", { actual_entry: val("fEntry"), actual_sl: s.actual_sl != null ? s.actual_sl : s.sl, actual_tp: s.actual_tp != null ? s.actual_tp : s.tp,
+      return track(s, "closed", { actual_entry: val("fEntry"), actual_volume: val("fVol"), actual_sl: s.actual_sl != null ? s.actual_sl : s.sl, actual_tp: s.actual_tp != null ? s.actual_tp : s.tp,
                                   actual_exit: val("fExit"), actual_pnl_usd: val("fPnl"), note: $("fNote").value }); });
   const sync = () => { const out = (document.querySelector("input[name=rOut]:checked") || {}).value;
     $("rFields").querySelector("#fEntry").closest(".field").style.display = out === "skipped" ? "none" : "";
+    $("rFields").querySelector("#fVol").closest(".field").style.display = out === "skipped" ? "none" : "";
     $("rOpen").style.display = out === "taken" ? "" : "none"; $("rClose").style.display = out === "closed" ? "" : "none"; };
   for (const r of document.querySelectorAll("input[name=rOut]")) r.addEventListener("change", sync); sync();
 }
+// "انجام شد": the user moved the real SL/TP to the trail's level -> stored as the confirmed levels (state: in trade)
+async function ackMove(s) {
+  await track(s, s.track_status === "closed" ? "closed" : "taken", { actual_entry: s.actual_entry, actual_volume: s.actual_volume,
+    actual_sl: s.cur_sl, actual_tp: s.cur_tp != null ? s.cur_tp : s.actual_tp, actual_exit: s.actual_exit,
+    actual_pnl_usd: s.actual_pnl_usd, note: s.note || "" });
+}
+const EXIT_FA = { TP: "حد سود", SL: "حد ضرر", TRAIL: "حد ضرر جابه‌جاشده", INVALIDATED: "سناریو باطل", END_OF_DATA: "پایان روز", MANUAL: "خروج دستی" };
+// a short, useful line per history event (the full journal text stays as a tooltip)
+function evText(e, x) {
+  const side = (x.side || "").toUpperCase(); const kind = x.kind === "MARKET" ? "Market" : (x.kind || "");
+  switch (e.event) {
+    case "order": return `پیشنهاد ${side} ${kind}${e.price ? " در " + fmt(e.price) : ""} · SL ${fmt(e.sl)}${e.tp ? " · TP " + fmt(e.tp) : ""}`;
+    case "fill": return `ورود مجازی در ${fmt(e.price)}`;
+    case "modify": return `SL → ${fmt(e.sl)}${e.tp ? " · TP → " + fmt(e.tp) : ""}${e.reason ? " (" + e.reason + ")" : ""}`;
+    case "exit": return `خروج ${fmt(e.price)} · ${EXIT_FA[e.reason] || e.reason || ""} · ${e.net_pnl != null && e.net_pnl !== "" ? (Number(e.net_pnl) >= 0 ? "+" : "") + fmt(e.net_pnl) + "$" : ""}`;
+    case "cancel": return `لغو${e.reason ? ": " + (CANCEL_FA[e.reason] || e.reason) : ""}`;
+    case "expire": return "منقضی شد (پایان اعتبار بلوک)";
+    default: return e.message_fa || "";
+  }
+}
+const CANCEL_FA = { breakout: "شکست بلوک", trend_filter: "فیلتر روند", daily_loss_limit: "سقف ضرر روزانه", account_guard: "محافظ روزانه حساب",
+  risk_budget: "سقف ریسک باز", end_of_data: "پایان روز", first_leg_done: "پله اول بسته شد", system: "تصمیم سیستم" };
 const COLOR_FA = { red: "قرمز", blue: "آبی" };
 const EV_FA = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", expire: "انقضا" };
 const PARAM_FA = { entry_mode: "نوع ورود", confirm_distance: "فاصله کندل تایید ($)", sl_buffer: "حد ضرر پشت لبه بلوک ($)", rr: "حد سود (R)",
@@ -627,7 +683,8 @@ async function openDetail(s, mode) {
   const colours = b && b.importance && b.importance.length ? b.importance.map((c) => COLOR_FA[c] || c).join(" + ") : "بی‌رنگ";
   const where = b && b.found && ref != null ? (ref > b.upper ? `قیمت ${fmt(ref - b.upper)}$ بالای بلوک` : ref < b.lower ? `قیمت ${fmt(b.lower - ref)}$ زیر بلوک` : "قیمت داخل بلوک") : "";
   const params = Object.entries((ses.params) || {}).map(([k, v]) => kv(PARAM_FA[k] || k, `<span class="ltr">${esc(typeof v === "boolean" ? (v ? "بله" : "خیر") : v)}</span>`)).join("");
-  const evs = (d.events || []).map((e) => `<tr><td class="ltr num" title="${hmUtc(e.time_utc)} UTC">${dhmZ(e.time_utc)}</td><td>${esc(EV_FA[e.event] || e.event)}</td><td class="msg">${esc(e.message_fa || "")}</td></tr>`).join("");
+  const evs = (d.events || []).slice().sort((a, b) => (b.time_utc || "").localeCompare(a.time_utc || "") || (b.logged_utc || "").localeCompare(a.logged_utc || ""))
+    .map((e) => `<tr title="${esc(e.message_fa || "")}"><td class="ltr num" title="${hmUtc(e.time_utc)} UTC">${dhmZ(e.time_utc)}</td><td>${esc(EV_FA[e.event] || e.event)}</td><td class="msg">${esc(evText(e, x))}</td></tr>`).join("");
   const html = `
     <div class="dsec"><h4>سطوح پیشنهاد</h4><div class="kv">
       ${kv("نوع", `<span class="side ${side} ltr">${esc(side.toUpperCase())}</span> <span class="ltr">${esc(x.kind === "MARKET" ? "Market" : x.kind)}</span>`)}
@@ -636,7 +693,9 @@ async function openDetail(s, mode) {
       ${kv("Bid / Ask لحظه سیگنال", `<span class="ltr num">${fmt(x.market_bid)} / ${fmt(x.market_ask)}</span>`)}
       ${kv("حد ضرر", `<b class="ltr num neg">${fmt(x.sl)}</b>`)}${kv("حد سود", `<b class="ltr num pos">${fmt(x.tp)}</b>`)}
       ${kv("ریسک / سود هدف (۰٫۰۱ لات)", `<span class="ltr num">${fmt(x.risk_usd_001)}$ / ${fmt(x.reward_usd_001)}$</span>`)}
-      ${kv("حجم", `<span class="ltr num">${fmt(x.volume)}</span>`)}
+      ${kv("حجم پیشنهادی", `<span class="ltr num">${fmt(x.volume)}</span>`)}
+      ${x.cur_sl != null ? kv("حد ضرر / سود فعلی (پله‌ای)", `<b class="ltr num">${fmt(x.cur_sl)} / ${fmt(x.cur_tp)}</b> <span class="faint">${x.moves} جابه‌جایی</span>`) : ""}
+      ${kv("شناسه", `<span class="ltr faint">${esc(x.order_id)}</span>`)}
       ${kv("اعتبار تا", `<span class="ltr num">${dhmZ(x.expires_utc)}</span>`)}
       ${x.tp_note ? kv("توضیح حد سود", esc(x.tp_note)) : ""}</div></div>
     <div class="dsec"><h4>علت سیگنال</h4>
@@ -652,10 +711,11 @@ async function openDetail(s, mode) {
       ${kv("سود/زیان مجازی", money(x.virtual_pnl))}${r != null ? kv("R", `<span class="ltr num">${r.toFixed(2)}</span>`) : ""}
       ${kv("گزارش من", x.track_status ? esc(TRACK[x.track_status]) : "ثبت‌نشده")}
       ${x.actual_entry != null ? kv("ورود / خروج واقعی", `<span class="ltr num">${fmt(x.actual_entry)} → ${fmt(x.actual_exit)}</span>`) : ""}
+      ${x.actual_volume != null ? kv("حجم واقعی", `<span class="ltr num">${fmt(x.actual_volume)}</span>`) : ""}
       ${kv("سود/زیان واقعی", money(x.actual_pnl_usd))}${x.note ? kv("یادداشت", esc(x.note)) : ""}</div></div>
     <div class="dsec"><h4>قواعد نسخه — ${esc(ses.preset || x.preset || "")}</h4>
       ${ses.preset_title_fa ? `<div class="muted" style="font-size:12.5px;margin-bottom:6px">${esc(ses.preset_title_fa)}</div>` : ""}<div class="kv">${params}</div></div>
-    <div class="dsec"><h4>تاریخچه این سیگنال</h4>${evs ? `<table class="grid"><tr><th style="width:110px">زمان</th><th style="width:80px">رویداد</th><th>پیام</th></tr>${evs}</table>` : `<div class="faint">رویدادی نیست.</div>`}</div>`;
+    <div class="dsec"><h4>تاریخچه این سیگنال <span class="faint" style="font-weight:normal">(جدیدترین بالا)</span></h4>${evs ? `<table class="grid"><tr><th style="width:110px">زمان</th><th style="width:80px">رویداد</th><th>پیام</th></tr>${evs}</table>` : `<div class="faint">رویدادی نیست.</div>`}</div>`;
   const canReport = (x.mode || mode) !== "replay";
   openModal(`جزئیات سیگنال — ${side.toUpperCase()} ${hmZ(x.placed_utc)}`, html,
             canReport ? () => { closeModal(); openReport(s); return "keep"; } : null,
@@ -667,6 +727,7 @@ document.addEventListener("click", (ev) => {
   const s = findRow(el.dataset.id, el.dataset.sid); if (!s) return;
   const act = b ? b.dataset.act : "detail";
   if (act === "report") openReport(s);
+  else if (act === "ack") ackMove(s).catch((e) => toast(e.message, "err"));
   else if (act === "detail") openDetail(s, S.page === "trades" ? $("trMode").value : null);
 });
 

@@ -857,7 +857,9 @@ class LiveSystemRunner:
             title = f"{self._prefix}جابه‌جایی SL/TP {side} {self.symbol} — رسید به {event.reached_r:g}R"
             body = (f"قیمت به {_fmt_price(event.level, self.digits)} رسید ({event.time:%H:%M} UTC).\n" + "\n".join(parts)
                     + f"\n{event.tag} بلوک {event.ref} | سفارش {event.order_id}")
-            short = (f"{self._prefix}{side} {self.symbol}: {event.reached_r:g}R",
+            pos = next((x for x in self.session.position_views() if x.position_id == event.position_id), None)
+            entry = f" ورود {_fmt_price(pos.entry_price, self.digits)}" if pos is not None else ""
+            short = (f"{self._prefix}{side} {self.symbol}{entry}: {event.reached_r:g}R",
                      " / ".join(x for x in (f"SL → {_fmt_price(event.sl, self.digits)}"
                                             if event.sl != event.prev_sl else "",
                                             f"TP → {_fmt_price(event.tp, self.digits)}"
