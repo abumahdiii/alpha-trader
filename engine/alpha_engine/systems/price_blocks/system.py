@@ -1104,7 +1104,8 @@ class PriceBlocksSystem(TradingSystem):
                 # stop-loss: the deeper leg is the second, deeper entry (user 2026-12-11) -- and pending mode: its SL
                 # lies beyond the far-edge leg, so price passed that limit (an M1 bar can hold both; exits are
                 # processed before fills, which would otherwise drop the far leg's loss)
-                keeps_deeper = (state.params.get("entry_ladder") == "step2"
+                # (same for the edge2/edge_mid3 ladders: their limits sit between the entry and the structural SL)
+                keeps_deeper = (state.params.get("entry_ladder") in ("step2", "edge2", "edge_mid3")
                                 or state.params.get("entry_mode") == "pending")
                 if not (keeps_deeper and event.reason == EXIT_SL):
                     out = [CancelOrder(oid, CANCEL_FIRST_LEG) for oid in bs.ladder_orders]

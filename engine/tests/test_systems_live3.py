@@ -440,3 +440,12 @@ def test_step2_leg_two_is_withdrawn_when_leg_one_trailed_out() -> None:
                 "XAU-Blocks-Live3-S2")
     assert [t.exit_reason for t in s.trades] == ["TRAIL"]
     assert [(e.reason) for e in s.events if isinstance(e, Cancelled)] == ["first_leg_done"]
+
+
+def test_edge2_leg_two_kept_when_one_m1_bar_runs_through_edge_and_stop() -> None:
+    # market buy 3801 (SL 3796.50); ONE M1 bar runs through the edge limit 3800 AND the stop: exits are processed
+    # before fills, but price passed the limit first -> leg 2 still fills and is stopped in that bar (2026-12-11 fix)
+    s = session(CONFIRM + [[(3801.0, 3801.2, 3800.9, 3801.0), (3801.0, 3801.0, 3796.0, 3796.2)]], "Live3-E2")
+    assert sorted((t.entry_price, t.exit_reason) for t in s.trades) == [(3800.0, "SL"), (3801.0, "SL")]
+    assert not [e for e in s.events if isinstance(e, Cancelled) and e.reason == "first_leg_done"]
+    assert s.state.day_losses == 1
