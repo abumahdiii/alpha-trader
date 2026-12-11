@@ -225,8 +225,8 @@ def test_daily_stop_alert_once(tmp_path) -> None:
     runner = make_runner(tmp_path, notifier=rec, preset="V2-E", system=GUARD)
     run_replay(runner, ReplayFeed(frames, Timeframe.M15, DAY_DATE))
     stops = [c for c in rec.calls if c[0] == "stop"]
-    assert len(stops) == 1 and stops[0][1] == "[بازپخش] توقف معاملات امروز"
-    assert "سقف تعداد ضرر روزانه" in stops[0][2]
+    assert len(stops) == 1 and stops[0][1] == "[بازپخش] توقف پیشنهادها در این جلسه"
+    assert "سقف تعداد ضرر" in stops[0][2] and "در این جلسه پیشنهاد جدیدی داده نمی‌شود" in stops[0][2]
     # after the stop no new suggestion was issued
     halt_alert_index = next(i for i, c in enumerate(rec.calls) if c[0] == "stop")
     assert not [c for c in rec.calls[halt_alert_index:] if c[0] == "order"]

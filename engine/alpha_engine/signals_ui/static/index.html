@@ -281,6 +281,16 @@
                 <div class="field"><label>سقف ریسک همه پوزیشن‌های باز (درصد موجودی)</label><input type="number" id="riskPct" min="0" max="100" step="0.5">
                   <span class="hint" id="riskHint"></span></div>
               </div>
+              <h4 style="margin:18px 0 4px;font-size:13.5px">توقف خودکار جلسه</h4>
+              <span class="hint muted" style="font-size:12px">با رسیدن به هر قانون فعال، پیشنهادهای در انتظار لغو و در همان جلسه پیشنهاد جدیدی داده نمی‌شود. با شروع دوباره جلسه (مثلا عصر) شمارش از صفر است. درصدها از موجودی حساب در شروع جلسه حساب می‌شوند.</span>
+              <div class="form-grid" style="margin-top:10px">
+                <div class="field"><label><input type="checkbox" id="stConsecOn"> ضرر پشت‌سرهم (تعداد)</label><input type="number" id="stConsec" min="1" max="100" step="1"></div>
+                <div class="field"><label><input type="checkbox" id="stLossesOn"> تعداد کل ضرر در جلسه</label><input type="number" id="stLosses" min="1" max="100" step="1"></div>
+                <div class="field"><label><input type="checkbox" id="stLossPctOn"> حد ضرر جلسه (درصد موجودی)</label><input type="number" id="stLossPct" min="0.1" max="100" step="0.5">
+                  <span class="hint" id="stLossHint"></span></div>
+                <div class="field"><label><input type="checkbox" id="stProfitPctOn"> حد سود جلسه (درصد موجودی)</label><input type="number" id="stProfitPct" min="0.1" max="1000" step="0.5">
+                  <span class="hint" id="stProfitHint"></span></div>
+              </div>
               <div class="row" style="margin-top:14px"><button id="saveSettings">ذخیره</button>
                 <span class="hint">تغییر از جلسه بعد اعمال می‌شود (توقف و شروع دوباره).</span></div>
             </div>
@@ -388,7 +398,7 @@ function renderStatus(st) {
   if (st.symbol) c.push(`<span class="chip ltr">${esc(st.symbol)}</span>`);
   c.push(`<span class="chip" title="از تنظیمات قابل تغییر است">ساعت: ${esc(tzLabel())}</span>`);
   if (st.preset) c.push(`<span class="chip" title="${esc(st.preset_title_fa || "")}">${esc(st.preset)}</span>`);
-  if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">توقف معاملات امروز</span>`);
+  if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">توقف پیشنهادها در این جلسه</span>`);
   if (st.last_error) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(st.last_error)}">خطا</span>`);
   $("chips").innerHTML = c.join("");
   $("checkBtn").disabled = !(st.running && st.mode === "live");
@@ -487,7 +497,7 @@ function renderActive() {
     badge.textContent = need.length; badge.className = "badge show"; }
   else if (!st.running && st.ended_reason === "day_end" && st.mode === "live") { bar.className = "alertbar show";
     bar.innerHTML = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید."; badge.className = "badge"; }
-  else if (st.daily_stop) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف معاملات امروز.</b> تا پایان روز UTC پیشنهاد جدیدی داده نمی‌شود."; badge.className = "badge"; }
+  else if (st.daily_stop) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف پیشنهادها در این جلسه.</b> قانون توقف خودکار رسید. برای ادامه در ساعت دیگر، جلسه را متوقف و دوباره شروع کنید (شمارش از صفر)."; badge.className = "badge"; }
   else { bar.className = "alertbar"; badge.className = "badge"; }
 }
 
@@ -687,9 +697,24 @@ $("preset").addEventListener("change", presetHint);
 function riskHint() { const b = Number($("balance").value), p = Number($("riskPct").value);
   $("riskHint").textContent = b > 0 && p > 0 ? `حداکثر ${(b * p / 100).toFixed(2)} دلار ریسک هم‌زمان؛ سفارش اضافه پیشنهاد نمی‌شود.` : "۰ = بدون سقف"; }
 $("balance").addEventListener("input", riskHint); $("riskPct").addEventListener("input", riskHint);
+const STOP_FIELDS = [["stConsecOn", "stop_consec_enabled", "stConsec", "stop_consec_count"],
+  ["stLossesOn", "stop_losses_enabled", "stLosses", "stop_losses_count"],
+  ["stLossPctOn", "stop_loss_pct_enabled", "stLossPct", "stop_loss_pct"],
+  ["stProfitPctOn", "stop_profit_pct_enabled", "stProfitPct", "stop_profit_pct"]];
+function stopHint() {
+  for (const [on, , val] of STOP_FIELDS) $(val).disabled = !$(on).checked;
+  const b = Number($("balance").value);
+  const h = (on, val, sign) => !$(on).checked ? "خاموش" : (b > 0 && Number($(val).value) > 0 ? `${sign}${(b * Number($(val).value) / 100).toFixed(2)} دلار با موجودی فعلی` : "");
+  $("stLossHint").textContent = h("stLossPctOn", "stLossPct", "−"); $("stProfitHint").textContent = h("stProfitPctOn", "stProfitPct", "+");
+}
+for (const [on, , val] of STOP_FIELDS) { $(on).addEventListener("change", stopHint); $(val).addEventListener("input", stopHint); }
+$("balance").addEventListener("input", stopHint);
 async function loadSettings() {
   try { S.settings = await api("/api/settings"); } catch (e) { S.settings = { initial_balance: 1000, max_open_risk_pct: 10 }; }
   $("balance").value = S.settings.initial_balance; $("riskPct").value = S.settings.max_open_risk_pct; riskHint();
+  for (const [on, onKey, val, valKey] of STOP_FIELDS) { if (S.settings[onKey] != null) $(on).checked = !!S.settings[onKey];
+    if (S.settings[valKey] != null) $(val).value = S.settings[valKey]; }
+  stopHint();
   $("displayTz").value = S.settings.display_tz || "Asia/Tehran"; tzHint();
 }
 function tzHint() { $("tzHint").textContent = "اکنون: " + hmZ(new Date().toISOString()) + " · UTC " + hmUtc(new Date().toISOString()); }
@@ -701,7 +726,8 @@ $("displayTz").addEventListener("change", async () => {
   catch (e) { toast(e.message, "err"); }
 });
 function settingsBody() { return { preset: $("preset").value || null, blocks_file: $("blocksFile").value || null,
-  initial_balance: Number($("balance").value), max_open_risk_pct: Number($("riskPct").value), display_tz: $("displayTz").value }; }
+  initial_balance: Number($("balance").value), max_open_risk_pct: Number($("riskPct").value), display_tz: $("displayTz").value,
+  ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])) }; }
 async function saveAll() {
   try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }
 }
@@ -730,7 +756,8 @@ async function startSession() {
   if (!body.blocks_file) { toast("اول در تنظیمات فایل بلوک را بارگذاری یا انتخاب کنید.", "err"); showPage("settings"); return; }
   if (body.mode === "replay") { body.replay_date = $("replayDate").value; body.from = $("replayFrom").value || "00:00";
     if (!body.replay_date) { toast("روز بازپخش را در تنظیمات انتخاب کنید.", "err"); showPage("settings"); return; } }
-  post("/api/settings", settingsBody()).catch(() => {});
+  try { S.settings = await post("/api/settings", settingsBody()); }  // the session reads its stop rules from the saved settings
+  catch (e) { toast("تنظیمات ذخیره نشد:\n" + e.message, "err"); showPage("settings"); return; }
   renderStatus(await post("/api/session/start", body)); S.events = [];
   toast(`جلسه شروع شد — ${body.preset} · ${body.blocks_file}`, "ok"); showPage("dash");
 }

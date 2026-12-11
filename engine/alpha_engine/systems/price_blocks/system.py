@@ -121,8 +121,10 @@ SCHEMA = ParamSchema([
     ParamSpec(name="structural_tp_offset", type="float", default=0.5, min=0.0, max=1000.0,
               label_fa="فاصله حد سود ساختاری قبل از بلوک بعدی (دلار)"),
     ParamSpec(name="daily_loss_limit", type="bool", default=False, label_fa="سقف ضرر روزانه (نسخه E)"),
-    ParamSpec(name="max_consecutive_losses", type="int", default=2, min=1, max=100, label_fa="ضرر پشت‌سرهم مجاز"),
-    ParamSpec(name="max_daily_losses", type="int", default=3, min=1, max=100, label_fa="ضرر مجاز در روز"),
+    ParamSpec(name="max_consecutive_losses", type="int", default=2, min=0, max=100, label_fa="ضرر پشت‌سرهم مجاز",
+              description_fa="۰ = این قانون خاموش"),
+    ParamSpec(name="max_daily_losses", type="int", default=3, min=0, max=100, label_fa="ضرر مجاز در روز",
+              description_fa="۰ = این قانون خاموش"),
     ParamSpec(name="sanity_tolerance", type="float", default=50.0, min=0.0, max=1e6,
               label_fa="تحمل چک سلامت قیمت (دلار)"),
     # --- v2: confirmation entries (entry_mode = confirm)
@@ -374,9 +376,12 @@ class PriceBlocksSystem(TradingSystem):
                        "سفارش‌های در انتظار (|ورود − حد ضرر| × اندازه قرارداد × لات) از آن بیشتر نمی‌شود؛ سفارش اضافی رد "
                        "می‌شود (risk_budget). ورود Market با close کندل تایید تخمین زده می‌شود.")
         if params["daily_loss_limit"]:
-            out.append(f"نسخه E: بعد از {int(params['max_consecutive_losses'])} ضرر پشت‌سرهم یا "
-                       f"{int(params['max_daily_losses'])} ضرر در یک روز UTC (بر اساس زمان خروج)، سفارش‌های در انتظار "
-                       "لغو و تا پایان روز ورود جدیدی گذاشته نمی‌شود. شمارنده‌ها هر روز صفر می‌شوند.")
+            rules = [f"{int(params[k])} {label}" for k, label in
+                     (("max_consecutive_losses", "ضرر پشت‌سرهم"), ("max_daily_losses", "ضرر در یک روز UTC"))
+                     if int(params[k]) > 0]
+            if rules:
+                out.append(f"نسخه E: بعد از {' یا '.join(rules)} (بر اساس زمان خروج)، سفارش‌های در انتظار "
+                           "لغو و تا پایان روز ورود جدیدی گذاشته نمی‌شود. شمارنده‌ها هر روز صفر می‌شوند.")
         return out
 
     def state_notes(self, state: PriceBlocksState) -> dict[str, Any]:
@@ -678,8 +683,9 @@ class PriceBlocksSystem(TradingSystem):
             state.day_consecutive_losses = 0
         if not p["daily_loss_limit"] or day in state.halted_days:
             return []
-        if (state.day_consecutive_losses >= int(p["max_consecutive_losses"])
-                or state.day_losses >= int(p["max_daily_losses"])):
+        max_consec, max_losses = int(p["max_consecutive_losses"]), int(p["max_daily_losses"])  # 0 = rule off
+        if ((max_consec > 0 and state.day_consecutive_losses >= max_consec)
+                or (max_losses > 0 and state.day_losses >= max_losses)):
             state.halted_days.append(day)
             cancels: list[Action] = [CancelOrder(bs.pending_order, CANCEL_DAILY_LOSS)
                                      for bs in state.blocks if bs.pending_order is not None]

@@ -68,6 +68,15 @@ class SettingsRequest(BaseModel):
     display_tz: str | None = None
     initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
     max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    # session auto-stop rules (validated in store.write_ui_settings)
+    stop_consec_enabled: bool | None = None
+    stop_consec_count: float | None = None
+    stop_losses_enabled: bool | None = None
+    stop_losses_count: float | None = None
+    stop_loss_pct_enabled: bool | None = None
+    stop_loss_pct: float | None = None
+    stop_profit_pct_enabled: bool | None = None
+    stop_profit_pct: float | None = None
 
 
 class TrackRequest(BaseModel):
@@ -268,6 +277,7 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             saved = store.read_ui_settings(data_dir, system.name)
             overrides = {k: (getattr(req, k) if getattr(req, k) is not None else saved.get(k))
                          for k in ("initial_balance", "max_open_risk_pct")}
+            overrides.update(store.session_stop_params(saved))  # the settings page's session auto-stop rules
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
                              replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides)
         except StartRefused as exc:

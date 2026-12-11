@@ -8,7 +8,7 @@ UTC day at a time, and turns what the session does into Persian suggestions for 
   block, expiry and the system's reason;
 * ``Cancelled`` / ``Expired`` -> the suggestion is withdrawn; ``Exited`` -> virtual close with its net P&L;
   ``Filled`` -> journal + console only (the virtual entry the backtest would have made);
-* a daily stop (core account guard or the system's own daily-loss cap) -> "توقف معاملات امروز".
+* a session stop (core account guard or the system's own loss-count cap) -> "توقف پیشنهادها در این جلسه"; a new session counts from zero.
 
 Only the system's :attr:`~alpha_engine.systems.base.TradingSystem.live_presets` may run live, and the system's
 ``live_readiness`` hook must accept the inputs (price blocks: at least one block valid today).
@@ -109,7 +109,10 @@ CANCEL_REASONS_FA = {
 EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)",
                    EXIT_INVALIDATED: "سناریو باطل شد"}
 # Params the user may change for a live session (settings page); everything else is the preset.
-LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct")
+LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct",
+                    # session auto-stop rules of the settings page (user 2026-12-11); 0 = rule off
+                    "daily_loss_limit", "max_consecutive_losses", "max_daily_losses",
+                    "daily_loss_stop_pct", "daily_profit_stop_pct")
 
 
 class LiveRefused(ValueError):
@@ -865,18 +868,34 @@ class LiveSystemRunner:
             if day in self._stops_seen:
                 continue
             self._stops_seen.add(day)
-            why = {"loss": "حد ضرر روزانه حساب", "profit": "حد سود روزانه حساب",
-                   "daily_loss_limit": "سقف تعداد ضرر روزانه"}.get(reason, reason)
-            body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز UTC ({day}) پیشنهاد جدیدی داده "
-                    "نمی‌شود. پوزیشن‌های باز را خودتان مدیریت کنید.")
-            alert = Alert("stop", f"{self._prefix}توقف معاملات امروز", body, phase,
-                          toast=(f"{self._prefix}توقف معاملات امروز", "تا پایان روز سیگنالی داده نمی‌شود"),
-                          en=f"DAILY STOP {day} ({reason}): no new suggestions until 24:00 UTC")
+            why = self._stop_reason_fa(reason)
+            # the stop belongs to THIS session only (start_mode "now"): a new session counts from zero
+            body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و در این جلسه پیشنهاد جدیدی داده نمی‌شود. "
+                    "برای ادامه در ساعت دیگر، جلسه را متوقف و دوباره شروع کنید (شمارش از صفر). "
+                    "پوزیشن‌های باز را خودتان مدیریت کنید.")
+            alert = Alert("stop", f"{self._prefix}توقف پیشنهادها در این جلسه", body, phase,
+                          toast=(f"{self._prefix}توقف پیشنهادها در این جلسه", "برای ادامه، جلسه جدید شروع کنید"),
+                          en=f"SESSION STOP {day} ({reason}): no new suggestions in this session")
             self._emit_alert(alert, journal_row={"event": "daily_stop", "time_utc": iso_z(self.until or self.day_start),
                                                  "reason": reason}, notify=phase != "warmup")
             if phase != "warmup":
                 out.append(alert)
         return out
+
+    def _stop_reason_fa(self, reason: str) -> str:
+        p = self.params
+        if reason == "loss":
+            return f"حد ضرر جلسه ({float(p.get('daily_loss_stop_pct', 0)):g}٪ موجودی)"
+        if reason == "profit":
+            return f"حد سود جلسه ({float(p.get('daily_profit_stop_pct', 0)):g}٪ موجودی)"
+        if reason == "daily_loss_limit":
+            parts = []
+            if int(p.get("max_consecutive_losses", 0) or 0) > 0:
+                parts.append(f"{int(p['max_consecutive_losses'])} ضرر پشت‌سرهم")
+            if int(p.get("max_daily_losses", 0) or 0) > 0:
+                parts.append(f"{int(p['max_daily_losses'])} ضرر در جلسه")
+            return "سقف تعداد ضرر" + (f" ({' یا '.join(parts)})" if parts else "")
+        return reason
 
     def _emit_alert(self, alert: Alert, *, journal_row: Mapping[str, Any], notify: bool | None = None) -> None:
         do_notify = (alert.phase != "warmup") if notify is None else notify
