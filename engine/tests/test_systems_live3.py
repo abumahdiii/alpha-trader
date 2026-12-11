@@ -326,7 +326,7 @@ def test_near_edge_moves_the_edge_leg_deeper() -> None:
     assert leg2("Live3-E2-g1.5f") == 3799.0  # far edge
     s = session(CONFIRM + [[flat(3801.2)]], "Live3-E2-g1.5f")
     assert s.state.skipped["ladder_moved_deeper"] == 1
-    assert SYSTEM.version == 6 and "XAU-Blocks-Live3-E2" in SYSTEM.live_presets
+    assert SYSTEM.version == 7 and "XAU-Blocks-Live3-E2" in SYSTEM.live_presets
     p, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-E2")
     assert p["ladder_min_gap"] == 0.0  # the live preset keeps the backtested behaviour
 
@@ -389,3 +389,54 @@ def test_continue_needs_run_from() -> None:
         LiveSystemRunner(SYSTEM, preset="XAU-Blocks-Live3-E2", symbol="XAUUSD.x", inputs={}, day=dt.date(2026, 12, 1),
                          started_at=pd.Timestamp("2026-12-01 10:00", tz="UTC"), journal=None, notifier=None,
                          start_mode="continue")
+
+
+# ------------------------------------------- v7: fixed-step ladder (leg 2 $3 deeper, its SL $3 further)
+
+def test_step2_prices_stops_and_volumes() -> None:
+    # confirm close 3801.00, block 3800/3799 -> leg 1 market, SL 3796.50 (d 4.50); leg 2 limit 3798.00, SL 3793.50
+    # risk 2 % of 2500 = 50: v1 x (4.50 + 2 x 4.50) x 100 = 50 -> 0.037 -> 0.03, leg 2 = 0.06
+    legs = placed(session(CONFIRM + [[flat(3801.2)]], "XAU-Blocks-Live3-S2", {"initial_balance": 2500.0}))
+    by_leg = {o.meta.get("leg", 1): o for o in legs}
+    assert (by_leg[1].kind, by_leg[1].sl, by_leg[1].volume) == ("MARKET", 3796.5, 0.03)
+    assert (by_leg[2].kind, by_leg[2].price, by_leg[2].sl, by_leg[2].volume) == ("LIMIT", 3798.0, 3793.5, 0.06)
+    assert by_leg[1].trail_group == by_leg[2].trail_group == by_leg[1].order_id
+    assert by_leg[1].tp_r_multiple is None and by_leg[2].tp_r_multiple is None  # no TP
+    # small balance: leg 1 at the minimum lot with a warning, leg 2 = 2 x
+    small = {o.meta.get("leg", 1): o for o in placed(session(CONFIRM + [[flat(3801.2)]], "XAU-Blocks-Live3-S2"))}
+    assert (small[1].volume, small[2].volume) == (0.01, 0.02)
+
+
+def test_step2_settings_change_distance_stop_and_ratio() -> None:
+    legs = placed(session(CONFIRM + [[flat(3801.2)]], "XAU-Blocks-Live3-S2",
+                          {"initial_balance": 2500.0, "ladder_step": 2.0, "ladder_sl_step": 1.0, "ladder_ratio": 1.0}))
+    leg2 = next(o for o in legs if o.meta.get("leg") == 2)
+    assert (leg2.price, leg2.sl) == (3799.0, 3795.5)
+
+
+def test_step2_trails_both_legs_from_the_average_entry() -> None:
+    # leg 1 fills 3801.00 (0.01), leg 2 3798.00 (0.02): average 3799.00, average SL 3794.50 -> R 4.50;
+    # a high of 3801.50 (0.55R) moves BOTH stops to 3799.00
+    s = session(CONFIRM + [[(3801.0, 3801.0, 3797.9, 3798.0), (3798.0, 3801.5, 3798.0, 3801.4)]],
+                "XAU-Blocks-Live3-S2")
+    mods = [e for e in s.events if isinstance(e, Modified)]
+    assert {(e.sl, e.reached_r) for e in mods} == {(3799.0, 0.5)} and len(mods) == 2
+    assert sorted(t.sl for t in s.trades) == [3799.0, 3799.0]
+
+
+def test_step2_leg_two_stays_after_leg_one_is_stopped() -> None:
+    # step 5: leg 2 at 3796.00 is below leg 1's SL 3796.50; leg 1 stopped, the block breaks down, leg 2 still fills
+    s = session(CONFIRM + [[(3801.0, 3801.0, 3796.4, 3796.4)], [(3796.4, 3796.4, 3795.9, 3796.0)]],
+                "XAU-Blocks-Live3-S2", {"ladder_step": 5.0})
+    assert not [e for e in s.events if isinstance(e, Cancelled)]
+    legs = sorted((t.meta.get("leg", 1), t.entry_price, t.exit_reason) for t in s.trades)
+    assert legs[0] == (1, 3801.0, "SL") and legs[1][:2] == (2, 3796.0)
+    assert s.state.day_losses == 1  # one signal, counted when its last leg closed
+
+
+def test_step2_leg_two_is_withdrawn_when_leg_one_trailed_out() -> None:
+    # leg 1 trails to its entry and is stopped there (TRAIL): the signal played out, leg 2 is cancelled
+    s = session(CONFIRM + [[(3801.0, 3803.5, 3801.0, 3803.4), (3803.4, 3803.4, 3800.9, 3801.0)]],
+                "XAU-Blocks-Live3-S2")
+    assert [t.exit_reason for t in s.trades] == ["TRAIL"]
+    assert [(e.reason) for e in s.events if isinstance(e, Cancelled)] == ["first_leg_done"]

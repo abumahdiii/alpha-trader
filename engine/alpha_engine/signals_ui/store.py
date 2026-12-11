@@ -57,6 +57,8 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "max_open_risk_pct": 10.0, "display_tz": "Asia/Tehran",
                                         # risk per signal for presets with risk-based volume (Live 3, 2026-12-11)
                                         "risk_pct": 2.0,
+                                        # fixed-step ladder (Live3-S2, 2026-12-11): leg 2 distance, its SL offset, ratio
+                                        "ladder_step": 3.0, "ladder_sl_step": 3.0, "ladder_ratio": 2.0,
                                         # session auto-stop (user 2026-12-11): each rule on/off + its number
                                         "stop_consec_enabled": True, "stop_consec_count": 2,
                                         "stop_losses_enabled": True, "stop_losses_count": 3,
@@ -152,7 +154,7 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
 
     current = read_ui_settings(data_dir, system)
     errors: list[str] = []
-    for key in ("initial_balance", "max_open_risk_pct", "risk_pct"):
+    for key in ("initial_balance", "max_open_risk_pct", "risk_pct", "ladder_step", "ladder_sl_step", "ladder_ratio"):
         if key in values and values[key] is not None:
             num = _num(values[key])
             if num is None:
@@ -183,6 +185,12 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
         errors.append("سقف ریسک باید بین ۰ و ۱۰۰ درصد باشد.")
     if not (0.1 <= float(current["risk_pct"]) <= 20.0):
         errors.append("ریسک هر سیگنال باید بین ۰٫۱ و ۲۰ درصد باشد.")
+    if not (0.1 <= float(current["ladder_step"]) <= 100.0):
+        errors.append("فاصله پله دوم باید بین ۰٫۱ و ۱۰۰ دلار باشد.")
+    if not (0.0 <= float(current["ladder_sl_step"]) <= 100.0):
+        errors.append("فاصله حد ضرر پله دوم باید بین ۰ و ۱۰۰ دلار باشد.")
+    if not (0.1 <= float(current["ladder_ratio"]) <= 20.0):
+        errors.append("نسبت حجم پله دوم باید بین ۰٫۱ و ۲۰ باشد.")
     if errors:
         raise StoreError(errors)
     _atomic_write(ui_settings_path(data_dir, system),

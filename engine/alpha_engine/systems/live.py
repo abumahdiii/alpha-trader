@@ -113,6 +113,8 @@ EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: 
                    EXIT_INVALIDATED: "سناریو باطل شد", EXIT_TRAIL: "حد ضرر جابه‌جاشده"}
 # Params the user may change for a live session (settings page); everything else is the preset.
 LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
+                    # fixed-step ladder of Live3-S2 (user 2026-12-11)
+                    "ladder_step", "ladder_sl_step", "ladder_ratio",
                     # session auto-stop rules of the settings page (user 2026-12-11); 0 = rule off
                     "daily_loss_limit", "max_consecutive_losses", "max_daily_losses",
                     "daily_loss_stop_pct", "daily_profit_stop_pct")
@@ -785,7 +787,9 @@ class LiveSystemRunner:
         if order.trail is not None:
             lines.append("مدیریت پله‌ای: در +0.5R حد ضرر به نقطه ورود، از آن به بعد هر 0.5R جلوتر"
                          + ("؛ از 1R حد سود همیشه 1R جلوتر از آخرین پله" if order.trail.tp_extend and tp is not None
-                            else "؛ حد سود ندارد") + ". هر جابه‌جایی جدا اعلام می‌شود.")
+                            else "؛ حد سود ندارد") + ". هر جابه‌جایی جدا اعلام می‌شود."
+                         + (" R از میانگین ورود پله‌های پرشده حساب می‌شود و حد ضرر جدید برای همه پله‌های باز یکی است."
+                            if order.trail_group else ""))
         if order.reason_fa:
             lines.append(f"دلیل: {order.reason_fa}")
         if late:

@@ -288,6 +288,10 @@
                   <span class="hint" id="riskHint"></span></div>
                 <div class="field"><label>ریسک هر سیگنال برای حجم (درصد موجودی، لایو ۳)</label><input type="number" id="sigRisk" min="0.1" max="20" step="0.1">
                   <span class="hint">حجم = ریسک ÷ فاصله ورود تا حد ضرر؛ کمتر از ۰٫۰۱ لات با هشدار ۰٫۰۱ پیشنهاد می‌شود.</span></div>
+                <div class="field"><label>پله ثابت: فاصله پله دوم (دلار، لایو ۳ پله ثابت)</label><input type="number" id="ladStep" min="0.1" max="100" step="0.5"></div>
+                <div class="field"><label>پله ثابت: فاصله حد ضرر پله دوم از حد ضرر پله اول (دلار)</label><input type="number" id="ladSl" min="0" max="100" step="0.5"></div>
+                <div class="field"><label>پله ثابت: نسبت حجم پله دوم به پله اول</label><input type="number" id="ladRatio" min="0.1" max="20" step="0.5">
+                  <span class="hint">ریسک کل دو پله تا حد ضرر خودشان = ریسک هر سیگنال.</span></div>
               </div>
               <h4 style="margin:18px 0 4px;font-size:13.5px">توقف خودکار جلسه</h4>
               <span class="hint muted" style="font-size:12px">با رسیدن به هر قانون فعال، پیشنهادهای در انتظار لغو و در همان جلسه پیشنهاد جدیدی داده نمی‌شود. با شروع دوباره جلسه (مثلا عصر) شمارش از صفر است. درصدها از موجودی حساب در شروع جلسه حساب می‌شوند.</span>
@@ -786,6 +790,9 @@ async function loadSettings() {
   try { S.settings = await api("/api/settings"); } catch (e) { S.settings = { initial_balance: 1000, max_open_risk_pct: 10 }; }
   $("balance").value = S.settings.initial_balance; $("riskPct").value = S.settings.max_open_risk_pct; riskHint();
   $("sigRisk").value = S.settings.risk_pct != null ? S.settings.risk_pct : 2;
+  $("ladStep").value = S.settings.ladder_step != null ? S.settings.ladder_step : 3;
+  $("ladSl").value = S.settings.ladder_sl_step != null ? S.settings.ladder_sl_step : 3;
+  $("ladRatio").value = S.settings.ladder_ratio != null ? S.settings.ladder_ratio : 2;
   for (const [on, onKey, val, valKey] of STOP_FIELDS) { if (S.settings[onKey] != null) $(on).checked = !!S.settings[onKey];
     if (S.settings[valKey] != null) $(val).value = S.settings[valKey]; }
   stopHint();
@@ -802,6 +809,9 @@ $("displayTz").addEventListener("change", async () => {
 function settingsBody() { return { preset: $("preset").value || null, blocks_file: $("blocksFile").value || null,
   initial_balance: Number($("balance").value), max_open_risk_pct: Number($("riskPct").value), display_tz: $("displayTz").value,
   risk_pct: $("sigRisk").value === "" ? null : Number($("sigRisk").value),
+  ladder_step: $("ladStep").value === "" ? null : Number($("ladStep").value),
+  ladder_sl_step: $("ladSl").value === "" ? null : Number($("ladSl").value),
+  ladder_ratio: $("ladRatio").value === "" ? null : Number($("ladRatio").value),
   ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])) }; }
 async function saveAll() {
   try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }
