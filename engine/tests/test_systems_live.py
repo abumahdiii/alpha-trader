@@ -96,7 +96,7 @@ def read_csv(path) -> list[dict[str, str]]:
 
 def test_live_preset_is_listed_and_equals_the_optimisation_pick() -> None:
     assert SYSTEM.live_presets == (PRESET, "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
-                                   "XAU-Blocks-Live3-S2")
+                                   "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC")
     assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱"
     live, errors = SYSTEM.resolve_params(PRESET)
     pick, _ = SYSTEM.resolve_params("V2-Base", {"confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
@@ -104,7 +104,7 @@ def test_live_preset_is_listed_and_equals_the_optimisation_pick() -> None:
                                                 "max_consecutive_losses": 2, "max_daily_losses": 3})
     assert not errors and live == pick and live["session_filter"] == "all"
     assert SYSTEM.describe()["live_presets"] == [PRESET, "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
-                                                 "XAU-Blocks-Live3-S2"]
+                                                 "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC"]
 
 
 def test_live_presets_must_be_variants() -> None:

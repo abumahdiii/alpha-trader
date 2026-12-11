@@ -35,6 +35,7 @@ class BlockState:
     final_side: str | None = None  # step2: the signal's side (buy/sell)
     group_net: float = 0.0  # net P&L of the closed legs of the current signal
     pyramided: bool = False  # the pyramid add-on of the current signal was issued
+    pending_buy: bool | None = None  # pending mode (v8): side of the current two-limit signal
 
     @property
     def busy(self) -> bool:

@@ -59,6 +59,8 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "risk_pct": 2.0,
                                         # fixed-step ladder (Live3-S2, 2026-12-11): leg 2 distance, its SL offset, ratio
                                         "ladder_step": 3.0, "ladder_sl_step": 3.0, "ladder_ratio": 2.0,
+                                        # no-confirmation entry (Live3-NC, 2026-12-11): placing distance, near-edge share %
+                                        "pending_arm": 3.0, "pending_near_pct": 40.0,
                                         # session auto-stop (user 2026-12-11): each rule on/off + its number
                                         "stop_consec_enabled": True, "stop_consec_count": 2,
                                         "stop_losses_enabled": True, "stop_losses_count": 3,
@@ -154,7 +156,8 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
 
     current = read_ui_settings(data_dir, system)
     errors: list[str] = []
-    for key in ("initial_balance", "max_open_risk_pct", "risk_pct", "ladder_step", "ladder_sl_step", "ladder_ratio"):
+    for key in ("initial_balance", "max_open_risk_pct", "risk_pct", "ladder_step", "ladder_sl_step", "ladder_ratio",
+                "pending_arm", "pending_near_pct"):
         if key in values and values[key] is not None:
             num = _num(values[key])
             if num is None:
@@ -191,6 +194,10 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
         errors.append("فاصله حد ضرر پله دوم باید بین ۰ و ۱۰۰ دلار باشد.")
     if not (0.1 <= float(current["ladder_ratio"]) <= 20.0):
         errors.append("نسبت حجم پله دوم باید بین ۰٫۱ و ۲۰ باشد.")
+    if not (0.5 <= float(current["pending_arm"]) <= 20.0):
+        errors.append("فاصله گذاشتن Limit باید بین ۰٫۵ و ۲۰ دلار باشد.")
+    if not (5.0 <= float(current["pending_near_pct"]) <= 95.0):
+        errors.append("سهم حجم لبه نزدیک باید بین ۵ و ۹۵ درصد باشد.")
     if errors:
         raise StoreError(errors)
     _atomic_write(ui_settings_path(data_dir, system),
@@ -570,7 +577,8 @@ def _block_info(info: Mapping[str, Any], block: str) -> dict[str, Any] | None:
 
 DETAIL_PARAMS = ("entry_mode", "confirm_distance", "sl_buffer", "rr", "near_distance", "min_risk", "max_risk",
                  "daily_loss_limit", "max_consecutive_losses", "max_daily_losses", "invalidation_exit",
-                 "max_open_risk_pct", "initial_balance", "lot", "sizing", "risk_pct", "entry_ladder", "trail")
+                 "max_open_risk_pct", "initial_balance", "lot", "sizing", "risk_pct", "entry_ladder", "trail",
+                 "pending_arm", "pending_withdraw_extra", "pending_near_share")
 
 
 def suggestion_detail(data_dir: Path, system: str, day: dt.date, session_id: str, order_id: str, *,

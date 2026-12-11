@@ -44,6 +44,23 @@ Version 5 (Live 3, user 2026-12-11), all opt-in (defaults keep every older varia
   counts ONE result per signal (net of all its legs, when the last leg closed);
 * ``trail``: R-step SL/TP of every leg (:class:`~alpha_engine.systems.orders.RTrail`, run by the core).
 
+Version 8 (no-confirmation entry, user 2026-12-11), ``entry_mode="pending"`` -- the manual entry delay does not
+touch a limit that is already in the terminal:
+
+* S1 only (S2 is not used in this mode: after a breakout the block is normal again with its new side);
+* when a decision close is on the block's side and at most ``pending_arm`` from the near edge (and the block is
+  armed and idle), TWO limits are suggested together: leg 1 at the near edge (risk share ``pending_near_share``),
+  leg 2 at the far edge (the rest). Both have the structural SL ``sl_buffer`` beyond the far edge; each leg is sized
+  on its own distance to that SL; ``min_risk``/``max_risk`` are checked on leg 1;
+* while no leg is filled, a decision close more than ``pending_arm + pending_withdraw_extra`` from the near edge
+  withdraws both (reason ``moved_away``); a breakout, block expiry and the daily guards cancel them as before; leg 2
+  is withdrawn when a filled leg 1 closes (same rule as the edge2 ladder);
+* after a fill everything is the Live 3 management (trail, invalidation exit, one result per signal).
+
+Worked example (balance 2500, risk 2 % = 50 USD, share 0.4, block 3801/3800, sl_buffer 2.5): close 3803.20 (2.20
+<= 3.00 from 3801) -> buy limit 3801.00, SL 3797.50, 20 USD / (3.50 x 100) = 0.057 -> 0.05 lot; buy limit 3800.00,
+SL 3797.50, 30 USD / (2.50 x 100) = 0.12 lot. A later close 3806.10 (5.10 > 5.00) with nothing filled withdraws both.
+
 Worked example of the sizing (balance 1000, risk 2 %, edge2, buy confirmed at close 3803.20, block 3801/3800,
 SL 3797.50): leg 1 risk 10.00 USD / (5.70 x 100) = 0.0175 -> 0.01 lot; leg 2 buy limit 3801.00, 10.00 / (3.50 x
 100) = 0.0286 -> 0.02 lot.
@@ -113,6 +130,7 @@ LADDER_LEGS: dict[str, tuple[tuple[float, str], ...]] = {
     # first leg's structural SL; volumes 1 : ``ladder_ratio`` (sized together, see ``_step2_volume``)
     "step2": ((1.0, "market"), (0.0, "step")),
 }
+CANCEL_MOVED_AWAY = "moved_away"  # pending mode: the market left the block before any leg filled
 CANCEL_SCENARIO = "scenario_invalid"  # step2: an M15 close beyond the deepest leg's SL ends the whole signal
 
 
@@ -162,8 +180,9 @@ SCHEMA = ParamSchema([
     ParamSpec(name="sanity_tolerance", type="float", default=50.0, min=0.0, max=1e6,
               label_fa="تحمل چک سلامت قیمت (دلار)"),
     # --- v2: confirmation entries (entry_mode = confirm)
-    ParamSpec(name="entry_mode", type="choice", default="limit", choices=("limit", "confirm"),
-              label_fa="نوع ورود", description_fa="limit = سفارش Limit در لبه (سند)؛ confirm = ورود Market بعد از کندل تایید"),
+    ParamSpec(name="entry_mode", type="choice", default="limit", choices=("limit", "confirm", "pending"),
+              label_fa="نوع ورود", description_fa="limit = سفارش Limit در لبه (سند)؛ confirm = ورود Market بعد از کندل تایید؛ "
+                                                 "pending = دو Limit بدون تایید روی لبه نزدیک و لبه دور"),
     ParamSpec(name="confirm_distance", type="float", default=1.0, min=0.0, max=1000.0,
               label_fa="فاصله close تایید از لبه (دلار)"),
     ParamSpec(name="sl_buffer", type="float", default=1.5, min=0.0, max=1000.0,
@@ -218,6 +237,16 @@ SCHEMA = ParamSchema([
               description_fa="خاموش = بدون حد سود؛ خروج فقط با حد ضرر (پله‌ای) یا باطل شدن سناریو"),
     ParamSpec(name="trail_tp_ahead_r", type="float", default=1.0, min=0.05, max=100.0,
               label_fa="حد سود جلوتر از آخرین پله (R)"),
+    # --- v8: no-confirmation two-limit entry (entry_mode = pending)
+    ParamSpec(name="pending_arm", type="float", default=3.0, min=0.1, max=100.0,
+              label_fa="فاصله گذاشتن Limit (دلار قیمت)",
+              description_fa="Limitها وقتی پیشنهاد می‌شوند که close کندل M15 حداکثر این‌قدر از لبه نزدیک بلوک فاصله داشته باشد"),
+    ParamSpec(name="pending_withdraw_extra", type="float", default=2.0, min=0.0, max=100.0,
+              label_fa="فاصله اضافه برای برداشتن Limit (دلار قیمت)",
+              description_fa="اگر هیچ پله‌ای پر نشده و close بیشتر از «فاصله گذاشتن + این مقدار» از لبه نزدیک دور شد، "
+                             "هر دو Limit برداشته می‌شوند"),
+    ParamSpec(name="pending_near_share", type="float", default=0.4, min=0.05, max=0.95,
+              label_fa="سهم ریسک Limit لبه نزدیک", description_fa="بقیه ریسک سیگنال برای Limit لبه دور است"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
@@ -228,7 +257,10 @@ LIVE_PRESET_3R = "XAU-Blocks-Live3-R"
 LIVE_PRESET_3E2 = "XAU-Blocks-Live3-E2"
 # Live 3 fixed-step ladder (user 2026-12-11): leg 2 $3 deeper with its SL $3 beyond the structural SL, volume 1 : 2
 LIVE_PRESET_3S = "XAU-Blocks-Live3-S2"
-LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S)
+# Live 3 no-confirmation (user 2026-12-11): two limits (near edge 40 % + far edge 60 %), placed within $3 of the edge
+LIVE_PRESET_3NC = "XAU-Blocks-Live3-NC"
+LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S,
+                                 LIVE_PRESET_3NC)
 
 _LIVE2: dict[str, Any] = {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
                           "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
@@ -281,6 +313,12 @@ VARIANTS: dict[str, dict[str, Any]] = {
     **{f"Live3-E2-g{g:g}{w[0]}": {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
                                    "ladder_min_gap": g, "ladder_near_to": w}
        for g in (0.5, 1.0, 1.5) for w in ("mid", "far")},
+    # v8 (user 2026-12-11): no-confirmation two-limit entry with the Live3-R management
+    LIVE_PRESET_3NC: {**_LIVE3, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False},
+    **{f"NC-a{a:g}": {**_LIVE3, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False, "pending_arm": a}
+       for a in (2.0, 4.0, 5.0)},
+    "NC-s50": {**_LIVE3, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False,
+               "pending_near_share": 0.5},
 }
 
 VARIANT_TITLES_FA = {
@@ -314,12 +352,16 @@ VARIANT_TITLES_FA = {
     LIVE_PRESET_3S: "حجم ریسکی ۲٪ + دوپله‌ای ثابت (پله ۲: ۳$ عمیق‌تر، حد ضرر ۳$ عقب‌تر، حجم ۱:۲) + حد ضرر پله‌ای از "
                     "میانگین ورود، بدون حد سود — لایو ۳ پله ثابت",
     LIVE_PRESET_3E2: "حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ دوپله‌ای",
+    LIVE_PRESET_3NC: "بدون تایید: Limit لبه نزدیک ۴۰٪ + Limit لبه دور ۶۰٪ (در فاصله ۳$) + حد ضرر پله‌ای R، بدون حد سود "
+                     "— لایو ۳ بدون تایید",
+    **{f"NC-a{a:g}": f"بدون تایید، فاصله گذاشتن {a:g}$" for a in (2.0, 4.0, 5.0)},
+    "NC-s50": "بدون تایید، سهم ۵۰/۵۰",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 7
+    version: ClassVar[int] = 8
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -511,6 +553,16 @@ class PriceBlocksSystem(TradingSystem):
             out.append(f"ورود پله‌ای: {text}. همه پله‌ها حد ضرر ساختاری مشترک دارند و حد سود {float(params['rr']):g}R "
                        "از ورود خودشان. پله‌های پرنشده با بسته شدن پله ۱، شکست بلوک یا انقضای بلوک لغو می‌شوند. در شمارش "
                        "ضرر روزانه هر سیگنال (جمع همه پله‌ها) یک نتیجه حساب می‌شود.")
+        if params["entry_mode"] == "pending":
+            arm, extra = float(params["pending_arm"]), float(params["pending_withdraw_extra"])
+            near = float(params["pending_near_share"])
+            out.append(
+                f"ورود بدون تایید (pending): وقتی close کندل M15 طرف بلوک و حداکثر {arm:g}$ از لبه نزدیک است، دو Limit "
+                f"پیشنهاد می‌شود: لبه نزدیک با {near * 100:.0f}٪ ریسک و لبه دور با {(1 - near) * 100:.0f}٪، هر دو با حد ضرر "
+                f"ساختاری {float(params['sl_buffer']):.2f}$ پشت لبه دور؛ حجم هر پله از فاصله خودش تا حد ضرر. اگر هیچ پله‌ای "
+                f"پر نشده و close بیشتر از {arm + extra:g}$ از لبه نزدیک دور شود، هر دو برداشته می‌شوند. شکست، انقضا و "
+                "محافظ‌های روزانه هم آن‌ها را لغو می‌کنند؛ با بسته شدن پله ۱، پله ۲ پرنشده لغو می‌شود. S2 در این حالت "
+                "به کار نمی‌رود. Buy Limit روی قیمت Bid پر می‌شود (در واقعیت Ask؛ حدود یک اسپرد خوش‌بینانه).")
         if params.get("trail"):
             tp = (f"از {float(params['trail_tp_from_r']):g}R حد سود همیشه {float(params['trail_tp_ahead_r']):g}R جلوتر از "
                   "آخرین پله" if params.get("trail_tp_extend") else "حد سود جابه‌جا نمی‌شود")
@@ -619,7 +671,11 @@ class PriceBlocksSystem(TradingSystem):
         halted = p["daily_loss_limit"] and bar_open.date() in state.halted_days
         in_session = session_allows(str(p.get("session_filter", "all")), now)
         confirm = p["entry_mode"] == "confirm"
+        pending = p["entry_mode"] == "pending"
         confirm_distance = float(p["confirm_distance"])
+        if pending:
+            actions.extend(self._withdraw_far(state, live, close, now,
+                                              {a.order_id for a in actions if isinstance(a, CancelOrder)}))
         cancelled = {a.order_id for a in actions if isinstance(a, CancelOrder)}
 
         # pass 2: rearm and new orders
@@ -644,7 +700,7 @@ class PriceBlocksSystem(TradingSystem):
                 state.skip("daily_loss_limit" if halted else "account_guard")
                 continue
             if bs.broken_dir is not None:
-                if not p["s2_enabled"]:
+                if not p["s2_enabled"] or pending:
                     bs.broken_dir, bs.s2_placed = None, False  # no pullback trade: the block is normal again
                     continue
                 if bs.s2_placed:
@@ -692,6 +748,12 @@ class PriceBlocksSystem(TradingSystem):
                     order = self._make_market(state, bs, "S1", direction == "up", close, now, ctx.balance)
                     if order is not None:
                         actions.extend(self._ladder_legs(state, bs, order, close, now, ctx.balance))
+                elif pending:
+                    if not in_session:
+                        _session_skip(state, now, b.block_id, "S1")
+                        continue
+                    actions.extend(self._make_pending(state, bs, direction == "up", close, now, ctx.balance))
+                    continue
                 else:
                     if not in_session:
                         _session_skip(state, now, b.block_id, "S1")
@@ -746,6 +808,80 @@ class PriceBlocksSystem(TradingSystem):
             sl_distance=sl_distance, tp_distance=tp_distance, tp=tp_abs, tp_r_multiple=tp_r, tp_reason=tp_reason,
             activate_within=float(p["near_distance"]) if tag == "S1" else None, expires_at=b.expires_at, tag=tag,
             ref=b.block_id, meta=_meta(state, b, "limit"), reason_fa=reason)
+
+    def _make_pending(self, state: PriceBlocksState, bs: BlockState, buy: bool, close: float, now: pd.Timestamp,
+                      balance: float) -> list[Action]:
+        """No-confirmation signal (v8): buy/sell LIMIT at the near edge + one at the far edge, structural SL.
+
+        Empty when the close is not within ``pending_arm`` of the near edge (try again next bar) or the risk of
+        leg 1 is outside ``min_risk``/``max_risk``.
+        """
+        p = state.params
+        b = bs.block
+        near_px, far_px = (b.upper, b.lower) if buy else (b.lower, b.upper)
+        gap = close - near_px if buy else near_px - close
+        if gap <= EPS or gap > float(p["pending_arm"]) + EPS:
+            return []
+        sl = round(b.lower - float(p["sl_buffer"]), state.digits) if buy else \
+            round(b.upper + float(p["sl_buffer"]), state.digits)
+        risk = near_px - sl if buy else sl - near_px
+        if risk < float(p["min_risk"]) - EPS or risk > float(p["max_risk"]) + EPS:
+            state.skip("risk_out_of_range_S1")
+            if is_dev_mode():
+                logger.debug("[%s] %s pending S1 on %s skipped: risk %.2f outside [%.2f, %.2f]", state.variant, now,
+                             b.block_id, risk, float(p["min_risk"]), float(p["max_risk"]))
+            return []
+        share = float(p["pending_near_share"])
+        tp_r = float(p["rr"]) if p["use_tp"] else None
+        side = "buy" if buy else "sell"
+        word = "Buy" if buy else "Sell"
+        orders: list[PlaceOrder] = []
+        signal_id: str | None = None
+        for leg, (price, leg_share, where) in enumerate(((near_px, share, "لبه نزدیک"),
+                                                          (far_px, 1.0 - share, "لبه دور")), 1):
+            distance = price - sl if buy else sl - price
+            volume, size_meta = _size(state, balance, leg_share, distance)
+            order_id = state.next_order_id("S1", b.block_id)
+            signal_id = signal_id or order_id
+            orders.append(PlaceOrder(
+                order_id=order_id, kind="LIMIT", side=side, volume=volume, price=round(price, state.digits), sl=sl,
+                tp_r_multiple=tp_r, tp_reason=EXIT_TP, expires_at=b.expires_at, tag="S1", ref=b.block_id,
+                trail=_trail(state),
+                meta={**_meta(state, b, "pending"), **size_meta, "signal_id": signal_id, "leg": leg, "legs": 2,
+                      "leg_at": "near" if leg == 1 else "far"},
+                reason_fa=f"S1 بدون تایید: {word} Limit روی {where} بلوک {b.block_id} (قیمت {gap:.2f}$ تا لبه نزدیک)"))
+        bs.pending_order, bs.pending_tag = orders[0].order_id, "S1"
+        bs.signal_id, bs.group_net, bs.pyramided = signal_id, 0.0, False
+        bs.ladder_orders, bs.ladder_positions = [o.order_id for o in orders[1:]], []
+        bs.pending_buy = buy
+        if is_dev_mode():
+            logger.debug("[%s] %s pending S1 on %s (%.2f/%.2f) close=%.2f gap=%.2f -> %s limits %.2f (%s) + %.2f (%s) "
+                         "sl=%.2f", state.variant, now, b.block_id, b.upper, b.lower, close, gap, side,
+                         orders[0].price, orders[0].volume, orders[1].price, orders[1].volume, sl)
+        return list(orders)
+
+    @staticmethod
+    def _withdraw_far(state: PriceBlocksState, live: list[BlockState], close: float, now: pd.Timestamp,
+                      already: set[str]) -> list[Action]:
+        """Pending mode: withdraw an unfilled signal once the close left the block by more than arm + extra."""
+        p = state.params
+        limit = float(p["pending_arm"]) + float(p["pending_withdraw_extra"])
+        out: list[Action] = []
+        for bs in live:
+            if (bs.pending_order is None or bs.pending_order in already or bs.pending_buy is None
+                    or bs.open_position is not None or bs.ladder_positions):
+                continue
+            b = bs.block
+            gap = close - b.upper if bs.pending_buy else b.lower - close
+            if gap <= limit + EPS:
+                continue
+            out.append(CancelOrder(bs.pending_order, CANCEL_MOVED_AWAY))
+            out.extend(CancelOrder(oid, CANCEL_MOVED_AWAY) for oid in bs.ladder_orders if oid not in already)
+            state.skip("pending_moved_away")
+            if is_dev_mode():
+                logger.debug("[%s] %s pending S1 on %s withdrawn: close %.2f is %.2f from the near edge (> %.2f)",
+                             state.variant, now, b.block_id, close, gap, limit)
+        return out
 
     def _make_market(self, state: PriceBlocksState, bs: BlockState, tag: str, buy: bool, close: float,
                      now: pd.Timestamp, balance: float) -> PlaceOrder | None:
@@ -965,8 +1101,12 @@ class PriceBlocksSystem(TradingSystem):
             if bs.open_position == event.position_id:
                 bs.open_position, bs.open_tag = None, None
                 # the first leg is out: unfilled extra legs of the signal are withdrawn -- except step2 after a plain
-                # stop-loss: the deeper leg is the second, deeper entry (user 2026-12-11)
-                if not (state.params.get("entry_ladder") == "step2" and event.reason == EXIT_SL):
+                # stop-loss: the deeper leg is the second, deeper entry (user 2026-12-11) -- and pending mode: its SL
+                # lies beyond the far-edge leg, so price passed that limit (an M1 bar can hold both; exits are
+                # processed before fills, which would otherwise drop the far leg's loss)
+                keeps_deeper = (state.params.get("entry_ladder") == "step2"
+                                or state.params.get("entry_mode") == "pending")
+                if not (keeps_deeper and event.reason == EXIT_SL):
                     out = [CancelOrder(oid, CANCEL_FIRST_LEG) for oid in bs.ladder_orders]
                     bs.ladder_orders = []
             elif event.position_id in bs.ladder_positions:
