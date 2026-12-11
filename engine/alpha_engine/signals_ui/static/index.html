@@ -135,6 +135,8 @@
   table.grid th { position: sticky; top: 0; background: #f5f7fa; color: var(--muted); font-weight: normal; text-align: start;
                   padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; z-index: 1; }
   table.grid td { padding: 5px 10px; border-bottom: 1px solid #f0f2f6; white-space: nowrap; vertical-align: top; }
+  /* a cell must stay a table cell: .ltr (inline-block) on a <td> pulled it out of its column */
+  table.grid td.ltr { display: table-cell; direction: ltr; text-align: right; }
   table.grid tr:hover td { background: #f8fafd; }
   table.grid td.msg { white-space: normal; min-width: 280px; }
   table.grid td.msg .b { color: var(--muted); display: none; white-space: pre-line; margin-top: 2px; }
@@ -263,7 +265,7 @@
               <div class="form-grid">
                 <div class="field"><label>نسخه سیستم</label><select id="preset"></select><span class="hint" id="presetHint"></span></div>
                 <div class="field"><label>فایل بلوک</label><select id="blocksFile"></select>
-                  <span class="hint"><label style="cursor:pointer;color:var(--accent)">+ بارگذاری فایل CSV<input type="file" id="upload" accept=".csv,text/csv" hidden></label></span></div>
+                  <span class="hint"><label style="cursor:pointer;color:var(--accent)">+ بارگذاری فایل CSV یا متن (txt)<input type="file" id="upload" accept=".csv,.txt,text/csv,text/plain" hidden></label></span></div>
                 <div class="field"><label><input type="checkbox" id="replayMode"> بازپخش آزمایشی یک روز گذشته</label>
                   <div class="row" id="replayOpts" style="display:none"><input type="date" id="replayDate"><input type="time" id="replayFrom" value="00:00"><span class="hint">UTC</span></div></div>
               </div>

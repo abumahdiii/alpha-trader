@@ -44,6 +44,7 @@ import pandas as pd
 
 from ..logging_setup import get_logger, is_dev_mode
 from ..systems.base import TradingSystem
+from ..systems.price_blocks.text_blocks import looks_like_blocks_text, parse_blocks_text, text_blocks_filename
 
 logger = get_logger(__name__)
 
@@ -244,15 +245,34 @@ def describe_blocks(system: TradingSystem, data: bytes, source: str, day: dt.dat
 
 def save_blocks(data_dir: Path, system: TradingSystem, data: bytes, original_name: str | None,
                 day: dt.date) -> dict[str, Any]:
-    """Validate, then save to ``blocks/<safe name>``; an invalid file is never saved (:class:`StoreError`)."""
+    """Validate, then save to ``blocks/<safe name>``; an invalid file is never saved (:class:`StoreError`).
+
+    Price blocks also accept the channel's daily post as plain text (a ``.txt`` file, or any body that does not
+    start with the CSV header): it is converted by :mod:`alpha_engine.systems.price_blocks.text_blocks` and saved
+    as ``blocks_<day>_channel.csv``."""
     if not data:
         raise StoreError(["فایل خالی است."])
     if len(data) > 5 * 1024 * 1024:
         raise StoreError(["فایل بلوک‌ها بزرگ‌تر از ۵ مگابایت است."])
+    converted: list[str] = []
+    if system.name == "price_blocks" and looks_like_blocks_text(data, original_name):
+        # the channel's daily post as plain text -> the blocks CSV (see text_blocks); saved as the CSV only
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise StoreError(["فایل متنی بلوک‌ها باید با کدگذاری UTF-8 ذخیره شده باشد."]) from None
+        try:
+            parsed = parse_blocks_text(text, fallback_day=day)
+        except ValueError as exc:
+            raise StoreError([str(exc)]) from None
+        data, original_name = parsed.csv_bytes, text_blocks_filename(parsed.day)
+        converted.append(f"فایل متنی به CSV تبدیل شد: {parsed.count} بلوک برای روز {parsed.day.isoformat()}"
+                         + (" (تاریخ در متن نبود؛ امروز در نظر گرفته شد)." if parsed.day_source == "fallback" else "."))
     name = safe_blocks_name(original_name, day)
     info = describe_blocks(system, data, name, day)
     if not info["ok"]:
         raise StoreError(info["messages_fa"])
+    info["messages_fa"] = converted + info["messages_fa"]
     path = blocks_dir(data_dir, system.name) / name
     replaced = path.exists()
     _atomic_write(path, data)
