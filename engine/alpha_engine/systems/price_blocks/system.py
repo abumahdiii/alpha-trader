@@ -70,6 +70,7 @@ from ..account import ACCOUNT_PARAM_SPECS, CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUD
 from ..base import BarContext, InputSpec, LoadedInput, RunSpec, TradingSystem
 from ..orders import (
     EXIT_MANUAL,
+    EXIT_SL,
     EXIT_TP,
     Action,
     CancelOrder,
@@ -102,13 +103,17 @@ SESSION_NY = (12 * 60, 21 * 60)  # no_ny: NO new orders when the close is in 12:
 SKIP_SESSION = "session_filter"
 
 # v5 entry ladders: (risk share, where) per leg; the first leg is always the confirmed MARKET entry
-ENTRY_LADDERS = ("single", "edge2", "edge_mid3", "pyramid")
+ENTRY_LADDERS = ("single", "edge2", "edge_mid3", "pyramid", "step2")
 LADDER_LEGS: dict[str, tuple[tuple[float, str], ...]] = {
     "single": ((1.0, "market"),),
     "edge2": ((0.5, "market"), (0.5, "edge")),
     "edge_mid3": ((0.4, "market"), (0.3, "edge"), (0.3, "mid")),
     "pyramid": ((1.0, "market"),),
+    # v7 (user 2026-12-11): MARKET + a LIMIT ``ladder_step`` deeper with its own SL ``ladder_sl_step`` beyond the
+    # first leg's structural SL; volumes 1 : ``ladder_ratio`` (sized together, see ``_step2_volume``)
+    "step2": ((1.0, "market"), (0.0, "step")),
 }
+CANCEL_SCENARIO = "scenario_invalid"  # step2: an M15 close beyond the deepest leg's SL ends the whole signal
 
 
 def session_allows(session_filter: str, close_time: pd.Timestamp) -> bool:
@@ -187,6 +192,18 @@ SCHEMA = ParamSchema([
               label_fa="ورود پله‌ای",
               description_fa="single = یک ورود؛ edge2 = Market + Limit لبه؛ edge_mid3 = Market + لبه + وسط بلوک؛ "
                              "pyramid = افزودن در سود"),
+    ParamSpec(name="ladder_step", type="float", default=3.0, min=0.01, max=1000.0,
+              label_fa="فاصله پله دوم از پله اول (دلار قیمت، ورود پله‌ای ثابت)"),
+    ParamSpec(name="ladder_sl_step", type="float", default=3.0, min=0.0, max=1000.0,
+              label_fa="فاصله حد ضرر پله دوم از حد ضرر پله اول (دلار قیمت)"),
+    ParamSpec(name="ladder_ratio", type="float", default=2.0, min=0.1, max=20.0,
+              label_fa="نسبت حجم پله دوم به پله اول"),
+    ParamSpec(name="ladder_min_gap", type="float", default=0.0, min=0.0, max=1000.0,
+              label_fa="کمترین فاصله بازار تا لبه برای پله لبه (دلار قیمت، ۰ = خاموش)",
+              description_fa="اگر close کندل تایید کمتر از این مقدار از لبه نزدیک فاصله داشته باشد، پله لبه به "
+                             "ladder_near_to (وسط یا لبه دور بلوک) می‌رود تا دو پله روی یک قیمت نیفتند"),
+    ParamSpec(name="ladder_near_to", type="choice", default="mid", choices=("mid", "far"),
+              label_fa="جای پله لبه وقتی بازار نزدیک لبه است", description_fa="mid = وسط بلوک؛ far = لبه دور بلوک"),
     ParamSpec(name="pyramid_at_r", type="float", default=1.0, min=0.1, max=100.0, label_fa="افزودن هرمی در (R)"),
     ParamSpec(name="pyramid_share", type="float", default=0.5, min=0.01, max=10.0,
               label_fa="ریسک پله هرمی (ضریب ریسک سیگنال)"),
@@ -209,7 +226,9 @@ LIVE_PRESET_2 = "XAU-Blocks-Live2"
 # Live 3 presets (user 2026-12-11): R-step SL without a TP (the user only moves the SL) and the two-leg entry
 LIVE_PRESET_3R = "XAU-Blocks-Live3-R"
 LIVE_PRESET_3E2 = "XAU-Blocks-Live3-E2"
-LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2)
+# Live 3 fixed-step ladder (user 2026-12-11): leg 2 $3 deeper with its SL $3 beyond the structural SL, volume 1 : 2
+LIVE_PRESET_3S = "XAU-Blocks-Live3-S2"
+LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S)
 
 _LIVE2: dict[str, Any] = {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
                           "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
@@ -257,6 +276,11 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "Live3-P": {**_LIVE3, "entry_ladder": "pyramid"},
     LIVE_PRESET_3R: {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
     LIVE_PRESET_3E2: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
+    LIVE_PRESET_3S: {**_LIVE3, "entry_ladder": "step2", "use_tp": False, "trail_tp_extend": False},
+    # v6 comparison set (user 2026-12-11): the edge leg moves deeper when the market is already near the edge
+    **{f"Live3-E2-g{g:g}{w[0]}": {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
+                                   "ladder_min_gap": g, "ladder_near_to": w}
+       for g in (0.5, 1.0, 1.5) for w in ("mid", "far")},
 }
 
 VARIANT_TITLES_FA = {
@@ -285,13 +309,17 @@ VARIANT_TITLES_FA = {
     "Live3-E3": "Live3-T + ورود سه‌پله‌ای (Market + لبه + وسط بلوک)",
     "Live3-P": "Live3-T + افزودن هرمی در +1R",
     LIVE_PRESET_3R: "حجم ریسکی ۲٪ + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ R",
+    **{f"Live3-E2-g{g:g}{w[0]}": f"دوپله‌ای بدون حد سود؛ بازار کمتر از {g:g}$ تا لبه → پله ۲ در "
+                                  f"{'وسط' if w == 'mid' else 'لبه دور'} بلوک" for g in (0.5, 1.0, 1.5) for w in ("mid", "far")},
+    LIVE_PRESET_3S: "حجم ریسکی ۲٪ + دوپله‌ای ثابت (پله ۲: ۳$ عمیق‌تر، حد ضرر ۳$ عقب‌تر، حجم ۱:۲) + حد ضرر پله‌ای از "
+                    "میانگین ورود، بدون حد سود — لایو ۳ پله ثابت",
     LIVE_PRESET_3E2: "حجم ریسکی ۲٪ + ورود دوپله‌ای + حد ضرر پله‌ای R، بدون حد سود — لایو ۳ دوپله‌ای",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 5
+    version: ClassVar[int] = 7
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -466,9 +494,20 @@ class PriceBlocksSystem(TradingSystem):
         ladder = params.get("entry_ladder", "single")
         if ladder != "single" and params["entry_mode"] == "confirm":
             text = {"edge2": "پله ۱ Market ۵۰٪ ریسک + پله ۲ Limit روی لبه نزدیک بلوک ۵۰٪",
+                    "step2": (f"پله ۱ Market با حد ضرر ساختاری + پله ۲ Limit {float(params['ladder_step']):g}$ عمیق‌تر با حد ضرر "
+                              f"{float(params['ladder_sl_step']):g}$ عقب‌تر از حد ضرر پله ۱؛ حجم ۱ به "
+                              f"{float(params['ladder_ratio']):g} و ریسک کل (هر دو پله تا حد ضرر خودشان) = ریسک هر سیگنال. "
+                              "پله ۲ با حد ضرر خوردن پله ۱ و با شکست بلوک لغو نمی‌شود؛ با بسته شدن پله ۱ در سود یا "
+                              "حد ضرر جابه‌جاشده، انقضای بلوک، یا بسته شدن کندل M15 آن طرف حد ضرر پله ۲ (باطل شدن "
+                              "سناریو؛ پله‌های باز هم بسته می‌شوند) لغو می‌شود. حد ضرر پله‌ای از میانگین وزنی ورود "
+                              "پله‌های پرشده حساب می‌شود و برای همه پله‌ها یکی است"),
                     "edge_mid3": "پله ۱ Market ۴۰٪ + Limit لبه نزدیک ۳۰٪ + Limit وسط بلوک ۳۰٪",
                     "pyramid": f"پله ۱ Market؛ وقتی به {float(params['pyramid_at_r']):g}R رسید و حد ضررش به نقطه ورود یا "
                                f"جلوتر رفت، یک Market با {float(params['pyramid_share']):g}× ریسک و حد ضرر فعلی پله ۱"}[ladder]
+            if float(params.get("ladder_min_gap", 0.0)) > 0 and ladder in ("edge2", "edge_mid3"):
+                text += (f"؛ اگر close کندل تایید کمتر از {float(params['ladder_min_gap']):g}$ از لبه نزدیک فاصله داشته باشد، "
+                         f"پله لبه در {'وسط' if params.get('ladder_near_to') == 'mid' else 'لبه دور'} بلوک گذاشته می‌شود "
+                         "(اگر فاصله‌اش تا حد ضرر از کمترین ریسک کمتر شود، همان لبه نزدیک)")
             out.append(f"ورود پله‌ای: {text}. همه پله‌ها حد ضرر ساختاری مشترک دارند و حد سود {float(params['rr']):g}R "
                        "از ورود خودشان. پله‌های پرنشده با بسته شدن پله ۱، شکست بلوک یا انقضای بلوک لغو می‌شوند. در شمارش "
                        "ضرر روزانه هر سیگنال (جمع همه پله‌ها) یک نتیجه حساب می‌شود.")
@@ -518,6 +557,9 @@ class PriceBlocksSystem(TradingSystem):
 
         live: list[BlockState] = []
         broke_now: set[str] = set()
+        step2 = p["entry_mode"] == "confirm" and p.get("entry_ladder") == "step2"
+        if step2:
+            actions.extend(self._step2_scenario(state, ctx, close))
         # pass 1: side / breakout of every valid block
         for bs in state.blocks:
             b = bs.block
@@ -540,13 +582,15 @@ class PriceBlocksSystem(TradingSystem):
                 broke_now.add(b.block_id)
                 if bs.pending_order is not None:
                     actions.append(CancelOrder(bs.pending_order, CANCEL_BREAKOUT))
-                actions.extend(CancelOrder(oid, CANCEL_BREAKOUT) for oid in bs.ladder_orders)
+                if not step2:
+                    actions.extend(CancelOrder(oid, CANCEL_BREAKOUT) for oid in bs.ladder_orders)
                 reverse = bs.broken_dir is not None and bs.broken_dir != direction
                 bs.broken_dir = direction
                 bs.s2_placed = False
                 self._register_breakout(state, now, b, direction)
                 held = ([bs.open_position] if bs.open_position is not None else []) + list(bs.ladder_positions)
-                for pos in (x for x in ctx.positions if p.get("invalidation_exit") and x.position_id in held):
+                for pos in (x for x in ctx.positions
+                            if p.get("invalidation_exit") and not step2 and x.position_id in held):
                     if (pos.side == "buy") != (direction == "up"):
                         actions.append(ClosePosition(pos.position_id))
                         state.skip("invalidation_exit")
@@ -735,10 +779,17 @@ class PriceBlocksSystem(TradingSystem):
             tp_distance = tp_r = None
         est_distance = (close - sl if buy else sl - close) if sl is not None else float(sl_distance or 0.0)
         legs = _legs(state)
-        volume, size_meta = _size(state, balance, legs[0][0], est_distance)
+        if p["entry_ladder"] == "step2" and len(legs) > 1:
+            # v1 x (d1 + ratio x d2) = the signal's risk; d2 = d1 - step + sl_step
+            d2 = est_distance - float(p["ladder_step"]) + float(p["ladder_sl_step"])
+            volume, size_meta = _size(state, balance, 1.0, est_distance + float(p["ladder_ratio"]) * max(d2, 0.0))
+            size_meta["risk_usd"] = round(est_distance * state.contract_size * volume, 2)
+        else:
+            volume, size_meta = _size(state, balance, legs[0][0], est_distance)
         order_id = state.next_order_id(tag, b.block_id)
         bs.pending_order, bs.pending_tag = order_id, tag
         bs.signal_id, bs.group_net, bs.pyramided, bs.ladder_orders, bs.ladder_positions = order_id, 0.0, False, [], []
+        bs.final_sl, bs.final_side = None, None
         meta = {**_meta(state, b, "confirm"), **size_meta, "signal_id": order_id}
         if len(legs) > 1 or p["entry_ladder"] == "pyramid":
             meta.update({"leg": 1, "legs": len(legs) + (1 if p["entry_ladder"] == "pyramid" else 0)})
@@ -751,6 +802,7 @@ class PriceBlocksSystem(TradingSystem):
             order_id=order_id, kind="MARKET", side="buy" if buy else "sell", volume=volume, sl=sl,
             sl_distance=sl_distance, tp_distance=tp_distance, tp_r_multiple=tp_r, tp_reason=tp_reason,
             expires_at=b.expires_at, tag=tag, ref=b.block_id, meta=meta, trail=_trail(state),
+            trail_group=order_id if p["entry_ladder"] == "step2" and len(legs) > 1 else None,
             reason_fa=f"{tag}′: {'Buy' if buy else 'Sell'} Market در open کندل بعد، {what} {b.block_id}")
 
     def _ladder_legs(self, state: PriceBlocksState, bs: BlockState, first: PlaceOrder, close: float,
@@ -766,8 +818,22 @@ class PriceBlocksSystem(TradingSystem):
         b = bs.block
         buy = first.side == "buy"
         out: list[Action] = []
+        if p["entry_ladder"] == "step2":
+            return self._step2_leg(state, bs, first, close, now)
+        mid = round((b.upper + b.lower) / 2, state.digits)
         for n, (share, where) in enumerate(legs[1:], start=2):
-            price = (b.upper if buy else b.lower) if where == "edge" else round((b.upper + b.lower) / 2, state.digits)
+            price = (b.upper if buy else b.lower) if where == "edge" else mid
+            gap = float(p.get("ladder_min_gap", 0.0))
+            if where == "edge" and gap > 0 and abs(close - price) < gap - EPS:
+                # the market is already at the edge: both legs would be one entry -> put this leg deeper (v6)
+                deeper = mid if p.get("ladder_near_to", "mid") == "mid" else (b.lower if buy else b.upper)
+                room = deeper - first.sl if buy else first.sl - deeper
+                if room >= float(p["min_risk"]) - EPS:
+                    if is_dev_mode():
+                        logger.debug("[%s] %s ladder leg %d: close %.2f within %.2f of edge %.2f -> %s %.2f",
+                                     state.variant, now, n, close, gap, price, p.get("ladder_near_to"), deeper)
+                    price, where = deeper, ("mid" if p.get("ladder_near_to", "mid") == "mid" else "far")
+                    state.skip("ladder_moved_deeper")
             if (close <= price + EPS) if buy else (close >= price - EPS):
                 state.skip("ladder_wrong_side")
                 continue
@@ -789,7 +855,63 @@ class PriceBlocksSystem(TradingSystem):
                       "legs": len(legs), "leg_at": where},
                 trail=first.trail,
                 reason_fa=f"پله {n} سیگنال {first.order_id}: {first.side.capitalize()} Limit در {price:.2f} "
-                          f"({'لبه نزدیک' if where == 'edge' else 'وسط'} بلوک {b.block_id})"))
+                          f"({ {'edge': 'لبه نزدیک', 'mid': 'وسط', 'far': 'لبه دور'}[where]} بلوک {b.block_id})"))
+        return out
+
+    def _step2_leg(self, state: PriceBlocksState, bs: BlockState, first: PlaceOrder, close: float,
+                   now: pd.Timestamp) -> list[Action]:
+        """Fixed-step leg 2: LIMIT ``ladder_step`` beyond the first leg's (estimated) entry, its own SL
+        ``ladder_sl_step`` beyond the first leg's SL, volume = leg 1 x ``ladder_ratio`` (floored to the lot step)."""
+        p = state.params
+        assert first.sl is not None
+        buy = first.side == "buy"
+        sign = 1 if buy else -1
+        price = round(close - sign * float(p["ladder_step"]), state.digits)
+        sl = round(first.sl - sign * float(p["ladder_sl_step"]), state.digits)
+        distance = price - sl if buy else sl - price
+        if distance < float(p["min_risk"]) - EPS:
+            state.skip("ladder_risk_out_of_range")
+            return []
+        step = float(p["lot_step"])
+        volume = round(max(math.floor(first.volume * float(p["ladder_ratio"]) / step + 1e-9) * step, step), 2)
+        risk_usd = distance * state.contract_size * volume
+        order_id = state.next_order_id(f"{first.tag}L2", bs.block.block_id)
+        bs.ladder_orders.append(order_id)
+        bs.final_sl, bs.final_side = sl, first.side
+        if is_dev_mode():
+            logger.debug("[%s] %s step2 leg of %s: %s limit %.2f vol %s sl %.2f (leg 1 est %.2f sl %.2f vol %s)",
+                         state.variant, now, first.order_id, first.side, price, volume, sl, close, first.sl,
+                         first.volume)
+        return [PlaceOrder(
+            order_id=order_id, kind="LIMIT", side=first.side, volume=volume, price=price, sl=sl,
+            tp_r_multiple=first.tp_r_multiple, tp_distance=first.tp_distance, tp_reason=first.tp_reason,
+            expires_at=bs.block.expires_at, tag=first.tag, ref=bs.block.block_id,
+            meta={**_meta(state, bs.block, "confirm"), "risk_usd": round(risk_usd, 2),
+                  "risk_pct_actual": round(risk_usd / state.last_balance * 100.0, 3) if state.last_balance else None,
+                  "risk_warning": bool(first.meta.get("risk_warning")), "signal_id": first.order_id, "leg": 2,
+                  "legs": 2, "leg_at": "step"},
+            trail=first.trail, trail_group=first.trail_group,
+            reason_fa=f"پله ۲ سیگنال {first.order_id}: {first.side.capitalize()} Limit در {price:.2f} "
+                      f"({float(p['ladder_step']):g}$ عمیق‌تر از پله ۱)، حد ضرر {sl:.2f}")]
+
+    @staticmethod
+    def _step2_scenario(state: PriceBlocksState, ctx: BarContext, close: float) -> list[Action]:
+        """step2: a decision close beyond the deepest leg's SL invalidates the whole signal (cancel + close)."""
+        out: list[Action] = []
+        for bs in state.blocks:
+            if bs.final_sl is None or not bs.busy:
+                continue
+            legs = ([bs.open_position] if bs.open_position is not None else []) + list(bs.ladder_positions)
+            side = bs.final_side
+            if side is None or not ((close < bs.final_sl - EPS) if side == "buy" else (close > bs.final_sl + EPS)):
+                continue
+            out.extend(CancelOrder(oid, CANCEL_SCENARIO) for oid in bs.ladder_orders)
+            out.extend(ClosePosition(x.position_id) for x in ctx.positions if x.position_id in legs)
+            state.skip(CANCEL_SCENARIO)
+            if is_dev_mode():
+                logger.debug("[%s] %s step2 scenario of %s invalid: close %.2f beyond %.2f", state.variant, ctx.now,
+                             bs.signal_id, close, bs.final_sl)
+            bs.final_sl, bs.final_side = None, None
         return out
 
     @staticmethod
@@ -842,9 +964,11 @@ class PriceBlocksSystem(TradingSystem):
             out = []
             if bs.open_position == event.position_id:
                 bs.open_position, bs.open_tag = None, None
-                # the first leg is out: unfilled extra legs of the signal are withdrawn
-                out = [CancelOrder(oid, CANCEL_FIRST_LEG) for oid in bs.ladder_orders]
-                bs.ladder_orders = []
+                # the first leg is out: unfilled extra legs of the signal are withdrawn -- except step2 after a plain
+                # stop-loss: the deeper leg is the second, deeper entry (user 2026-12-11)
+                if not (state.params.get("entry_ladder") == "step2" and event.reason == EXIT_SL):
+                    out = [CancelOrder(oid, CANCEL_FIRST_LEG) for oid in bs.ladder_orders]
+                    bs.ladder_orders = []
             elif event.position_id in bs.ladder_positions:
                 bs.ladder_positions.remove(event.position_id)
             bs.armed = False

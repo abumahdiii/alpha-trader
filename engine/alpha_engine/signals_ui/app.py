@@ -58,6 +58,7 @@ class StartRequest(BaseModel):
     symbol: str | None = None
     initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
     max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    resume: Literal["fresh", "continue", "ask"] = "fresh"
 
     model_config = {"populate_by_name": True}
 
@@ -69,6 +70,9 @@ class SettingsRequest(BaseModel):
     initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
     max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     risk_pct: float | None = None  # risk per signal (validated in store.write_ui_settings)
+    ladder_step: float | None = None  # fixed-step ladder (Live3-S2), validated in the store
+    ladder_sl_step: float | None = None
+    ladder_ratio: float | None = None
     # session auto-stop rules (validated in store.write_ui_settings)
     stop_consec_enabled: bool | None = None
     stop_consec_count: float | None = None
@@ -125,6 +129,7 @@ class StatusResponse(BaseModel):
     last_error: str | None = None
     polls: int = 0
     daily_stop: bool = False
+    choice_needed: dict[str, Any] | None = None  # start refused until the user picks continue/fresh
     daily_stop_days: list[str] = []
     virtual_pnl_today: float = 0.0
     suggestions_today: int = 0
@@ -280,9 +285,14 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             overrides = {k: (getattr(req, k) if getattr(req, k) is not None else saved.get(k))
                          for k in ("initial_balance", "max_open_risk_pct")}
             overrides["risk_pct"] = float(saved.get("risk_pct", 2.0))  # used by presets with risk-based volume
+            preset_params, _ = system.resolve_params(req.preset) if req.preset in system.variants else ({}, [])
+            if preset_params.get("entry_ladder") == "step2":  # only that ladder reads them (keeps other hashes)
+                for key, default in (("ladder_step", 3.0), ("ladder_sl_step", 3.0), ("ladder_ratio", 2.0)):
+                    overrides[key] = float(saved.get(key, default))  # only the step2 ladder reads them
             overrides.update(store.session_stop_params(saved))  # the settings page's session auto-stop rules
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
-                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides)
+                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
+                             resume=req.resume)
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 

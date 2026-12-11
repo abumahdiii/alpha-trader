@@ -31,6 +31,8 @@ class BlockState:
     ladder_orders: list[str] = field(default_factory=list)  # working extra-leg orders
     ladder_positions: list[int] = field(default_factory=list)  # open extra-leg positions
     signal_id: str | None = None  # current signal group (all legs)
+    final_sl: float | None = None  # step2: SL of the deepest leg (a decision close beyond it ends the signal)
+    final_side: str | None = None  # step2: the signal's side (buy/sell)
     group_net: float = 0.0  # net P&L of the closed legs of the current signal
     pyramided: bool = False  # the pyramid add-on of the current signal was issued
 

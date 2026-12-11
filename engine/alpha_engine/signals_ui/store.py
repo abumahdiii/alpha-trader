@@ -57,6 +57,8 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "max_open_risk_pct": 10.0, "display_tz": "Asia/Tehran",
                                         # risk per signal for presets with risk-based volume (Live 3, 2026-12-11)
                                         "risk_pct": 2.0,
+                                        # fixed-step ladder (Live3-S2, 2026-12-11): leg 2 distance, its SL offset, ratio
+                                        "ladder_step": 3.0, "ladder_sl_step": 3.0, "ladder_ratio": 2.0,
                                         # session auto-stop (user 2026-12-11): each rule on/off + its number
                                         "stop_consec_enabled": True, "stop_consec_count": 2,
                                         "stop_losses_enabled": True, "stop_losses_count": 3,
@@ -152,7 +154,7 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
 
     current = read_ui_settings(data_dir, system)
     errors: list[str] = []
-    for key in ("initial_balance", "max_open_risk_pct", "risk_pct"):
+    for key in ("initial_balance", "max_open_risk_pct", "risk_pct", "ladder_step", "ladder_sl_step", "ladder_ratio"):
         if key in values and values[key] is not None:
             num = _num(values[key])
             if num is None:
@@ -183,6 +185,12 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
         errors.append("سقف ریسک باید بین ۰ و ۱۰۰ درصد باشد.")
     if not (0.1 <= float(current["risk_pct"]) <= 20.0):
         errors.append("ریسک هر سیگنال باید بین ۰٫۱ و ۲۰ درصد باشد.")
+    if not (0.1 <= float(current["ladder_step"]) <= 100.0):
+        errors.append("فاصله پله دوم باید بین ۰٫۱ و ۱۰۰ دلار باشد.")
+    if not (0.0 <= float(current["ladder_sl_step"]) <= 100.0):
+        errors.append("فاصله حد ضرر پله دوم باید بین ۰ و ۱۰۰ دلار باشد.")
+    if not (0.1 <= float(current["ladder_ratio"]) <= 20.0):
+        errors.append("نسبت حجم پله دوم باید بین ۰٫۱ و ۲۰ باشد.")
     if errors:
         raise StoreError(errors)
     _atomic_write(ui_settings_path(data_dir, system),
@@ -415,6 +423,7 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
     suggestions = _read_csv(folder / "suggestions.csv")
     if not suggestions:
         return []
+    suggestions, inherited = _merge_continued(folder, suggestions)
     events: dict[tuple[str, str], list[dict[str, str]]] = {}
     for ev in _read_csv(folder / "events.csv"):
         if ev.get("order_id"):
@@ -426,6 +435,10 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
         sid, oid = row.get("session_id", ""), row.get("order_id", "")
         risk, reward = _risk_reward(row, contracts.get(sid, DEFAULT_CONTRACT_SIZE))
         track = tracking.get((day.isoformat(), sid, oid)) or {}
+        for old in inherited.get((sid, oid), ()):  # a continued session keeps the user's report of the old row
+            if track:
+                break
+            track = tracking.get((day.isoformat(), old, oid)) or {}
         item: dict[str, Any] = {
             "date": day.isoformat(), "mode": "replay" if replay else "live", **row,
             "placed_tehran": tehran(row.get("placed_utc")),
@@ -440,6 +453,83 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
         out.append(item)
     out.sort(key=lambda r: (r.get("placed_utc") or "", r.get("logged_utc") or ""), reverse=True)
     return out
+
+
+def _session_infos(folder: Path) -> dict[str, dict[str, Any]]:
+    """Every ``session-<id>.json`` of a journal folder, by session id."""
+    out: dict[str, dict[str, Any]] = {}
+    for path in sorted(folder.glob("session-*.json")):
+        sid = path.stem[len("session-"):]
+        info = _session_info(folder, sid)
+        if info:
+            out[sid] = info
+    return out
+
+
+def _merge_continued(folder: Path, suggestions: list[dict[str, str]]
+                     ) -> tuple[list[dict[str, str]], dict[tuple[str, str], tuple[str, ...]]]:
+    """Rows of a session that a later session continued (``continues`` in its session file) are replaced by the
+    later session's row of the same order id: one row per order, the original placement data (time, market price,
+    levels) kept, and the old session ids returned (newest first) so the user's tracking carries over."""
+    infos = _session_infos(folder)
+    chains = {sid: tuple(info.get("continues") or ()) for sid, info in infos.items() if info.get("continues")}
+    if not chains:
+        return suggestions, {}
+    by_key = {(r.get("session_id", ""), r.get("order_id", "")): r for r in suggestions}
+    hidden: set[tuple[str, str]] = set()
+    inherited: dict[tuple[str, str], tuple[str, ...]] = {}
+    merged: list[dict[str, str]] = []
+    for row in suggestions:
+        sid, oid = row.get("session_id", ""), row.get("order_id", "")
+        olds = tuple(reversed(chains.get(sid, ())))
+        found = [old for old in olds if (old, oid) in by_key]
+        if found:
+            hidden.update((old, oid) for old in found)
+            inherited[(sid, oid)] = tuple(found)
+            original = by_key[(found[-1], oid)]  # the first session that announced it
+            row = {**original, "session_id": sid, "continued_from": found[-1]}
+        merged.append(row)
+    return [r for r in merged if (r.get("session_id", ""), r.get("order_id", "")) not in hidden], inherited
+
+
+def open_orders(folder: Path, session_id: str) -> list[str]:
+    """Order ids of a session still working or open (virtual) when its journal ends."""
+    state: dict[str, str] = {}
+    for ev in _read_csv(folder / "events.csv"):
+        if ev.get("session_id") != session_id or not ev.get("order_id"):
+            continue
+        kind = ev.get("event") or ""
+        if kind in ("order", "fill", "modify"):
+            state.setdefault(ev["order_id"], "open")
+        elif kind in ("exit", "cancel", "expire"):
+            state[ev["order_id"]] = "done"
+    return [oid for oid, st in state.items() if st == "open"]
+
+
+def continue_candidate(data_dir: Path, system: str, day: dt.date, *, preset: str, params_hash: str,
+                       blocks_sha256: str | None) -> dict[str, Any] | None:
+    """The day's latest live session, when it left orders/positions open (else ``None``): may the new session
+    continue it? Only with the same preset, parameters and blocks (``reasons_fa`` say why not)."""
+    folder = _journal_dir(data_dir, system, day, False)
+    infos = _session_infos(folder)
+    if not infos:
+        return None
+    sid = max(infos)
+    info = infos[sid]
+    pending = open_orders(folder, sid)
+    if not pending:
+        return None
+    reasons: list[str] = []
+    if info.get("preset") != preset:
+        reasons.append(f"پریست جلسه قبلی «{info.get('preset')}» بود.")
+    elif info.get("params_hash") != params_hash:
+        reasons.append("تنظیمات (موجودی، ریسک یا محدودیت‌ها) با جلسه قبلی فرق دارد.")
+    old_sha = ((info.get("inputs") or {}).get("blocks") or {}).get("sha256")
+    if blocks_sha256 is not None and old_sha != blocks_sha256:
+        reasons.append("فایل بلوک با جلسه قبلی فرق دارد.")
+    return {"session_id": sid, "started_at_utc": info.get("started_at_utc"),
+            "run_start_utc": info.get("run_start_utc"), "continues": [*(info.get("continues") or []), sid],
+            "open": len(pending), "preset": info.get("preset"), "continuable": not reasons, "reasons_fa": reasons}
 
 
 def _session_info(folder: Path, session_id: str) -> dict[str, Any]:
@@ -665,6 +755,6 @@ def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> byt
 
 
 __all__ = ["DISPLAY_TZS", "EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
-           "collect", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "parse_day",
+           "collect", "continue_candidate", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "open_orders", "parse_day",
            "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "suggestion_detail",
            "summary", "tehran", "tracking_path", "ui_settings_path", "upsert_tracking", "write_ui_settings"]

@@ -198,6 +198,8 @@ class SystemSession:
         self._decision_cursor_ns = self._start_ns  # decision bars with open < this are done
         self._last_decision_close_ns: int | None = None
         self._pending_closes: dict[int, tuple[str, int]] = {}  # position id -> (reason, first fill bar open ns)
+        # trail groups: group -> (member position ids, best favourable price since the members last changed)
+        self._group_best: dict[str, tuple[tuple[int, ...], float]] = {}
         self._last_bar: tuple[int, float] | None = None  # (open ns, close) of the last processed fill bar
         self.trades: list[TradeRecord] = []
         self.events: list[Event] = []
@@ -591,12 +593,31 @@ class SystemSession:
         assert trail is not None
         if pos.initial_sl is None:
             return
-        r_dist = abs(pos.entry_price - pos.initial_sl)
-        if r_dist <= EPS:
-            return
         buy = pos.order.side == "buy"
         sign = 1 if buy else -1
-        excursion = ((h - pos.entry_price) if buy else (pos.entry_price - l)) / r_dist
+        group = pos.order.trail_group
+        if group is None:
+            entry = pos.entry_price
+            r_dist = abs(pos.entry_price - pos.initial_sl)
+            best_price = h if buy else l
+        else:
+            # one signal's open legs: weighted entry / initial SL; the excursion counts only bars since the members
+            # last changed (a new leg moves the average: older highs/lows are not measured from it)
+            members = [p for p in self._positions.values() if p.order.trail_group == group and p.initial_sl is not None]
+            vol = sum(p.order.volume for p in members)
+            if vol <= EPS:
+                return
+            entry = sum(p.entry_price * p.order.volume for p in members) / vol
+            r_dist = abs(entry - sum(p.initial_sl * p.order.volume for p in members) / vol)  # type: ignore[operator]
+            ids = tuple(sorted(p.position_id for p in members))
+            seen = self._group_best.get(group)
+            best_price = h if buy else l
+            if seen is not None and seen[0] == ids:
+                best_price = max(seen[1], h) if buy else min(seen[1], l)
+            self._group_best[group] = (ids, float(best_price))
+        if r_dist <= EPS:
+            return
+        excursion = ((best_price - entry) if buy else (entry - best_price)) / r_dist
         if excursion > pos.best_r:
             pos.best_r = float(excursion)
         reached = np.floor(excursion / trail.step_r + 1e-9) * trail.step_r
@@ -604,18 +625,18 @@ class SystemSession:
             return
         digits = self.costs.digits
         prev_sl, prev_tp = pos.sl, pos.tp
-        new_sl = round(pos.entry_price + sign * (reached - trail.lock_lag_r) * r_dist, digits)
+        new_sl = round(entry + sign * (reached - trail.lock_lag_r) * r_dist, digits)
         if pos.sl is None or (new_sl > pos.sl + EPS if buy else new_sl < pos.sl - EPS):
             pos.sl = new_sl
         if trail.tp_extend and reached >= trail.tp_extend_from_r - EPS:
-            new_tp = round(pos.entry_price + sign * (reached + trail.tp_ahead_r) * r_dist, digits)
+            new_tp = round(entry + sign * (reached + trail.tp_ahead_r) * r_dist, digits)
             if pos.tp is None or (new_tp > pos.tp + EPS if buy else new_tp < pos.tp - EPS):
                 pos.tp = new_tp
         pos.reached_r = float(reached)
         if pos.sl == prev_sl and pos.tp == prev_tp:
             return
         pos.trail_steps += 1
-        level = round(pos.entry_price + sign * reached * r_dist, digits)
+        level = round(entry + sign * reached * r_dist, digits)
         if self._dev:
             logger.debug("trail %s pos %d at %s: reached %.2fR (%.5f, best %.2fR) sl %s->%s tp %s->%s",
                          pos.order.order_id, pos.position_id, _ts(t), reached, level, pos.best_r, prev_sl, pos.sl,

@@ -126,6 +126,9 @@ class PlaceOrder:
     meta: Mapping[str, Any] = field(default_factory=dict)
     reason_fa: str = ""
     trail: RTrail | None = None
+    # positions with the same ``trail_group`` (the legs of one signal) are trailed TOGETHER: R and the excursion are
+    # measured from their volume-weighted entry and initial SL, so every open leg gets the same new SL/TP
+    trail_group: str | None = None
 
     def __post_init__(self) -> None:
         if not self.order_id:
