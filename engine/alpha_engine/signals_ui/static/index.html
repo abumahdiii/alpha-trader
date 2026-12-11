@@ -413,7 +413,7 @@ function renderStatus(st) {
   c.push(`<span class="chip"><span class="dot ${mc}"></span>${esc(MT5[ms] || ms || "-")}${st.mt5 && st.mt5.login_masked ? ` <span class="ltr">${esc(st.mt5.login_masked)}</span>` : ""}</span>`);
   if (st.symbol) c.push(`<span class="chip ltr">${esc(st.symbol)}</span>`);
   c.push(`<span class="chip" title="از تنظیمات قابل تغییر است">ساعت: ${esc(tzLabel())}</span>`);
-  if (st.preset) c.push(`<span class="chip" title="${esc(st.preset_title_fa || "")}">${esc(st.preset)}</span>`);
+  if (st.preset) c.push(`<span class="chip" title="${esc(st.preset)} — ${esc(st.preset_title_fa || "")}">نسخه: ${esc(presetName(st.preset))}</span>`);
   if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">توقف پیشنهادها در این جلسه</span>`);
   if (st.last_error) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(st.last_error)}">خطا</span>`);
   $("chips").innerHTML = c.join("");
@@ -731,7 +731,7 @@ async function openDetail(s, mode) {
       ${x.actual_entry != null ? kv("ورود / خروج واقعی", `<span class="ltr num">${fmt(x.actual_entry)} → ${fmt(x.actual_exit)}</span>`) : ""}
       ${x.actual_volume != null ? kv("حجم واقعی", `<span class="ltr num">${fmt(x.actual_volume)}</span>`) : ""}
       ${kv("سود/زیان واقعی", money(x.actual_pnl_usd))}${x.note ? kv("یادداشت", esc(x.note)) : ""}</div></div>
-    <div class="dsec"><h4>قواعد نسخه — ${esc(ses.preset || x.preset || "")}</h4>
+    <div class="dsec"><h4>قواعد نسخه — ${esc(presetName(ses.preset || x.preset || ""))} <span class="faint ltr" style="font-weight:normal">${esc(ses.preset || x.preset || "")}</span></h4>
       ${ses.preset_title_fa ? `<div class="muted" style="font-size:12.5px;margin-bottom:6px">${esc(ses.preset_title_fa)}</div>` : ""}<div class="kv">${params}</div></div>
     <div class="dsec"><h4>تاریخچه این سیگنال <span class="faint" style="font-weight:normal">(جدیدترین بالا)</span></h4>${evs ? `<table class="grid"><tr><th style="width:110px">زمان</th><th style="width:80px">رویداد</th><th>پیام</th></tr>${evs}</table>` : `<div class="faint">رویدادی نیست.</div>`}</div>`;
   const canReport = (x.mode || mode) !== "replay";
@@ -768,12 +768,14 @@ $("csvBtn").addEventListener("click", () => { window.location.href = `/api/expor
 // ------------------------------------------------------------------ settings / session
 function renderSettingsPresets(st) {
   const sel = $("preset"); if (sel.options.length || !st.live_presets) return;
-  for (const k of st.live_presets) { const o = document.createElement("option"); o.value = k; o.textContent = k; sel.appendChild(o); }
+  for (const k of st.live_presets) { const o = document.createElement("option"); o.value = k; o.textContent = presetName(k); o.title = k; sel.appendChild(o); }
   if (S.settings && S.settings.preset && st.live_presets.includes(S.settings.preset)) sel.value = S.settings.preset;
   else sel.value = st.live_presets[st.live_presets.length - 1];
   presetHint();
 }
-function presetHint() { const st = S.status || {}; $("presetHint").textContent = (st.preset_titles_fa || {})[$("preset").value] || ""; }
+function presetName(k) { const n = ((S.status || {}).preset_names_fa || {})[k]; return n || k; }
+function presetHint() { const st = S.status || {}; const k = $("preset").value;
+  $("presetHint").textContent = ((st.preset_hints_fa || {})[k] || (st.preset_titles_fa || {})[k] || "") + (k ? ` (${k})` : ""); }
 $("preset").addEventListener("change", presetHint);
 function riskHint() { const b = Number($("balance").value), p = Number($("riskPct").value);
   $("riskHint").textContent = b > 0 && p > 0 ? `حداکثر ${(b * p / 100).toFixed(2)} دلار ریسک هم‌زمان؛ سفارش اضافه پیشنهاد نمی‌شود.` : "۰ = بدون سقف"; }
@@ -858,7 +860,7 @@ async function startSession() {
 }
 function started(r, body) {
   renderStatus(r); S.events = [];
-  toast(`جلسه شروع شد — ${body.preset} · ${body.blocks_file}${body.resume === "continue" ? " (ادامه جلسه قبلی)" : ""}`, "ok"); showPage("dash");
+  toast(`جلسه شروع شد — ${presetName(body.preset)} · ${body.blocks_file}${body.resume === "continue" ? " (ادامه جلسه قبلی)" : ""}`, "ok"); showPage("dash");
 }
 // a restart on a day whose last session left orders/positions open: continue it, or start fresh (user 2026-12-11)
 function askResume(body, c) {

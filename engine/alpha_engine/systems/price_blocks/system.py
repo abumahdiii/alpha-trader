@@ -358,6 +358,27 @@ VARIANT_TITLES_FA = {
     "NC-s50": "بدون تایید، سهم ۵۰/۵۰",
 }
 
+# Short Persian names of the live presets for the signals page (user 2026-12-11: nickname style); the technical id
+# stays in the journals and the details dialog. ``PRESET_HINTS_FA`` = plain-language guidance shown under the list.
+PRESET_NAMES_FA: dict[str, str] = {
+    LIVE_PRESET_1: "مبتدی",
+    LIVE_PRESET_2: "محتاط",
+    LIVE_PRESET_3R: "پرریسک",
+    LIVE_PRESET_3E2: "حرفه‌ای",
+    LIVE_PRESET_3S: "آزمایشی",
+    LIVE_PRESET_3NC: "کمین",
+}
+PRESET_HINTS_FA: dict[str, str] = {
+    LIVE_PRESET_1: "ورود Market بعد از کندل تایید، حجم ثابت ۰٫۰۱ لات، حد سود ۱٫۵R. کم‌ریسک‌ترین؛ برای شروع و آشنایی.",
+    LIVE_PRESET_2: "مثل مبتدی، به‌اضافه خروج زودتر وقتی سناریو باطل شود.",
+    LIVE_PRESET_3R: "یک ورود Market تاییدی با ریسک درصدی و حد ضرر متحرک، بدون حد سود. نوسان نتیجه زیاد است و ورود سریع لازم دارد.",
+    LIVE_PRESET_3E2: "دوپله‌ای با تایید: Market + Limit روی لبه، حد ضرر متحرک. بهترین نتیجه بک‌تست، به شرط ورود سریع "
+                     "(تاخیر کمتر از حدود ۰٫۵ دلار).",
+    LIVE_PRESET_3S: "دوپله‌ای با فاصله ثابت و حجم ۱:۲. در بک‌تست ضعیف بود؛ فقط برای آزمون.",
+    LIVE_PRESET_3NC: "دو Limit از قبل روی لبه نزدیک و لبه دور، بدون تایید؛ حد ضرر متحرک. تاخیر ورود روی آن اثری ندارد؛ "
+                     "وقتی ورود Market شما کند است.",
+}
+
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
@@ -379,6 +400,8 @@ class PriceBlocksSystem(TradingSystem):
     variants: ClassVar[Mapping[str, Mapping[str, Any]]] = VARIANTS
     variant_titles_fa: ClassVar[Mapping[str, str]] = VARIANT_TITLES_FA
     live_presets: ClassVar[tuple[str, ...]] = LIVE_PRESETS
+    preset_names_fa: ClassVar[Mapping[str, str]] = PRESET_NAMES_FA
+    preset_hints_fa: ClassVar[Mapping[str, str]] = PRESET_HINTS_FA
 
     # ------------------------------------------------------------------------------------- inputs
     def load_input(self, name: str, data: bytes, source: str) -> Any:

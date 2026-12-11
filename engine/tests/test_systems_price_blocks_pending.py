@@ -210,3 +210,10 @@ def test_settings_validate_and_store(tmp_path) -> None:
             store.write_ui_settings(tmp_path, SYSTEM.name, bad)
     fresh = store.read_ui_settings(tmp_path / "other", SYSTEM.name)
     assert (fresh["pending_arm"], fresh["pending_near_pct"]) == (3.0, 40.0)
+
+
+def test_every_live_preset_has_a_persian_name_and_hint() -> None:
+    names, hints = SYSTEM.preset_names_fa, SYSTEM.preset_hints_fa
+    assert set(names) == set(hints) == set(SYSTEM.live_presets)
+    assert names[NC] == "کمین" and names["XAU-Blocks-Live3-E2"] == "حرفه‌ای"
+    assert len(set(names.values())) == len(names) and all(hints.values())

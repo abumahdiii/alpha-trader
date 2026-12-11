@@ -468,6 +468,10 @@ class SessionManager:
             "running": running, "system": self.system.name, "signal_only": True,
             "live_presets": list(self.system.live_presets),
             "preset_titles_fa": {p: self.system.variant_titles_fa.get(p, p) for p in self.system.live_presets},
+            "preset_names_fa": {p: getattr(self.system, "preset_names_fa", {}).get(p, p)
+                                for p in self.system.live_presets},
+            "preset_hints_fa": {p: getattr(self.system, "preset_hints_fa", {}).get(p, "")
+                                for p in self.system.live_presets},
             "default_symbol": DEFAULT_SYMBOL, "now_utc": _now_iso(), "mt5": mt5, "last_seq": self.log.last_seq,
             **{k: self._info.get(k) for k in ("mode", "preset", "preset_title_fa", "symbol", "day", "blocks_file",
                                               "session_id", "started_at_utc", "ended_at_utc", "ended_reason",

@@ -111,6 +111,8 @@ class StatusResponse(BaseModel):
     signal_only: bool
     live_presets: list[str]
     preset_titles_fa: dict[str, str]
+    preset_names_fa: dict[str, str] = {}  # short Persian names (2026-12-11)
+    preset_hints_fa: dict[str, str] = {}
     default_symbol: str
     now_utc: str
     mt5: Mt5State
