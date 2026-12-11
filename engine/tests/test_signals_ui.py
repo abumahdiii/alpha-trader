@@ -156,6 +156,7 @@ def test_replay_session_end_to_end_matches_journal_and_backtest(env) -> None:
     st = client.get("/api/status").json()
     assert not st["running"] and st["ended_reason"] == "day_end" and st["mt5"]["state"] == "not_used"
     assert st["day"] == DAY and st["session_id"] == "replay-0000" and st["signal_only"] is True
+    assert st["preset_names_fa"]["XAU-Blocks-Live3-NC"] == "کمین" and set(st["preset_hints_fa"]) == set(st["live_presets"])
 
     events = client.get("/api/events?after=0").json()
     kinds = [e["kind"] for e in events["events"]]

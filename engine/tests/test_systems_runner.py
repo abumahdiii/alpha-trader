@@ -211,9 +211,9 @@ def test_registry_lists_both_systems() -> None:
                                      "V2-S2only", "V2-E", "V2-U", "XAU-Blocks-Live1",
                                      "XAU-Blocks-Live2", "Live1-X", "Live2-R2", "Live3-T", "Live3-T-noTP",
                                      "Live3-E2", "Live3-E2-noTP", "Live3-E3", "Live3-P", "XAU-Blocks-Live3-R",
-                                     "XAU-Blocks-Live3-E2", "XAU-Blocks-Live3-S2", "Live3-E2-g0.5m", "Live3-E2-g0.5f", "Live3-E2-g1m", "Live3-E2-g1f", "Live3-E2-g1.5m", "Live3-E2-g1.5f"}
+                                     "XAU-Blocks-Live3-E2", "XAU-Blocks-Live3-S2", "Live3-E2-g0.5m", "Live3-E2-g0.5f", "Live3-E2-g1m", "Live3-E2-g1f", "Live3-E2-g1.5m", "Live3-E2-g1.5f", "XAU-Blocks-Live3-NC", "NC-a2", "NC-a4", "NC-a5", "NC-s50"}
     assert desc["live_presets"] == ["XAU-Blocks-Live1", "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
-                                                 "XAU-Blocks-Live3-S2"]
+                                                 "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC"]
     legacy = registry.get("stddev_channel")
     assert isinstance(legacy, LegacyStrategySystem) and legacy.kind == "legacy"
     from alpha_engine.backtest.runner import run_backtest

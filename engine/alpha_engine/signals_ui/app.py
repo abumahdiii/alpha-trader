@@ -73,6 +73,8 @@ class SettingsRequest(BaseModel):
     ladder_step: float | None = None  # fixed-step ladder (Live3-S2), validated in the store
     ladder_sl_step: float | None = None
     ladder_ratio: float | None = None
+    pending_arm: float | None = None  # no-confirmation entry (Live3-NC), validated in the store
+    pending_near_pct: float | None = None
     # session auto-stop rules (validated in store.write_ui_settings)
     stop_consec_enabled: bool | None = None
     stop_consec_count: float | None = None
@@ -109,6 +111,8 @@ class StatusResponse(BaseModel):
     signal_only: bool
     live_presets: list[str]
     preset_titles_fa: dict[str, str]
+    preset_names_fa: dict[str, str] = {}  # short Persian names (2026-12-11)
+    preset_hints_fa: dict[str, str] = {}
     default_symbol: str
     now_utc: str
     mt5: Mt5State
@@ -289,6 +293,9 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             if preset_params.get("entry_ladder") == "step2":  # only that ladder reads them (keeps other hashes)
                 for key, default in (("ladder_step", 3.0), ("ladder_sl_step", 3.0), ("ladder_ratio", 2.0)):
                     overrides[key] = float(saved.get(key, default))  # only the step2 ladder reads them
+            if preset_params.get("entry_mode") == "pending":  # only the no-confirmation entry reads them
+                overrides["pending_arm"] = float(saved.get("pending_arm", 3.0))
+                overrides["pending_near_share"] = float(saved.get("pending_near_pct", 40.0)) / 100.0
             overrides.update(store.session_stop_params(saved))  # the settings page's session auto-stop rules
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
                              replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,

@@ -108,6 +108,7 @@ CANCEL_REASONS_FA = {
     CANCEL_RISK_BUDGET: "سقف ریسک پوزیشن‌های باز",
     CANCEL_END_OF_DATA: "پایان روز",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
+    "moved_away": "قیمت از بلوک دور شد",
 }
 EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)",
                    EXIT_INVALIDATED: "سناریو باطل شد", EXIT_TRAIL: "حد ضرر جابه‌جاشده"}
@@ -115,6 +116,8 @@ EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: 
 LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
                     # fixed-step ladder of Live3-S2 (user 2026-12-11)
                     "ladder_step", "ladder_sl_step", "ladder_ratio",
+                    # no-confirmation two-limit entry of Live3-NC (user 2026-12-11)
+                    "pending_arm", "pending_near_share",
                     # session auto-stop rules of the settings page (user 2026-12-11); 0 = rule off
                     "daily_loss_limit", "max_consecutive_losses", "max_daily_losses",
                     "daily_loss_stop_pct", "daily_profit_stop_pct")
@@ -693,9 +696,11 @@ class LiveSystemRunner:
         if final and len(live_trades) != len(trades):
             lines.append(f"{len(trades) - len(live_trades)} پوزیشن تا پایان روز باز ماند و مجازی با آخرین قیمت بسته "
                          "شد؛ پوزیشن واقعی را خودتان مدیریت کنید.")
+        working_limits: list[Any] = []
         if not final:
             pending, positions = self.session.pending_views(), self.session.position_views()
             lines.append(f"هنوز {len(pending)} سفارش فعال و {len(positions)} پوزیشن مجازی باز است.")
+            working_limits = [o for o in pending if o.kind != "MARKET" and o.order_id in self._announced]
         stops = sorted(self._stops_seen)
         if stops:
             lines.append("توقف روزانه: " + "، ".join(stops))
@@ -706,7 +711,24 @@ class LiveSystemRunner:
                          f"{len(self.session.placed_log)}{'' if final else ' (stopped)'}")
         self._emit_alert(alert, journal_row={"event": "summary", "time_utc": iso_z(self.until or self.day_start),
                                              "net_pnl": round(net, 2)})
+        if working_limits:
+            self._limits_left_alert(working_limits)
         return alert
+
+    def _limits_left_alert(self, orders: list[Any]) -> None:
+        """Manual stop with suggested limits still working: the user must delete them in MT5 (no auto window end)."""
+        rows = [f"{o.side.capitalize()} {o.kind.capitalize()} در {_fmt_price(o.price, self.digits)} (بلوک {o.ref})"
+                for o in orders]
+        body = ("جلسه متوقف شد ولی این سفارش‌ها هنوز در انتظارند؛ اگر در MT5 گذاشته‌اید، حذفشان کنید:\n"
+                + "\n".join(rows))
+        title = f"{self._prefix}حذف Limitهای باز {self.symbol}"
+        prices = "، ".join(_fmt_price(o.price, self.digits) for o in orders)
+        alert = Alert("cancel", title, body, self.phase_live, toast=(title, f"حذف کنید: {prices}"),
+                      en=f"STOPPED with {len(orders)} working limit(s): "
+                         + ", ".join(f"{o.side} {o.kind.lower()} {_fmt_price(o.price, self.digits)}" for o in orders)
+                         + " - delete them in MT5")
+        self._emit_alert(alert, journal_row={"event": "limits_left", "time_utc": iso_z(self.until or self.day_start)},
+                         notify=True)
 
     # ------------------------------------------------------------------------------- detection
     def _drain(self, phase: str, snapshot: Snapshot) -> list[Alert]:
@@ -803,6 +825,13 @@ class LiveSystemRunner:
             entry = order.price
         short_title = f"{self._prefix}{side} {order.kind.capitalize()} {self.symbol}"
         short_body = f"نقطه ورود: {_fmt_price(entry, self.digits)}" + (" (با تاخیر)" if late else "")
+        if order.meta and order.meta.get("entry_mode") == "pending" and order.meta.get("leg") == 1:
+            # no-confirmation signal: one toast names both limits (leg 2 follows as its own row)
+            sibling = next((o for o, _ in self.session.placed_log if o.meta
+                            and o.meta.get("signal_id") == order.meta.get("signal_id") and o.meta.get("leg") == 2), None)
+            if sibling is not None:
+                short_body = (f"دو Limit: {_fmt_price(order.price, self.digits)} و "
+                              f"{_fmt_price(sibling.price, self.digits)}" + (" (با تاخیر)" if late else ""))
         alert = Alert("order", title, "\n".join(lines), phase, toast=(short_title, short_body),
                       en=f"ENTRY {side.upper()} {self.symbol} {where} SL {_fmt_price(sl, self.digits)} TP "
                          f"{_fmt_price(tp, self.digits)} vol {order.volume:g} {order.tag} block {order.ref} "

@@ -292,6 +292,10 @@
                 <div class="field"><label>پله ثابت: فاصله حد ضرر پله دوم از حد ضرر پله اول (دلار)</label><input type="number" id="ladSl" min="0" max="100" step="0.5"></div>
                 <div class="field"><label>پله ثابت: نسبت حجم پله دوم به پله اول</label><input type="number" id="ladRatio" min="0.1" max="20" step="0.5">
                   <span class="hint">ریسک کل دو پله تا حد ضرر خودشان = ریسک هر سیگنال.</span></div>
+                <div class="field"><label>بدون تایید: فاصله گذاشتن Limit تا لبه نزدیک (دلار، لایو ۳ بدون تایید)</label><input type="number" id="pendArm" min="0.5" max="20" step="0.5">
+                  <span class="hint">دو Limit وقتی پیشنهاد می‌شوند که قیمت حداکثر این‌قدر تا لبه بلوک فاصله دارد؛ اگر ۲ دلار بیشتر دور شد و پر نشده بودند، برداشته می‌شوند.</span></div>
+                <div class="field"><label>بدون تایید: سهم حجم Limit لبه نزدیک (درصد ریسک سیگنال)</label><input type="number" id="pendNear" min="5" max="95" step="5">
+                  <span class="hint">بقیه ریسک برای Limit لبه دور است (پیش‌فرض ۴۰/۶۰).</span></div>
               </div>
               <h4 style="margin:18px 0 4px;font-size:13.5px">توقف خودکار جلسه</h4>
               <span class="hint muted" style="font-size:12px">با رسیدن به هر قانون فعال، پیشنهادهای در انتظار لغو و در همان جلسه پیشنهاد جدیدی داده نمی‌شود. با شروع دوباره جلسه (مثلا عصر) شمارش از صفر است. درصدها از موجودی حساب در شروع جلسه حساب می‌شوند.</span>
@@ -409,7 +413,7 @@ function renderStatus(st) {
   c.push(`<span class="chip"><span class="dot ${mc}"></span>${esc(MT5[ms] || ms || "-")}${st.mt5 && st.mt5.login_masked ? ` <span class="ltr">${esc(st.mt5.login_masked)}</span>` : ""}</span>`);
   if (st.symbol) c.push(`<span class="chip ltr">${esc(st.symbol)}</span>`);
   c.push(`<span class="chip" title="از تنظیمات قابل تغییر است">ساعت: ${esc(tzLabel())}</span>`);
-  if (st.preset) c.push(`<span class="chip" title="${esc(st.preset_title_fa || "")}">${esc(st.preset)}</span>`);
+  if (st.preset) c.push(`<span class="chip" title="${esc(st.preset)} — ${esc(st.preset_title_fa || "")}">نسخه: ${esc(presetName(st.preset))}</span>`);
   if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">توقف پیشنهادها در این جلسه</span>`);
   if (st.last_error) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(st.last_error)}">خطا</span>`);
   $("chips").innerHTML = c.join("");
@@ -727,7 +731,7 @@ async function openDetail(s, mode) {
       ${x.actual_entry != null ? kv("ورود / خروج واقعی", `<span class="ltr num">${fmt(x.actual_entry)} → ${fmt(x.actual_exit)}</span>`) : ""}
       ${x.actual_volume != null ? kv("حجم واقعی", `<span class="ltr num">${fmt(x.actual_volume)}</span>`) : ""}
       ${kv("سود/زیان واقعی", money(x.actual_pnl_usd))}${x.note ? kv("یادداشت", esc(x.note)) : ""}</div></div>
-    <div class="dsec"><h4>قواعد نسخه — ${esc(ses.preset || x.preset || "")}</h4>
+    <div class="dsec"><h4>قواعد نسخه — ${esc(presetName(ses.preset || x.preset || ""))} <span class="faint ltr" style="font-weight:normal">${esc(ses.preset || x.preset || "")}</span></h4>
       ${ses.preset_title_fa ? `<div class="muted" style="font-size:12.5px;margin-bottom:6px">${esc(ses.preset_title_fa)}</div>` : ""}<div class="kv">${params}</div></div>
     <div class="dsec"><h4>تاریخچه این سیگنال <span class="faint" style="font-weight:normal">(جدیدترین بالا)</span></h4>${evs ? `<table class="grid"><tr><th style="width:110px">زمان</th><th style="width:80px">رویداد</th><th>پیام</th></tr>${evs}</table>` : `<div class="faint">رویدادی نیست.</div>`}</div>`;
   const canReport = (x.mode || mode) !== "replay";
@@ -764,12 +768,14 @@ $("csvBtn").addEventListener("click", () => { window.location.href = `/api/expor
 // ------------------------------------------------------------------ settings / session
 function renderSettingsPresets(st) {
   const sel = $("preset"); if (sel.options.length || !st.live_presets) return;
-  for (const k of st.live_presets) { const o = document.createElement("option"); o.value = k; o.textContent = k; sel.appendChild(o); }
+  for (const k of st.live_presets) { const o = document.createElement("option"); o.value = k; o.textContent = presetName(k); o.title = k; sel.appendChild(o); }
   if (S.settings && S.settings.preset && st.live_presets.includes(S.settings.preset)) sel.value = S.settings.preset;
   else sel.value = st.live_presets[st.live_presets.length - 1];
   presetHint();
 }
-function presetHint() { const st = S.status || {}; $("presetHint").textContent = (st.preset_titles_fa || {})[$("preset").value] || ""; }
+function presetName(k) { const n = ((S.status || {}).preset_names_fa || {})[k]; return n || k; }
+function presetHint() { const st = S.status || {}; const k = $("preset").value;
+  $("presetHint").textContent = ((st.preset_hints_fa || {})[k] || (st.preset_titles_fa || {})[k] || "") + (k ? ` (${k})` : ""); }
 $("preset").addEventListener("change", presetHint);
 function riskHint() { const b = Number($("balance").value), p = Number($("riskPct").value);
   $("riskHint").textContent = b > 0 && p > 0 ? `حداکثر ${(b * p / 100).toFixed(2)} دلار ریسک هم‌زمان؛ سفارش اضافه پیشنهاد نمی‌شود.` : "۰ = بدون سقف"; }
@@ -793,6 +799,8 @@ async function loadSettings() {
   $("ladStep").value = S.settings.ladder_step != null ? S.settings.ladder_step : 3;
   $("ladSl").value = S.settings.ladder_sl_step != null ? S.settings.ladder_sl_step : 3;
   $("ladRatio").value = S.settings.ladder_ratio != null ? S.settings.ladder_ratio : 2;
+  $("pendArm").value = S.settings.pending_arm != null ? S.settings.pending_arm : 3;
+  $("pendNear").value = S.settings.pending_near_pct != null ? S.settings.pending_near_pct : 40;
   for (const [on, onKey, val, valKey] of STOP_FIELDS) { if (S.settings[onKey] != null) $(on).checked = !!S.settings[onKey];
     if (S.settings[valKey] != null) $(val).value = S.settings[valKey]; }
   stopHint();
@@ -812,6 +820,8 @@ function settingsBody() { return { preset: $("preset").value || null, blocks_fil
   ladder_step: $("ladStep").value === "" ? null : Number($("ladStep").value),
   ladder_sl_step: $("ladSl").value === "" ? null : Number($("ladSl").value),
   ladder_ratio: $("ladRatio").value === "" ? null : Number($("ladRatio").value),
+  pending_arm: $("pendArm").value === "" ? null : Number($("pendArm").value),
+  pending_near_pct: $("pendNear").value === "" ? null : Number($("pendNear").value),
   ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])) }; }
 async function saveAll() {
   try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }
@@ -850,7 +860,7 @@ async function startSession() {
 }
 function started(r, body) {
   renderStatus(r); S.events = [];
-  toast(`جلسه شروع شد — ${body.preset} · ${body.blocks_file}${body.resume === "continue" ? " (ادامه جلسه قبلی)" : ""}`, "ok"); showPage("dash");
+  toast(`جلسه شروع شد — ${presetName(body.preset)} · ${body.blocks_file}${body.resume === "continue" ? " (ادامه جلسه قبلی)" : ""}`, "ok"); showPage("dash");
 }
 // a restart on a day whose last session left orders/positions open: continue it, or start fresh (user 2026-12-11)
 function askResume(body, c) {
