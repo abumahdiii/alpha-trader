@@ -106,6 +106,7 @@ CANCEL_REASONS_FA = {
     "daily_loss_limit": "سقف ضرر روزانه",
     CANCEL_ACCOUNT_GUARD: "محافظ روزانه حساب",
     CANCEL_RISK_BUDGET: "سقف ریسک پوزیشن‌های باز",
+    "day_risk": "ضرر احتمالی روز به حد توقف روزانه می‌رسید",
     CANCEL_END_OF_DATA: "پایان روز",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
     "moved_away": "قیمت از بلوک دور شد",

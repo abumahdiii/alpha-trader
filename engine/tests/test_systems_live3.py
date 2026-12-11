@@ -449,3 +449,16 @@ def test_edge2_leg_two_kept_when_one_m1_bar_runs_through_edge_and_stop() -> None
     assert sorted((t.entry_price, t.exit_reason) for t in s.trades) == [(3800.0, "SL"), (3801.0, "SL")]
     assert not [e for e in s.events if isinstance(e, Cancelled) and e.reason == "first_leg_done"]
     assert s.state.day_losses == 1
+# ------------------------------------------------------------------------------ daily stop with open risk
+
+def test_daily_stop_with_open_risk_refuses_an_order_that_could_pass_the_stop() -> None:
+    # Live3-R, risk 2 % -> the confirmed buy risks 0.04 x 450 = 18.00 (+0.16 spread/commission... 1.36 costs)
+    on = session(CONFIRM + [[flat(3801.2)]], "XAU-Blocks-Live3-R",
+                 {"daily_loss_stop_pct": 1.5, "daily_stop_open_risk": True})
+    assert placed(on) == [] and on.day_risk_refused == 1
+    assert [e.reason for e in on.events if isinstance(e, Cancelled)] == ["day_risk"]
+    off = session(CONFIRM + [[flat(3801.2)]], "XAU-Blocks-Live3-R", {"daily_loss_stop_pct": 1.5})
+    assert len(placed(off)) == 1 and off.day_risk_refused == 0
+    roomy = session(CONFIRM + [[flat(3801.2)]], "XAU-Blocks-Live3-R",
+                    {"daily_loss_stop_pct": 3.0, "daily_stop_open_risk": True})
+    assert len(placed(roomy)) == 1  # 18.00 + 1.36 < 30.00

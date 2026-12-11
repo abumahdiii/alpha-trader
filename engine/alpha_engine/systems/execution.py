@@ -78,7 +78,7 @@ import pandas as pd
 
 from ..data.schema import Timeframe
 from ..logging_setup import get_logger, is_dev_mode
-from .account import CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET, AccountConfig, DailyAccountGuard
+from .account import CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_RISK_BUDGET, AccountConfig, DailyAccountGuard
 from .base import BarContext, LoadedInput, RunSpec, TradingSystem
 from .orders import (
     CANCEL_END_OF_DATA,
@@ -213,6 +213,7 @@ class SystemSession:
         self.guard = DailyAccountGuard(self.account)
         self.guard_refused = 0
         self.risk_refused = 0
+        self.day_risk_refused = 0
         self.max_concurrent = 0
         self.decision_bars = 0
         self.fill_bars = 0
@@ -397,6 +398,20 @@ class SystemSession:
                         self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_RISK_BUDGET,
                                              tag=action.tag, ref=action.ref), at_ns)
                         continue
+                if self.account.daily_stop_open_risk and self.account.daily_loss_stop_pct > 0:
+                    day = _day(at_ns if day_ns is None else day_ns)
+                    start_balance, day_pnl = self.guard.today(day, self.balance)
+                    limit = -self.account.daily_loss_stop_pct / 100.0 * start_balance
+                    worst = day_pnl - self.open_risk_usd() - (est_risk or 0.0) - self._order_costs(action)
+                    if est_risk is None or worst <= limit + EPS:
+                        self.day_risk_refused += 1
+                        if self._dev:
+                            logger.debug("order %s refused: day worst case %.2f (closed %.2f, open risk %.2f, new %s) "
+                                         "<= daily stop %.2f", action.order_id, worst, day_pnl, self.open_risk_usd(),
+                                         est_risk, limit)
+                        self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_DAY_RISK,
+                                             tag=action.tag, ref=action.ref), at_ns)
+                        continue
                 self._orders[action.order_id] = _WorkingOrder(order=action, placed_ns=at_ns,
                                                               live_from_ns=live_from_ns, activated_ns=None,
                                                               est_risk_usd=est_risk)
@@ -430,6 +445,11 @@ class SystemSession:
         if ref is None:
             return None
         return abs(ref - order.sl) * size
+
+    def _order_costs(self, order: PlaceOrder) -> float:
+        """Estimated round-trip costs of an order (fallback spread + commission), USD."""
+        _, spread, commission, _ = self.costs.pnl(order.side, 0.0, 0.0, order.volume, self.costs.fallback_spread)
+        return spread + commission
 
     def _cancel(self, order_id: str, at_ns: int, reason: str) -> None:
         working = self._orders.pop(order_id, None)

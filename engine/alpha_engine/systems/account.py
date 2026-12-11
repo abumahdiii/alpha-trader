@@ -33,6 +33,15 @@ close. Worked example: balance 1000, budget 10 % = 100 USD; 0.01 lot of gold, th
 and 8.20 (= 28.70 USD) and a new sell risking 12.00 -> 40.70 <= 100 -> accepted. With a 3 % budget (30 USD) the
 new sell is refused.
 
+Daily stop with open risk (opt-in: ``daily_stop_open_risk`` and ``daily_loss_stop_pct`` > 0)
+---------------------------------------------------------------------------------------
+A new order is refused (``Cancelled``, reason ``day_risk``) when the WORST case of the UTC day would pass the daily
+loss stop: ``closed day P&L - (current risk of the open positions + risk of the working orders) - (risk + estimated
+costs of the new order) <= -daily_loss_stop_pct % x day-start balance``. The current risk of a position is 0 once its
+SL is at/beyond the entry. Worked example: balance 1000, stop 3 % (-30), today -19.20 closed, one open position still
+risking 8.00; a new order risking 15.00 + 0.62 costs -> -19.20 - 8.00 - 15.62 = -42.82 <= -30 -> refused; a new order
+risking 2.00 + 0.30 -> -29.50 -> accepted.
+
 Per-trade percentages
 ---------------------
 :func:`pct_to_price_distance` converts a percentage of the CURRENT closed balance into a price distance for the
@@ -52,6 +61,7 @@ from ..strategy.params import ParamSpec
 
 CANCEL_ACCOUNT_GUARD = "account_guard"
 CANCEL_RISK_BUDGET = "risk_budget"
+CANCEL_DAY_RISK = "day_risk"
 EPS = 1e-9
 
 ACCOUNT_PARAM_SPECS: tuple[ParamSpec, ...] = (
@@ -67,6 +77,10 @@ ACCOUNT_PARAM_SPECS: tuple[ParamSpec, ...] = (
               label_fa="خروج دستی در سود به درصد موجودی (۰ = خاموش)"),
     ParamSpec(name="max_open_risk_pct", type="float", default=0.0, min=0.0, max=100.0,
               label_fa="سقف ریسک پوزیشن‌ها و سفارش‌های باز (درصد موجودی، ۰ = خاموش)"),
+    ParamSpec(name="daily_stop_open_risk", type="bool", default=False,
+              label_fa="توقف روزانه با حساب ریسک باز",
+              description_fa="سفارشی که اگر همه پوزیشن‌های باز و خودش حد ضرر بخورند ضرر روز را به حد توقف روزانه برساند، "
+                             "رد می‌شود"),
 )
 
 
@@ -76,13 +90,15 @@ class AccountConfig:
     daily_loss_stop_pct: float = 0.0
     daily_profit_stop_pct: float = 0.0
     max_open_risk_pct: float = 0.0
+    daily_stop_open_risk: bool = False
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> AccountConfig:
         return cls(initial_balance=float(params.get("initial_balance", 1000.0)),
                    daily_loss_stop_pct=float(params.get("daily_loss_stop_pct", 0.0)),
                    daily_profit_stop_pct=float(params.get("daily_profit_stop_pct", 0.0)),
-                   max_open_risk_pct=float(params.get("max_open_risk_pct", 0.0)))
+                   max_open_risk_pct=float(params.get("max_open_risk_pct", 0.0)),
+                   daily_stop_open_risk=bool(params.get("daily_stop_open_risk", False)))
 
     def risk_budget(self, balance: float) -> float | None:
         """USD budget for open + working risk at ``balance``; ``None`` when the cap is off."""
@@ -118,6 +134,12 @@ class DailyAccountGuard:
             return "profit"
         return None
 
+    def today(self, day: dt.date, balance: float) -> tuple[float, float]:
+        """``(day-start balance, closed P&L)`` of ``day`` (no exit yet that day -> ``(balance, 0)``)."""
+        if self.day == day:
+            return self.day_start_balance, self.day_pnl
+        return balance, 0.0
+
     def blocked(self, day: dt.date) -> bool:
         return day in self.stopped
 
@@ -131,5 +153,5 @@ def pct_to_price_distance(balance: float, pct: float, contract_size: float, volu
     return round(distance, digits) if digits is not None else distance
 
 
-__all__ = ["ACCOUNT_PARAM_SPECS", "AccountConfig", "CANCEL_ACCOUNT_GUARD", "CANCEL_RISK_BUDGET", "DailyAccountGuard",
+__all__ = ["ACCOUNT_PARAM_SPECS", "AccountConfig", "CANCEL_ACCOUNT_GUARD", "CANCEL_DAY_RISK", "CANCEL_RISK_BUDGET", "DailyAccountGuard",
            "pct_to_price_distance"]
