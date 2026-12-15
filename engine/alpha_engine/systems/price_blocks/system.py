@@ -83,7 +83,7 @@ from ...data.schema import Timeframe
 from ...data.symbols import SymbolSpec
 from ...logging_setup import get_logger, is_dev_mode
 from ...strategy.params import ParamSchema, ParamSpec
-from ..account import ACCOUNT_PARAM_SPECS, CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET, pct_to_price_distance
+from ..account import ACCOUNT_PARAM_SPECS, CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_RISK_BUDGET, pct_to_price_distance
 from ..base import BarContext, InputSpec, LoadedInput, RunSpec, TradingSystem
 from ..orders import (
     EXIT_MANUAL,
@@ -1115,7 +1115,8 @@ class PriceBlocksSystem(TradingSystem):
             elif event.order_id in bs.ladder_orders:
                 bs.ladder_orders.remove(event.order_id)
             if (isinstance(event, Cancelled)
-                    and event.reason in (CANCEL_DAILY_LOSS, CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET)
+                    and event.reason in (CANCEL_DAILY_LOSS, CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET,
+                                     CANCEL_DAY_RISK)
                     and event.tag == "S2" and primary):
                 bs.s2_placed = False  # the pullback may be re-placed once the daily stop is over
             return out

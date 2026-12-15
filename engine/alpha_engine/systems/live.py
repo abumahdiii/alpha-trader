@@ -10,6 +10,9 @@ UTC day at a time, and turns what the session does into Persian suggestions for 
 * ``Modified`` (R-step trail) -> "move your SL/TP" alert (the user manages the real position by hand);
   ``Filled`` -> journal + console only (the virtual entry the backtest would have made);
 * a session stop (core account guard or the system's own loss-count cap) -> "توقف پیشنهادها در این جلسه"; a new session counts from zero.
+  Exception: the shared daily account loss limit (``day_limit_usd`` with ``day_carry_pnl``, the loss of the day's
+  earlier sessions OF THE SAME ACCOUNT, ``day_group``; stop reason ``day_loss``) belongs to that account for the whole
+  UTC day -- new sessions of that account are refused too; another account starts its own group.
 
 Only the system's :attr:`~alpha_engine.systems.base.TradingSystem.live_presets` may run live, and the system's
 ``live_readiness`` hook must accept the inputs (price blocks: at least one block valid today).
@@ -72,7 +75,7 @@ from ..data.schema import Timeframe, iso_z
 from ..data.symbols import SymbolSpec
 from ..logging_setup import get_logger, is_dev_mode
 from ..strategy.params import params_hash
-from .account import CANCEL_ACCOUNT_GUARD, CANCEL_RISK_BUDGET
+from .account import CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_RISK_BUDGET, STOP_DAY_LOSS
 from .base import LoadedInput, RunSpec, TradingSystem
 from .execution import SystemSession
 from .orders import (
@@ -106,6 +109,7 @@ CANCEL_REASONS_FA = {
     "daily_loss_limit": "سقف ضرر روزانه",
     CANCEL_ACCOUNT_GUARD: "محافظ روزانه حساب",
     CANCEL_RISK_BUDGET: "سقف ریسک پوزیشن‌های باز",
+    CANCEL_DAY_RISK: "ضرر احتمالی روز به حد توقف روزانه می‌رسید",
     CANCEL_END_OF_DATA: "پایان روز",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
     "moved_away": "قیمت از بلوک دور شد",
@@ -120,7 +124,9 @@ LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
                     "pending_arm", "pending_near_share",
                     # session auto-stop rules of the settings page (user 2026-12-11); 0 = rule off
                     "daily_loss_limit", "max_consecutive_losses", "max_daily_losses",
-                    "daily_loss_stop_pct", "daily_profit_stop_pct")
+                    "daily_loss_stop_pct", "daily_profit_stop_pct",
+                    # worst-case daily check with the open risk (user 2026-12-15)
+                    "daily_stop_open_risk")
 
 
 class LiveRefused(ValueError):
@@ -473,7 +479,8 @@ class LiveSystemRunner:
                  day: dt.date, started_at: pd.Timestamp, journal: Journal, notifier: Notifier,
                  symbol_spec: SymbolSpec | None = None, replay: bool = False, start_mode: str = "day",
                  overrides: Mapping[str, Any] | None = None, run_from: pd.Timestamp | None = None,
-                 continues: Sequence[str] = ()) -> None:
+                 continues: Sequence[str] = (), day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
+                 day_start_balance: float | None = None, day_group: str | None = None) -> None:
         if start_mode not in ("day", "now", "continue"):
             raise ValueError(f"unknown start_mode {start_mode!r}")
         if (start_mode == "continue") != (run_from is not None):
@@ -527,7 +534,15 @@ class LiveSystemRunner:
         else:
             run_start = max(self.day_start, floor_to(self.started_at, system.decision_timeframe))
         self.run = RunSpec(symbol=symbol, start=run_start, end=self.day_end, variant=preset, costs=self.costs)
-        self.session = SystemSession(system, params, self.inputs, self.run)
+        # shared daily account loss limit (user 2026-12-15; 0 = off): the loss of this UTC day's earlier sessions
+        # (carry) counts against one limit for the whole day; runtime only, so params_hash is unchanged
+        self.day_carry_pnl = float(day_carry_pnl)
+        self.day_limit_usd = max(0.0, float(day_limit_usd))
+        self.day_start_balance = None if day_start_balance is None else float(day_start_balance)
+        # day-account group (user 2026-12-15): id of the first session of this account today (None = this session)
+        self.day_group = str(day_group) if day_group else journal.session_id
+        self.session = SystemSession(system, params, self.inputs, self.run, day_carry_pnl=self.day_carry_pnl,
+                                     day_limit_usd=self.day_limit_usd)
         self.until: pd.Timestamp | None = None
         self.warmed_up = False
         self.finished = False
@@ -562,7 +577,9 @@ class LiveSystemRunner:
                 "inputs": {k: {"source": v.source, "sha256": v.sha256, "files": list(v.files)}
                            for k, v in self.inputs.items()},
                 "costs": self.costs.to_dict(), "signal_only": True, "start_mode": self.start_mode,
-                "run_start_utc": iso_z(self.run.start), "continues": list(self.continues)}
+                "run_start_utc": iso_z(self.run.start), "continues": list(self.continues),
+                "day_start_balance": self.day_start_balance, "day_carry_pnl": round(self.day_carry_pnl, 2),
+                "day_limit_usd": round(self.day_limit_usd, 2), "day_group": self.day_group}
 
     def warm_up(self, snapshot: Snapshot) -> list[Alert]:
         """Replay the closed bars up to the start (journal-only), then announce the current picture once."""
@@ -961,13 +978,23 @@ class LiveSystemRunner:
                 continue
             self._stops_seen.add(day)
             why = self._stop_reason_fa(reason)
-            # the stop belongs to THIS session only (start_mode "now"): a new session counts from zero
-            body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و در این جلسه پیشنهاد جدیدی داده نمی‌شود. "
-                    "برای ادامه در ساعت دیگر، جلسه را متوقف و دوباره شروع کنید (شمارش از صفر). "
-                    "پوزیشن‌های باز را خودتان مدیریت کنید.")
-            alert = Alert("stop", f"{self._prefix}توقف پیشنهادها در این جلسه", body, phase,
-                          toast=(f"{self._prefix}توقف پیشنهادها در این جلسه", "برای ادامه، جلسه جدید شروع کنید"),
-                          en=f"SESSION STOP {day} ({reason}): no new suggestions in this session")
+            if reason == STOP_DAY_LOSS:
+                # the shared daily account limit belongs to the whole UTC day: new sessions today are refused too
+                body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز (روز UTC، ساعت ۰۳:۳۰ تهران) "
+                        "پیشنهاد جدیدی داده نمی‌شود. برای همین حساب امروز جلسه جدید شروع نمی‌شود. "
+                        "برای حساب دیگر، جلسه را شروع کنید و «حساب دیگر» را انتخاب کنید. "
+                        "پوزیشن‌های باز را خودتان مدیریت کنید.")
+                toast = (f"{self._prefix}توقف پیشنهادها برای این حساب تا پایان روز", "حد ضرر روزانه حساب پر شد")
+                en = (f"DAY STOP {day} ({reason}): daily account loss limit reached, no new session of this account "
+                      "today")
+            else:
+                # the stop belongs to THIS session only (start_mode "now"): a new session counts from zero
+                body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و در این جلسه پیشنهاد جدیدی داده نمی‌شود. "
+                        "برای ادامه در ساعت دیگر، جلسه را متوقف و دوباره شروع کنید (شمارش از صفر). "
+                        "پوزیشن‌های باز را خودتان مدیریت کنید.")
+                toast = (f"{self._prefix}توقف پیشنهادها در این جلسه", "برای ادامه، جلسه جدید شروع کنید")
+                en = f"SESSION STOP {day} ({reason}): no new suggestions in this session"
+            alert = Alert("stop", toast[0], body, phase, toast=toast, en=en)
             self._emit_alert(alert, journal_row={"event": "daily_stop", "time_utc": iso_z(self.until or self.day_start),
                                                  "reason": reason}, notify=phase != "warmup")
             if phase != "warmup":
@@ -980,6 +1007,9 @@ class LiveSystemRunner:
             return f"حد ضرر جلسه ({float(p.get('daily_loss_stop_pct', 0)):g}٪ موجودی)"
         if reason == "profit":
             return f"حد سود جلسه ({float(p.get('daily_profit_stop_pct', 0)):g}٪ موجودی)"
+        if reason == STOP_DAY_LOSS:
+            return (f"حد ضرر روزانه حساب ({self.day_limit_usd:.2f}$؛ ضرر جلسه‌های قبلی امروز "
+                    f"{self.day_carry_pnl:+.2f}$)")
         if reason == "daily_loss_limit":
             parts = []
             if int(p.get("max_consecutive_losses", 0) or 0) > 0:
