@@ -33,14 +33,33 @@ close. Worked example: balance 1000, budget 10 % = 100 USD; 0.01 lot of gold, th
 and 8.20 (= 28.70 USD) and a new sell risking 12.00 -> 40.70 <= 100 -> accepted. With a 3 % budget (30 USD) the
 new sell is refused.
 
-Daily stop with open risk (opt-in: ``daily_stop_open_risk`` and ``daily_loss_stop_pct`` > 0)
+Daily stop with open risk (opt-in: ``daily_stop_open_risk`` and a loss limit: ``daily_loss_stop_pct`` > 0 and/or
+the shared daily limit below)
 ---------------------------------------------------------------------------------------
 A new order is refused (``Cancelled``, reason ``day_risk``) when the WORST case of the UTC day would pass the daily
 loss stop: ``closed day P&L - (current risk of the open positions + risk of the working orders) - (risk + estimated
-costs of the new order) <= -daily_loss_stop_pct % x day-start balance``. The current risk of a position is 0 once its
+costs of the new order) <= -daily_loss_stop_pct % x day-start balance`` (or ``<= -day_limit_usd - carry_pnl`` for
+the shared limit; the tighter one wins). The current risk of a position is 0 once its
 SL is at/beyond the entry. Worked example: balance 1000, stop 3 % (-30), today -19.20 closed, one open position still
 risking 8.00; a new order risking 15.00 + 0.62 costs -> -19.20 - 8.00 - 15.62 = -42.82 <= -30 -> refused; a new order
 risking 2.00 + 0.30 -> -29.50 -> accepted.
+
+Shared daily account loss limit (opt-in, runtime only: ``day_limit_usd`` > 0 on the guard)
+-------------------------------------------------------------------------------------
+Not a system parameter (so presets, ``params_hash`` and the live "continue" matching are unchanged): the live
+runner sets it for the run's UTC day (``limit_day``). A prop/competition account has ONE daily loss limit for all
+sessions of the day, so the loss of the day's EARLIER sessions (``carry_pnl``, from the user's report or the virtual
+result) is carried in: ``carry_pnl + day_pnl <= -day_limit_usd`` -> stop (reason ``day_loss``), independent of the
+per-session rules above (whichever is hit first stops the session). With ``daily_stop_open_risk`` the worst-case
+check uses the TIGHTER of the session stop (if on) and the shared limit (if on).
+
+Worked example: day-start balance 2500, shared limit 7 % -> 175.00 USD. The morning session lost -120.40, so the
+evening session starts with carry -120.40 and 54.60 of room. Its exits -30.00 then -25.10: -120.40 - 55.10 =
+-175.50 <= -175.00 -> stopped (``day_loss``). With the open-risk check on and the session stop at 3 % of the
+session balance 2500 (-75.00) on too: after the -30.00 exit, nothing else open, a new order risking 20.00 + 0.62
+costs -> session worst case -30.00 - 20.62 = -50.62 > -75.00 and shared worst case -120.40 - 50.62 = -171.02 >
+-175.00 -> accepted; one risking 25.00 + 0.62 -> session -55.62 (fine) but shared -176.02 <= -175.00 -> refused
+(``day_risk``): the shared limit is the tighter one here.
 
 Per-trade percentages
 ---------------------
@@ -62,6 +81,7 @@ from ..strategy.params import ParamSpec
 CANCEL_ACCOUNT_GUARD = "account_guard"
 CANCEL_RISK_BUDGET = "risk_budget"
 CANCEL_DAY_RISK = "day_risk"
+STOP_DAY_LOSS = "day_loss"  # the shared daily account loss limit (carry of earlier sessions)
 EPS = 1e-9
 
 ACCOUNT_PARAM_SPECS: tuple[ParamSpec, ...] = (
@@ -115,14 +135,31 @@ class DailyAccountGuard:
     day: dt.date | None = None
     day_start_balance: float = 0.0
     day_pnl: float = 0.0
-    stopped: dict[dt.date, str] = field(default_factory=dict)  # day -> "loss" | "profit"
+    stopped: dict[dt.date, str] = field(default_factory=dict)  # day -> "loss" | "profit" | "day_loss"
+    # shared daily account loss limit (runtime, not a param): loss of the day's earlier sessions + USD limit;
+    # both apply to ``limit_day`` only (None = every day). ``day_limit_usd`` 0 = off.
+    carry_pnl: float = 0.0
+    day_limit_usd: float = 0.0
+    limit_day: dt.date | None = None
+
+    def shared(self, day: dt.date) -> tuple[float, float]:
+        """``(carry, limit USD)`` of the shared daily limit on ``day`` (``(0, 0)`` = off that day)."""
+        if self.day_limit_usd > 0 and (self.limit_day is None or self.limit_day == day):
+            return self.carry_pnl, self.day_limit_usd
+        return 0.0, 0.0
 
     def on_exit(self, day: dt.date, net_pnl: float, balance_before: float) -> str | None:
         """Account one closed trade; return the stop reason when this exit triggers a NEW stop."""
         if self.day != day:
             self.day, self.day_start_balance, self.day_pnl = day, balance_before, 0.0
         self.day_pnl += net_pnl
-        if not self.config.guard_enabled or day in self.stopped:
+        if day in self.stopped:
+            return None
+        carry, limit = self.shared(day)
+        if limit > 0 and carry + self.day_pnl <= -limit + EPS:  # checked first: it also refuses new sessions today
+            self.stopped[day] = STOP_DAY_LOSS
+            return STOP_DAY_LOSS
+        if not self.config.guard_enabled:
             return None
         base = self.day_start_balance
         if self.config.daily_loss_stop_pct > 0 and self.day_pnl <= -self.config.daily_loss_stop_pct / 100.0 * base + EPS:
@@ -140,6 +177,18 @@ class DailyAccountGuard:
             return self.day_start_balance, self.day_pnl
         return balance, 0.0
 
+    def loss_floors(self, day: dt.date, balance: float) -> list[float]:
+        """The day-P&L floors (negative USD, on THIS run's closed day P&L) of every active loss limit on ``day``:
+        the session stop ``-pct x day-start balance`` and the shared ``-limit - carry``. Empty = no loss limit."""
+        start_balance, _ = self.today(day, balance)
+        out = []
+        if self.config.daily_loss_stop_pct > 0:
+            out.append(-self.config.daily_loss_stop_pct / 100.0 * start_balance)
+        carry, limit = self.shared(day)
+        if limit > 0:
+            out.append(-limit - carry)
+        return out
+
     def blocked(self, day: dt.date) -> bool:
         return day in self.stopped
 
@@ -154,4 +203,4 @@ def pct_to_price_distance(balance: float, pct: float, contract_size: float, volu
 
 
 __all__ = ["ACCOUNT_PARAM_SPECS", "AccountConfig", "CANCEL_ACCOUNT_GUARD", "CANCEL_DAY_RISK", "CANCEL_RISK_BUDGET", "DailyAccountGuard",
-           "pct_to_price_distance"]
+           "STOP_DAY_LOSS", "pct_to_price_distance"]

@@ -42,6 +42,11 @@ Open positions keep running to their own exits. A position whose fill is already
 Open-risk budget (``max_open_risk_pct`` > 0, :mod:`alpha_engine.systems.account`): a new order whose estimated
 risk would take open positions + working orders past the budget is refused (``Cancelled``, reason ``risk_budget``).
 
+Shared daily account loss limit (live only, ``day_carry_pnl`` / ``day_limit_usd`` keyword args, off by default):
+the loss of the day's earlier sessions is carried into the guard; reaching ``-day_limit_usd`` stops like the
+daily guard (reason ``day_loss``) and, with ``daily_stop_open_risk``, the worst-case refusal (``day_risk``) uses the
+tighter of the session stop and this limit. See :mod:`alpha_engine.systems.account` for the worked example.
+
 R-step trail (``PlaceOrder.trail``, :class:`~alpha_engine.systems.orders.RTrail`): after a fill bar's exits were
 checked with the CURRENT levels, a surviving position's favourable excursion (bar high for a buy, low for a sell)
 may move its SL/TP; the new levels act from the next bar and a :class:`~alpha_engine.systems.orders.Modified` event
@@ -179,7 +184,7 @@ class SystemSession:
     """Incremental execution of one trading system (see module docstring)."""
 
     def __init__(self, system: TradingSystem, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput],
-                 run: RunSpec) -> None:
+                 run: RunSpec, *, day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0) -> None:
         self.system = system
         self.params = dict(params)
         self.run = run
@@ -210,7 +215,10 @@ class SystemSession:
         self.orders_placed = 0
         self.account = AccountConfig.from_params(self.params)
         self.balance = self.account.initial_balance
-        self.guard = DailyAccountGuard(self.account)
+        # shared daily account loss limit (live runner only; 0 = off, so backtests are unchanged): applies to the
+        # UTC day of the run start, with the loss of that day's earlier sessions carried in
+        self.guard = DailyAccountGuard(self.account, carry_pnl=float(day_carry_pnl),
+                                       day_limit_usd=max(0.0, float(day_limit_usd)), limit_day=_day(self._start_ns))
         self.guard_refused = 0
         self.risk_refused = 0
         self.day_risk_refused = 0
@@ -398,10 +406,11 @@ class SystemSession:
                         self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_RISK_BUDGET,
                                              tag=action.tag, ref=action.ref), at_ns)
                         continue
-                if self.account.daily_stop_open_risk and self.account.daily_loss_stop_pct > 0:
-                    day = _day(at_ns if day_ns is None else day_ns)
-                    start_balance, day_pnl = self.guard.today(day, self.balance)
-                    limit = -self.account.daily_loss_stop_pct / 100.0 * start_balance
+                day = _day(at_ns if day_ns is None else day_ns)
+                floors = self.guard.loss_floors(day, self.balance) if self.account.daily_stop_open_risk else []
+                if floors:  # session stop and/or shared daily limit: the tighter (higher) floor decides
+                    _, day_pnl = self.guard.today(day, self.balance)
+                    limit = max(floors)
                     worst = day_pnl - self.open_risk_usd() - (est_risk or 0.0) - self._order_costs(action)
                     if est_risk is None or worst <= limit + EPS:
                         self.day_risk_refused += 1

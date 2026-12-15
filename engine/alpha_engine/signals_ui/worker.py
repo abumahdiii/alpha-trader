@@ -13,7 +13,12 @@ attach) and the loops :func:`~alpha_engine.systems.live.run_live` / :func:`~alph
   immediate); a replay with a speed stops between bars. On Stop the interim day summary is printed, as on Ctrl+C;
 * :meth:`SessionManager.refresh` ("check now"): wakes the live loop for an immediate poll and returns the market
   picture (:meth:`LiveSystemRunner.market_view`) once that poll is done;
-* account settings (balance, open-risk budget) from the settings page passed to the runner as overrides.
+* account settings (balance, open-risk budget) from the settings page passed to the runner as overrides;
+* the shared daily account loss limit (``day_loss_pct``, user 2026-12-15): at every start (fresh, continue, replay)
+  the loss of the day's earlier sessions (:func:`~alpha_engine.signals_ui.store.day_carry`, without the sessions a
+  "continue" rebuilds) is carried into the runner; a start is refused when it already used the whole limit, and the
+  status reports ``day_guard`` (limit, carry, this session's closed P&L). Example: base 2500, 7 % -> 175.00; the
+  morning lost 180.00 -> an evening start is refused until the next UTC day (03:30 Tehran).
 
 The day ends at 24:00 UTC exactly as in the CLI; then the session is over (``ended_reason = "day_end"``) and a new
 day needs a new start (with that day's block file).
@@ -39,6 +44,7 @@ from ..data.cache import OhlcvCache
 from ..data.schema import iso_z
 from ..data.symbols import validate_symbol_name
 from ..logging_setup import ROOT_LOGGER_NAME, get_logger, is_dev_mode
+from ..systems.account import STOP_DAY_LOSS
 from ..systems.base import TradingSystem
 from ..systems.live import (
     ConsoleNotifier,
@@ -64,6 +70,7 @@ DEFAULT_SYSTEM = "price_blocks"
 DEFAULT_SYMBOL = "XAUUSD.x"
 EVENT_LOG_SIZE = 3000
 DAY_END_MESSAGE_FA = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید."
+DAY_LIMIT_EPS = 1e-9
 
 
 class StartRefused(ValueError):
@@ -209,6 +216,7 @@ class SessionManager:
         self._runner: LiveSystemRunner | None = None
         self._loop_state = LiveLoopState()
         self._info: dict[str, Any] = {}
+        self._day_guard: dict[str, Any] = {}  # shared daily account limit of the current session ({} = off)
         self._mt5: dict[str, Any] = {"state": "not_used"}
         self._handler: _ErrorHandler | None = None
 
@@ -222,10 +230,12 @@ class SessionManager:
     # ------------------------------------------------------------------------------------ start
     def start(self, *, preset: str, blocks_file: str, mode: str = "live", replay_date: str | None = None,
               from_time: str | None = None, symbol: str | None = None,
-              overrides: dict[str, Any] | None = None, resume: str = "fresh") -> dict[str, Any]:
+              overrides: dict[str, Any] | None = None, resume: str = "fresh",
+              day_loss_pct: float | None = None) -> dict[str, Any]:
         """``resume`` (live only; user decision 2026-12-11): ``fresh`` = start from now; ``continue`` = continue the
         day's latest session (same orders, busy blocks, open risk, daily counts); ``ask`` = when that session left
-        orders/positions open, start nothing and return ``choice_needed`` so the page can ask the user."""
+        orders/positions open, start nothing and return ``choice_needed`` so the page can ask the user.
+        ``day_loss_pct`` (None/0 = off): the shared daily account loss limit, % of the day-start balance."""
         with self._lock:
             if resume not in ("fresh", "continue", "ask"):
                 raise StartRefused([f"حالت شروع نامعتبر: {resume}"])
@@ -257,11 +267,17 @@ class SessionManager:
                     raise StartRefused(exc.messages_fa) from None
             notifier = UiNotifier(self.log, self._notifier_factory())
             now = pd.Timestamp.now(tz="UTC")
+            journal_day = replay_day or now.date()
+            # computed BEFORE the first build: a replay journal starts fresh (the earlier replay's rows are its carry)
+            day0 = self._day_limit(preset, overrides, day_loss_pct, journal_day, replay_day is not None, ())
+            if replay_day is not None:
+                self._check_day_limit(day0)
             try:
                 runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
                                                  settings=self.settings, notifier=notifier, replay_day=replay_day,
                                                  from_offset=from_offset, start_mode="now", overrides=overrides,
-                                                 now=now)
+                                                 now=now, **self._day_kwargs(day0))
+                day_guard = day0
                 cand = None
                 if replay_day is None and resume != "fresh":
                     blocks_in = runner.inputs.get("blocks")
@@ -277,11 +293,18 @@ class SessionManager:
                         raise StartRefused(["جلسه قبلی امروز کار بازی ندارد که ادامه داده شود؛ شروع تازه بزنید."])
                     if not cand["continuable"]:
                         raise StartRefused(["ادامه جلسه قبلی ممکن نیست:", *cand["reasons_fa"]])
+                    # the continued sessions are replayed inside the new one: not carried
+                    day_guard = self._day_limit(preset, overrides, day_loss_pct, journal_day, False,
+                                                tuple(cand["continues"]))
+                    self._check_day_limit(day_guard)
                     run_from = pd.Timestamp(cand["run_start_utc"] or cand["started_at_utc"])
                     runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
                                                      settings=self.settings, notifier=notifier, start_mode="continue",
                                                      overrides=overrides, now=now, run_from=run_from,
-                                                     continues=tuple(cand["continues"]))
+                                                     continues=tuple(cand["continues"]),
+                                                     **self._day_kwargs(day_guard))
+                elif replay_day is None:
+                    self._check_day_limit(day0)
             except LiveRefused as exc:
                 raise StartRefused(exc.messages_fa) from None
             notifier.session_id = runner.journal.session_id
@@ -289,6 +312,7 @@ class SessionManager:
             self._wake.clear()
             self._refresh.clear()
             self._runner = runner
+            self._day_guard = day_guard
             self._loop_state = LiveLoopState()
             self._mt5 = {"state": "not_used"} if replay_day is not None else {"state": "connecting"}
             self._info = {"mode": mode, "preset": preset,
@@ -311,6 +335,53 @@ class SessionManager:
                 logger.debug("signals ui: session %s started (%s, %s, %s)", runner.journal.session_id, mode, preset,
                              sym)
             return self.status()
+
+    # ------------------------------------------------------------------------- shared daily limit
+    def _day_limit(self, preset: str, overrides: dict[str, Any] | None, pct: float | None, day: dt.date,
+                   replay: bool, exclude: tuple[str, ...]) -> dict[str, Any]:
+        """``{}`` when off; else carry of the day's earlier sessions, base balance and the USD limit."""
+        if not pct or float(pct) <= 0:
+            return {}
+        carry = store.day_carry(self.data_dir, self.system.name, day, replay=replay, exclude_sessions=exclude)
+        balance = (overrides or {}).get("initial_balance")
+        if balance is None:
+            params, _ = self.system.resolve_params(preset)
+            balance = params.get("initial_balance", 1000.0)
+        base = carry["day_start_balance"] or float(balance)
+        limit = float(base) * float(pct) / 100.0
+        out = {"pct": float(pct), "base": round(float(base), 2), "limit_usd": round(limit, 2),
+               "carry_pnl": carry["carry_pnl"], "counted": carry["counted"], "excluded": list(exclude)}
+        if is_dev_mode():
+            logger.debug("signals ui: shared daily limit %s (replay=%s): %.2f%% of %.2f = %.2f, carry %.2f from %d "
+                         "result(s), excluded %s", day, replay, out["pct"], base, limit, out["carry_pnl"],
+                         out["counted"], list(exclude))
+        return out
+
+    @staticmethod
+    def _check_day_limit(day_guard: dict[str, Any]) -> None:
+        if day_guard and day_guard["carry_pnl"] <= -day_guard["limit_usd"] + DAY_LIMIT_EPS:
+            raise StartRefused([f"حد ضرر روزانه حساب امروز پر شده است: ضرر امروز {-day_guard['carry_pnl']:.2f}$ "
+                                f"از سقف {day_guard['limit_usd']:.2f}$. جلسه جدید تا فردا (روز UTC بعد، ساعت "
+                                "۰۳:۳۰ تهران) شروع نمی‌شود."])
+
+    @staticmethod
+    def _day_kwargs(day_guard: dict[str, Any]) -> dict[str, Any]:
+        if not day_guard:
+            return {}
+        return {"day_carry_pnl": day_guard["carry_pnl"], "day_limit_usd": day_guard["limit_usd"],
+                "day_start_balance": day_guard["base"]}
+
+    def _day_guard_view(self, runner: LiveSystemRunner | None) -> dict[str, Any]:
+        dg = self._day_guard
+        if runner is None or not dg:
+            return {"enabled": False}
+        guard = runner.session.guard
+        session_pnl = guard.day_pnl if guard.day == runner.day else 0.0
+        used = -(dg["carry_pnl"] + session_pnl)
+        return {"enabled": True, "pct": dg["pct"], "base": dg["base"], "limit_usd": dg["limit_usd"],
+                "carry_pnl": dg["carry_pnl"], "session_pnl": round(session_pnl, 2), "used_usd": round(used, 2),
+                "left_usd": round(dg["limit_usd"] - used, 2),
+                "stopped": guard.stopped.get(runner.day) == STOP_DAY_LOSS}
 
     def _attach_handler(self) -> None:
         self._detach_handler()
@@ -481,6 +552,7 @@ class SessionManager:
             "last_error": self._info.get("last_error") or st.last_error,
             "polls": st.polls, "daily_stop": False, "daily_stop_days": [], "virtual_pnl_today": 0.0,
             "suggestions_today": 0, "processed_until_utc": None, "market": None, "overrides": {},
+            "day_guard": {"enabled": False},
         }
         if runner is not None:
             try:
@@ -491,6 +563,7 @@ class SessionManager:
                        suggestions_today=len(runner.session.placed_log),
                        processed_until_utc=iso_z(runner.until) if runner.until is not None else None,
                        market=self.market(), overrides=dict(runner.overrides))
+        out["day_guard"] = self._day_guard_view(runner)
         return out
 
 

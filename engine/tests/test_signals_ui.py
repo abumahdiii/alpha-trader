@@ -485,7 +485,8 @@ def test_replay_uses_saved_account_settings_and_reports_market(env) -> None:
     st = client.get("/api/status").json()
     assert st["overrides"] == {"initial_balance": 250.0, "max_open_risk_pct": 4.0, "risk_pct": 2.0, "daily_loss_limit": True,
                                "max_consecutive_losses": 2, "max_daily_losses": 3, "daily_loss_stop_pct": 0.0,
-                               "daily_profit_stop_pct": 0.0}  # default stop rules = the presets' own guard
+                               "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False}  # default stop rules
+    assert st["day_guard"] == {"enabled": False}  # shared daily limit off by default
     assert st["market"] is not None and st["market"]["initial_balance"] == 250.0
     assert client.post("/api/session/refresh").status_code == 200  # no live session: just the status
 
@@ -568,11 +569,11 @@ def test_session_stop_params_mapping_and_validation(env) -> None:
     client = env["client"]
     assert store.session_stop_params({}) == {"daily_loss_limit": True, "max_consecutive_losses": 2,
                                              "max_daily_losses": 3, "daily_loss_stop_pct": 0.0,
-                                             "daily_profit_stop_pct": 0.0}
+                                             "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False}
     assert store.session_stop_params({"stop_losses_enabled": False, "stop_loss_pct_enabled": True,
                                       "stop_loss_pct": 3}) == {
         "daily_loss_limit": True, "max_consecutive_losses": 2, "max_daily_losses": 0, "daily_loss_stop_pct": 3.0,
-        "daily_profit_stop_pct": 0.0}
+        "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False}
     assert store.session_stop_params(ALL_OFF)["daily_loss_limit"] is False
     r = client.post("/api/settings", json={"stop_consec_count": 4, "stop_profit_pct_enabled": True,
                                            "stop_profit_pct": 2.5})

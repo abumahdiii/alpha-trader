@@ -3,7 +3,8 @@
 Endpoints (JSON unless noted):
 
 * ``GET /`` -- the single offline page (``static/index.html``: HTML + CSS + vanilla JS, no CDN);
-* ``GET /api/status`` -- session state, MT5 state (masked login only), daily stop, virtual P&L today, next check;
+* ``GET /api/status`` -- session state, MT5 state (masked login only), daily stop, virtual P&L today, next check,
+  the shared daily account loss limit (``day_guard``);
 * ``POST /api/blocks`` -- upload a blocks CSV (``multipart/form-data`` field ``file``, or the raw body with
   ``?filename=``); validated by the system's input loader, saved to ``data/systems/price_blocks/blocks/``;
   ``GET /api/blocks`` -- saved files with their day coverage;
@@ -84,6 +85,10 @@ class SettingsRequest(BaseModel):
     stop_loss_pct: float | None = None
     stop_profit_pct_enabled: bool | None = None
     stop_profit_pct: float | None = None
+    # shared daily account loss limit (% of the day-start balance) + worst-case check with open risk
+    day_loss_pct_enabled: bool | None = None
+    day_loss_pct: float | None = None
+    day_open_risk_enabled: bool | None = None
 
 
 class TrackRequest(BaseModel):
@@ -140,6 +145,9 @@ class StatusResponse(BaseModel):
     processed_until_utc: str | None = None
     market: dict[str, Any] | None = None
     overrides: dict[str, Any] = {}
+    # shared daily account loss limit: {enabled, pct, base, limit_usd, carry_pnl, session_pnl, used_usd, left_usd,
+    # stopped}; used_usd > 0 = loss of the day so far (earlier sessions + this one, closed)
+    day_guard: dict[str, Any] = {"enabled": False}
 
 
 class BlocksUploadResponse(BaseModel):
@@ -299,7 +307,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             overrides.update(store.session_stop_params(saved))  # the settings page's session auto-stop rules
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
                              replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
-                             resume=req.resume)
+                             resume=req.resume,
+                             day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None)
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 

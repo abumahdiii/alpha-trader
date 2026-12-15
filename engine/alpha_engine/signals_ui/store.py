@@ -65,14 +65,20 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "stop_consec_enabled": True, "stop_consec_count": 2,
                                         "stop_losses_enabled": True, "stop_losses_count": 3,
                                         "stop_loss_pct_enabled": False, "stop_loss_pct": 3.0,
-                                        "stop_profit_pct_enabled": False, "stop_profit_pct": 6.0}
+                                        "stop_profit_pct_enabled": False, "stop_profit_pct": 6.0,
+                                        # shared daily account loss limit (user 2026-12-15): % of the day-start
+                                        # balance, all of today's sessions together; worst-case check with open risk
+                                        "day_loss_pct_enabled": False, "day_loss_pct": 7.0,
+                                        "day_open_risk_enabled": False}
 # session auto-stop rules: (enabled key, value key, min, max, integer?)
 STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_consec_enabled", "stop_consec_count", 1, 100, True),
     ("stop_losses_enabled", "stop_losses_count", 1, 100, True),
     ("stop_loss_pct_enabled", "stop_loss_pct", 0.1, 100.0, False),
     ("stop_profit_pct_enabled", "stop_profit_pct", 0.1, 1000.0, False),
+    ("day_loss_pct_enabled", "day_loss_pct", 0.1, 100.0, False),
 )
+SETTINGS_FLAGS = ("day_open_risk_enabled",)  # plain on/off settings
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc", "actual_volume")
 TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "actual_volume")
@@ -141,13 +147,17 @@ def session_stop_params(ui: Mapping[str, Any]) -> dict[str, Any]:
     A rule that is off maps to 0 (= off): ``max_consecutive_losses`` / ``max_daily_losses`` (counts; both off ->
     ``daily_loss_limit`` False) and ``daily_loss_stop_pct`` / ``daily_profit_stop_pct`` (% of the balance at the
     session start). Example: consecutive 2 on, total 3 off, loss 3 % on, profit off -> ``daily_loss_limit`` True,
-    ``max_consecutive_losses`` 2, ``max_daily_losses`` 0, ``daily_loss_stop_pct`` 3.0, ``daily_profit_stop_pct`` 0.0."""
+    ``max_consecutive_losses`` 2, ``max_daily_losses`` 0, ``daily_loss_stop_pct`` 3.0, ``daily_profit_stop_pct`` 0.0.
+    ``day_open_risk_enabled`` -> ``daily_stop_open_risk`` (always passed, True or False: False is the parameter's
+    default, so two sessions with the same settings keep the same ``params_hash``). The shared daily limit
+    (``day_loss_pct``) is NOT a parameter: see :func:`day_carry` and the worker."""
     d = {**UI_SETTINGS_DEFAULTS, **{k: v for k, v in ui.items() if v is not None}}
     consec = int(d["stop_consec_count"]) if d["stop_consec_enabled"] else 0
     losses = int(d["stop_losses_count"]) if d["stop_losses_enabled"] else 0
     return {"daily_loss_limit": bool(consec or losses), "max_consecutive_losses": consec, "max_daily_losses": losses,
             "daily_loss_stop_pct": float(d["stop_loss_pct"]) if d["stop_loss_pct_enabled"] else 0.0,
-            "daily_profit_stop_pct": float(d["stop_profit_pct"]) if d["stop_profit_pct_enabled"] else 0.0}
+            "daily_profit_stop_pct": float(d["stop_profit_pct"]) if d["stop_profit_pct_enabled"] else 0.0,
+            "daily_stop_open_risk": bool(d["day_open_risk_enabled"])}
 
 
 def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) -> dict[str, Any]:
@@ -167,6 +177,9 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
     for key in ("preset", "blocks_file"):
         if key in values and values[key] is not None:
             current[key] = str(values[key])[:200]
+    for flag in SETTINGS_FLAGS:
+        if values.get(flag) is not None:
+            current[flag] = bool(values[flag])
     for flag, key, lo, hi, integer in STOP_RULES:
         if values.get(flag) is not None:
             current[flag] = bool(values[flag])
@@ -539,6 +552,73 @@ def continue_candidate(data_dir: Path, system: str, day: dt.date, *, preset: str
             "open": len(pending), "preset": info.get("preset"), "continuable": not reasons, "reasons_fa": reasons}
 
 
+def _suggestion_pnl(row: Mapping[str, Any]) -> tuple[float, str]:
+    """P&L of one suggestion for the shared daily limit and where it came from: the user's actual P&L when the
+    suggestion was taken (``taken``/``closed``) and reported, 0 when ``skipped``, else the closed virtual result
+    (open, pending, cancelled or no result -> 0)."""
+    status = row.get("track_status")
+    if status in ("taken", "closed") and row.get("actual_pnl_usd") is not None:
+        return float(row["actual_pnl_usd"]), "actual"
+    if status == "skipped":
+        return 0.0, "skipped"
+    pnl = row.get("virtual_pnl")
+    if row.get("exit_utc") and pnl is not None:
+        return float(pnl), "virtual"
+    return 0.0, "none"
+
+
+def day_carry(data_dir: Path, system: str, day: dt.date, *, replay: bool = False,
+              exclude_sessions: Sequence[str] = ()) -> dict[str, Any]:
+    """The loss/profit of the day's EARLIER sessions for the shared daily account loss limit (user 2026-12-15).
+
+    Per suggestion of ``day`` (continued sessions already merged into one row per order, see
+    :func:`_merge_continued`, so nothing is counted twice): :func:`_suggestion_pnl`. Rows of ``exclude_sessions``
+    (the sessions a "continue" start rebuilds: they are replayed inside the new session) are left out.
+    ``day_start_balance`` = ``initial_balance`` of the day's FIRST session (earliest start) that wrote to the journal;
+    ``None`` when there is none (the caller then uses the current balance). Replays: the replay journal holds only
+    the last replay's rows (it is reset on every run), so that replay's own recorded ``day_carry_pnl`` /
+    ``day_start_balance`` (its session file) are chained in -- complete while the rule stays on.
+
+    Worked example: morning session 080000 (balance 2500): A taken, actual -42.00 (virtual -40.10); B skipped
+    (virtual -38.00); C not reported, virtual SL -40.30; D cancelled -> carry = -42.00 + 0 - 40.30 + 0 = -82.30,
+    base 2500; with a 7 % limit (175.00) the evening session has 92.70 left."""
+    folder = _journal_dir(data_dir, system, day, replay)
+    excluded = {str(s) for s in exclude_sessions}
+    carry, counted = 0.0, 0
+    per: dict[str, dict[str, Any]] = {}
+    for row in day_suggestions(data_dir, system, day, replay=replay):
+        sid = str(row.get("session_id") or "")
+        if sid in excluded:
+            continue
+        pnl, source = _suggestion_pnl(row)
+        bucket = per.setdefault(sid, {"session_id": sid, "pnl": 0.0, "actual": 0, "virtual": 0, "skipped": 0})
+        if source in ("actual", "virtual", "skipped"):
+            bucket[source] += 1
+        if source in ("actual", "virtual"):
+            counted += 1
+        bucket["pnl"] += pnl
+        carry += pnl
+    journaled = {ev.get("session_id") for ev in _read_csv(folder / "events.csv")}
+    infos = [(str(info.get("started_at_utc") or ""), sid, info) for sid, info in _session_infos(folder).items()
+             if sid in journaled and info.get("mode") in (None, "replay" if replay else "live")]
+    base = None
+    if infos:
+        first = min(infos, key=lambda x: (x[0], x[1]))[2]
+        base = _num((first.get("params") or {}).get("initial_balance"))
+        if replay:
+            # a replay journal starts fresh on every run, so only the LAST replay's rows are left: chain the carry
+            # (and day-start balance) that replay itself started with, as recorded in its session file
+            for _, sid, info in infos:
+                if sid not in excluded:
+                    carry += _num(info.get("day_carry_pnl")) or 0.0
+            base = _num(first.get("day_start_balance")) or base
+    sessions = [{**b, "pnl": round(b["pnl"], 2)} for _, b in sorted(per.items())]
+    if is_dev_mode():
+        logger.debug("signals ui: day carry %s (replay=%s, excluded %s): %.2f from %d result(s) of %d session(s), "
+                     "day-start balance %s", day, replay, sorted(excluded), carry, counted, len(sessions), base)
+    return {"day_start_balance": base, "carry_pnl": round(carry, 2), "counted": counted, "sessions": sessions}
+
+
 def _session_info(folder: Path, session_id: str) -> dict[str, Any]:
     import json
 
@@ -763,6 +843,6 @@ def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> byt
 
 
 __all__ = ["DISPLAY_TZS", "EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
-           "collect", "continue_candidate", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "open_orders", "parse_day",
+           "collect", "continue_candidate", "day_carry", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "open_orders", "parse_day",
            "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "suggestion_detail",
            "summary", "tehran", "tracking_path", "ui_settings_path", "upsert_tracking", "write_ui_settings"]
