@@ -549,7 +549,8 @@ def continue_candidate(data_dir: Path, system: str, day: dt.date, *, preset: str
         reasons.append("فایل بلوک با جلسه قبلی فرق دارد.")
     return {"session_id": sid, "started_at_utc": info.get("started_at_utc"),
             "run_start_utc": info.get("run_start_utc"), "continues": [*(info.get("continues") or []), sid],
-            "open": len(pending), "preset": info.get("preset"), "continuable": not reasons, "reasons_fa": reasons}
+            "open": len(pending), "preset": info.get("preset"), "continuable": not reasons, "reasons_fa": reasons,
+            "day_group": session_group(sid, info)}
 
 
 def _suggestion_pnl(row: Mapping[str, Any]) -> tuple[float, str]:
@@ -567,28 +568,55 @@ def _suggestion_pnl(row: Mapping[str, Any]) -> tuple[float, str]:
     return 0.0, "none"
 
 
+def session_group(session_id: str, info: Mapping[str, Any] | None) -> str:
+    """Day-account group of a session (user 2026-12-15): ``day_group`` from its session file (the id of the first
+    session of that account today); sessions written before it existed: the root of their continue chain
+    (``continues[0]``), else their own id."""
+    info = info or {}
+    if info.get("day_group"):
+        return str(info["day_group"])
+    chain = info.get("continues") or []
+    return str(chain[0]) if chain else str(session_id)
+
+
+def _journaled_infos(folder: Path, replay: bool) -> list[tuple[str, str, dict[str, Any]]]:
+    """``(started_at_utc, session id, info)`` of the sessions of this journal folder that wrote to it, oldest first."""
+    journaled = {ev.get("session_id") for ev in _read_csv(folder / "events.csv")}
+    out = [(str(info.get("started_at_utc") or ""), sid, info) for sid, info in _session_infos(folder).items()
+           if sid in journaled and info.get("mode") in (None, "replay" if replay else "live")]
+    return sorted(out, key=lambda x: (x[0], x[1]))
+
+
 def day_carry(data_dir: Path, system: str, day: dt.date, *, replay: bool = False,
-              exclude_sessions: Sequence[str] = ()) -> dict[str, Any]:
+              exclude_sessions: Sequence[str] = (), group: str | None = None) -> dict[str, Any]:
     """The loss/profit of the day's EARLIER sessions for the shared daily account loss limit (user 2026-12-15).
 
     Per suggestion of ``day`` (continued sessions already merged into one row per order, see
     :func:`_merge_continued`, so nothing is counted twice): :func:`_suggestion_pnl`. Rows of ``exclude_sessions``
     (the sessions a "continue" start rebuilds: they are replayed inside the new session) are left out.
-    ``day_start_balance`` = ``initial_balance`` of the day's FIRST session (earliest start) that wrote to the journal;
-    ``None`` when there is none (the caller then uses the current balance). Replays: the replay journal holds only
-    the last replay's rows (it is reset on every run), so that replay's own recorded ``day_carry_pnl`` /
+    ``group`` (a day-account group, :func:`session_group`; ``None`` = every session of the day): only the sessions
+    of that account count -- another account traded the same day has its own limit.
+    ``day_start_balance`` = ``initial_balance`` of the FIRST session (earliest start, of the group) that wrote to the
+    journal; ``None`` when there is none (the caller then uses the current balance). Replays: the replay journal holds
+    only the last replay's rows (it is reset on every run), so that replay's own recorded ``day_carry_pnl`` /
     ``day_start_balance`` (its session file) are chained in -- complete while the rule stays on.
 
     Worked example: morning session 080000 (balance 2500): A taken, actual -42.00 (virtual -40.10); B skipped
     (virtual -38.00); C not reported, virtual SL -40.30; D cancelled -> carry = -42.00 + 0 - 40.30 + 0 = -82.30,
-    base 2500; with a 7 % limit (175.00) the evening session has 92.70 left."""
+    base 2500; with a 7 % limit (175.00) the evening session of the SAME account has 92.70 left; an evening session
+    of another account (group of its own) starts from 0."""
     folder = _journal_dir(data_dir, system, day, replay)
     excluded = {str(s) for s in exclude_sessions}
+    all_infos = _session_infos(folder)
+
+    def in_group(sid: str) -> bool:
+        return group is None or session_group(sid, all_infos.get(sid)) == group
+
     carry, counted = 0.0, 0
     per: dict[str, dict[str, Any]] = {}
     for row in day_suggestions(data_dir, system, day, replay=replay):
         sid = str(row.get("session_id") or "")
-        if sid in excluded:
+        if sid in excluded or not in_group(sid):
             continue
         pnl, source = _suggestion_pnl(row)
         bucket = per.setdefault(sid, {"session_id": sid, "pnl": 0.0, "actual": 0, "virtual": 0, "skipped": 0})
@@ -598,12 +626,10 @@ def day_carry(data_dir: Path, system: str, day: dt.date, *, replay: bool = False
             counted += 1
         bucket["pnl"] += pnl
         carry += pnl
-    journaled = {ev.get("session_id") for ev in _read_csv(folder / "events.csv")}
-    infos = [(str(info.get("started_at_utc") or ""), sid, info) for sid, info in _session_infos(folder).items()
-             if sid in journaled and info.get("mode") in (None, "replay" if replay else "live")]
+    infos = [x for x in _journaled_infos(folder, replay) if in_group(x[1])]
     base = None
     if infos:
-        first = min(infos, key=lambda x: (x[0], x[1]))[2]
+        first = infos[0][2]
         base = _num((first.get("params") or {}).get("initial_balance"))
         if replay:
             # a replay journal starts fresh on every run, so only the LAST replay's rows are left: chain the carry
@@ -614,9 +640,30 @@ def day_carry(data_dir: Path, system: str, day: dt.date, *, replay: bool = False
             base = _num(first.get("day_start_balance")) or base
     sessions = [{**b, "pnl": round(b["pnl"], 2)} for _, b in sorted(per.items())]
     if is_dev_mode():
-        logger.debug("signals ui: day carry %s (replay=%s, excluded %s): %.2f from %d result(s) of %d session(s), "
-                     "day-start balance %s", day, replay, sorted(excluded), carry, counted, len(sessions), base)
+        logger.debug("signals ui: day carry %s (replay=%s, group %s, excluded %s): %.2f from %d result(s) of %d "
+                     "session(s), day-start balance %s", day, replay, group, sorted(excluded), carry, counted,
+                     len(sessions), base)
     return {"day_start_balance": base, "carry_pnl": round(carry, 2), "counted": counted, "sessions": sessions}
+
+
+def day_groups(data_dir: Path, system: str, day: dt.date, *, replay: bool = False) -> list[dict[str, Any]]:
+    """The day's account groups (oldest first): ``{group, first_started_utc, first_started_tehran, preset,
+    sessions, day_start_balance, carry_pnl, counted}`` -- what the start dialog offers ("same account as ...")."""
+    folder = _journal_dir(data_dir, system, day, replay)
+    groups: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+    for item in _journaled_infos(folder, replay):
+        groups.setdefault(session_group(item[1], item[2]), []).append(item)
+    out = []
+    for gid, items in groups.items():
+        carry = day_carry(data_dir, system, day, replay=replay, group=gid)
+        first_utc, _, first = items[0]
+        out.append({"group": gid, "first_started_utc": first_utc or None,
+                    "first_started_tehran": tehran(first_utc) if first_utc else "",
+                    "preset": first.get("preset"), "sessions": [sid for _, sid, _ in items],
+                    "day_start_balance": carry["day_start_balance"], "carry_pnl": carry["carry_pnl"],
+                    "counted": carry["counted"]})
+    out.sort(key=lambda g: (g["first_started_utc"] or "", g["group"]))
+    return out
 
 
 def _session_info(folder: Path, session_id: str) -> dict[str, Any]:
@@ -843,6 +890,6 @@ def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> byt
 
 
 __all__ = ["DISPLAY_TZS", "EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
-           "collect", "continue_candidate", "day_carry", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "open_orders", "parse_day",
-           "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "suggestion_detail",
+           "collect", "continue_candidate", "day_carry", "day_groups", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "open_orders", "parse_day",
+           "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "session_group", "suggestion_detail",
            "summary", "tehran", "tracking_path", "ui_settings_path", "upsert_tracking", "write_ui_settings"]

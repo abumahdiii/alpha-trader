@@ -296,20 +296,48 @@ def _start_replay(client: TestClient, **extra: Any):
                                                    "replay_date": DAY, **extra})
 
 
-def test_start_is_refused_when_the_day_limit_is_already_used(ui) -> None:
-    client, data = ui["client"], ui["data"]
+def _choice(r) -> dict[str, Any]:
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["running"] is False and body["day_account_choice"], body
+    return body["day_account_choice"]
+
+
+def test_replay_asks_which_account_and_a_full_account_is_refused_but_another_one_starts(ui) -> None:
+    client, mgr, data = ui["client"], ui["mgr"], ui["data"]
     client.post("/api/blocks", files={"file": ("blocks.csv", grid_blocks(), "text/csv")})
-    folder = _replay_loss(data, -50.0)
+    folder = _replay_loss(data, -50.0)  # an earlier replay (legacy: no day_group -> its own group)
     client.post("/api/settings", json={"initial_balance": 1000, "day_loss_pct_enabled": True, "day_loss_pct": 2})
-    r = _start_replay(client)  # limit 2 % of 1000 = 20.00, the day already lost 50.00
+    c = _choice(_start_replay(client, **{"from": "06:00"}))  # limit 2 % of 1000 = 20.00, that account lost 50.00
+    assert c["pct"] == 2.0 and len(c["groups"]) == 1
+    g = c["groups"][0]
+    assert g["group"] == "replay-0000" and g["full"] is True and g["carry_pnl"] == -50.0 and g["limit_usd"] == 20.0
+    assert g["left_usd"] == -30.0 and g["base"] == 1000.0 and g["first_started_tehran"] == "03:30"
+    assert (folder / "suggestions.csv").is_file()  # asking never resets the replay journal
+    r = _start_replay(client, **{"from": "06:00", "day_account": "replay-0000"})
     assert r.status_code == 400, r.text
     msg = r.json()["detail"]["messages_fa"][0]
-    assert "حد ضرر روزانه حساب امروز پر شده است" in msg and "50.00$" in msg and "20.00$" in msg
-    assert not client.get("/api/status").json()["running"]
-    assert (folder / "suggestions.csv").is_file()  # refused BEFORE the replay journal is reset
-    # the same day with the rule off starts normally
+    assert "حد ضرر روزانه این حساب امروز پر شده است" in msg and "50.00$" in msg and "20.00$" in msg
+    assert "حساب دیگر" in msg and (folder / "suggestions.csv").is_file()  # refused BEFORE the reset
+    bad = _start_replay(client, **{"from": "06:00", "day_account": "nope"})
+    assert bad.status_code == 400 and "پیدا نشد" in bad.json()["detail"]["messages_fa"][0]
+    # another account: its own group, from zero
+    r = _start_replay(client, **{"from": "06:00", "day_account": "new"})
+    assert r.status_code == 200 and r.json()["running"], r.text
+    assert mgr.wait(30)
+    st = client.get("/api/status").json()
+    dg = st["day_guard"]
+    assert dg["enabled"] and dg["group"] == "replay-0600" == st["session_id"] and dg["carry_pnl"] == 0.0
+    assert dg["limit_usd"] == 20.0 and dg["group_started_tehran"] == "09:30"
+    info = json.loads((folder / "session-replay-0600.json").read_text(encoding="utf-8"))
+    assert info["day_group"] == "replay-0600" and info["day_carry_pnl"] == 0.0
+    # the rule off: no question, the session is its own group
     client.post("/api/settings", json={"day_loss_pct_enabled": False})
-    assert _start_replay(client).status_code == 200
+    r = _start_replay(client, **{"from": "07:00"})
+    assert r.status_code == 200 and r.json().get("day_account_choice") is None and r.json()["running"]
+    assert mgr.wait(30)
+    assert client.get("/api/status").json()["day_guard"] == {"enabled": False}
+    assert json.loads((folder / "session-replay-0700.json").read_text(encoding="utf-8"))["day_group"] == "replay-0700"
 
 
 def test_status_reports_day_guard_and_the_session_file_records_it(ui) -> None:
@@ -317,44 +345,113 @@ def test_status_reports_day_guard_and_the_session_file_records_it(ui) -> None:
     client.post("/api/blocks", files={"file": ("blocks.csv", grid_blocks(), "text/csv")})
     folder = _replay_loss(data, -5.0, balance=2000.0)
     client.post("/api/settings", json={"initial_balance": 1000, "day_loss_pct_enabled": True, "day_loss_pct": 2})
-    r = _start_replay(client)
+    r = _start_replay(client, **{"from": "06:00", "day_account": "replay-0000"})
     assert r.status_code == 200, r.text
     assert mgr.wait(30)
     st = client.get("/api/status").json()
     dg = st["day_guard"]
-    # base = the day's first session (2000), not this session's 1000 -> 2 % = 40.00
+    # base = the account's first session (2000), not this session's 1000 -> 2 % = 40.00
     assert dg["enabled"] and dg["base"] == 2000.0 and dg["limit_usd"] == 40.0 and dg["carry_pnl"] == -5.0
+    assert dg["group"] == "replay-0000" and dg["group_started_tehran"] == "03:30"
     session_pnl = mgr._runner.session.guard.day_pnl if mgr._runner.session.guard.day == D else 0.0
     assert dg["session_pnl"] == pytest.approx(round(session_pnl, 2))
     assert dg["used_usd"] == pytest.approx(round(5.0 - session_pnl, 2))
     assert dg["left_usd"] == pytest.approx(round(40.0 - dg["used_usd"], 2))
     info = json.loads((folder / f"session-{st['session_id']}.json").read_text(encoding="utf-8"))
     assert info["day_carry_pnl"] == -5.0 and info["day_limit_usd"] == 40.0 and info["day_start_balance"] == 2000.0
+    assert info["day_group"] == "replay-0000"
     assert mgr._runner.session.guard.limit_day == D
 
 
-def test_continue_does_not_carry_the_sessions_it_rebuilds(ui) -> None:
-    class DownAdapter:
-        def connect(self) -> Any:
-            class S:
-                state, server, login_masked, message = "error", "X", None, "terminal not running"
+class _DownAdapter:
+    def connect(self) -> Any:
+        class S:
+            state, server, login_masked, message = "error", "X", None, "terminal not running"
 
-            return S()
+        return S()
 
-        def shutdown(self) -> None:
-            pass
+    def shutdown(self) -> None:
+        pass
 
+
+def _live_session(data: Path, sid: str, day: dt.date, *, balance: float, pnl: float, group: str | None = None,
+                  continues: list[str] | None = None, open_order: bool = False) -> None:
+    j = Journal(Journal.dir_for(data, "price_blocks", day, replay=False), sid)
+    info: dict[str, Any] = {"session_id": sid, "mode": "live", "preset": PRESET,
+                            "started_at_utc": f"{day}T{sid[:2]}:{sid[2:4]}:{sid[4:]}Z",
+                            "params": {"initial_balance": balance}, "costs": {"contract_size": 100.0}}
+    if group:
+        info["day_group"] = group
+    if continues:
+        info["continues"] = continues
+    j.write_session(info)
+    t = f"{day}T{sid[:2]}:{sid[2:4]}:30Z"
+    j.suggestion({"phase": "live", "order_id": f"L{sid}", "placed_utc": t, "side": "buy", "kind": "LIMIT",
+                  "entry_price": 3800.0, "sl": 3795.0, "volume": 0.1})
+    j.event({"phase": "live", "event": "exit", "order_id": f"L{sid}", "time_utc": t, "net_pnl": pnl, "reason": "SL"})
+    if open_order:
+        j.event({"phase": "live", "event": "order", "order_id": "S1-T1-1", "time_utc": t})
+
+
+def test_day_groups_legacy_sessions_and_continue_chains(tmp_path) -> None:
+    data = tmp_path / "data"
+    _live_session(data, "080000", D, balance=1000.0, pnl=-50.0)  # legacy: its own group
+    _live_session(data, "090000", D, balance=1000.0, pnl=-5.0, continues=["080000"])  # legacy chain -> 080000
+    _live_session(data, "140000", D, balance=5000.0, pnl=-10.0, group="140000")  # another account
+    _live_session(data, "150000", D, balance=5000.0, pnl=-7.0, group="140000")
+    groups = store.day_groups(data, "price_blocks", D)
+    assert [(g["group"], g["sessions"], g["carry_pnl"], g["day_start_balance"]) for g in groups] == [
+        ("080000", ["080000", "090000"], -55.0, 1000.0), ("140000", ["140000", "150000"], -17.0, 5000.0)]
+    assert groups[0]["first_started_tehran"] == "11:30" and groups[1]["preset"] == PRESET
+    assert store.day_carry(data, "price_blocks", D, group="140000")["carry_pnl"] == -17.0
+    assert store.day_carry(data, "price_blocks", D)["carry_pnl"] == -72.0  # no group = every session
+    assert store.session_group("x", {"day_group": "g", "continues": ["a"]}) == "g"
+    assert store.session_group("x", {"continues": ["a", "b"]}) == "a" and store.session_group("x", None) == "x"
+
+
+def test_live_two_accounts_on_one_day_and_continue_keeps_its_account(ui) -> None:
+    client, mgr = ui["build"](adapter_factory=_DownAdapter)
+    data = ui["data"]
+    today = pd.Timestamp.now(tz="UTC").floor("D")
+    day = today.date()
+    client.post("/api/blocks", files={"file": ("today.csv", blocks_csv([("T1", 3800.0, 3799.0, "blue")],
+                                                                       day=today.strftime("%Y-%m-%d")), "text/csv")})
+    _live_session(data, "000001", day, balance=1000.0, pnl=-50.0)  # account A: 2 % x 1000 = 20.00, lost 50 -> full
+    _live_session(data, "000002", day, balance=2000.0, pnl=-10.0, group="000002")  # account B: 40.00, lost 10
+    r = mgr.start(preset=PRESET, blocks_file="today.csv", day_loss_pct=2.0)
+    c = r["day_account_choice"]
+    assert not r["running"] and c["pct"] == 2.0
+    assert [(g["group"], g["full"], g["carry_pnl"], g["limit_usd"], g["left_usd"]) for g in c["groups"]] == [
+        ("000001", True, -50.0, 20.0, -30.0), ("000002", False, -10.0, 40.0, 30.0)]
+    with pytest.raises(StartRefused) as exc:  # account A is full: refused even when sent anyway
+        mgr.start(preset=PRESET, blocks_file="today.csv", day_loss_pct=2.0, day_account="000001")
+    assert "حد ضرر روزانه این حساب امروز پر شده است" in exc.value.messages_fa[0]
+    mgr.start(preset=PRESET, blocks_file="today.csv", day_loss_pct=2.0, day_account="000002")  # account B
+    assert mgr._runner.day_group == "000002" and mgr._runner.day_carry_pnl == -10.0
+    assert mgr._runner.day_limit_usd == 40.0 and mgr._runner.day_start_balance == 2000.0
+    assert mgr.status()["day_guard"]["group"] == "000002"
+    assert mgr.wait(15)
+    mgr.start(preset=PRESET, blocks_file="today.csv", day_loss_pct=2.0, day_account="new")  # a third account
+    assert mgr._runner.day_group == mgr._runner.journal.session_id and mgr._runner.day_carry_pnl == 0.0
+    assert mgr._runner.day_limit_usd == 20.0  # 2 % of this session's own 1000
+    assert mgr.wait(15)
+    mgr.start(preset=PRESET, blocks_file="today.csv")  # rule off: no question, its own group
+    assert mgr._runner.day_group == mgr._runner.journal.session_id and mgr._runner.day_limit_usd == 0.0
+    assert mgr.wait(15)
+
+
+def test_continue_keeps_the_account_and_does_not_carry_the_sessions_it_rebuilds(ui) -> None:
     from alpha_engine.systems.runner import load_inputs
     from alpha_engine.tools.live_system import build_live_runner
 
-    client, mgr = ui["build"](adapter_factory=DownAdapter)
+    client, mgr = ui["build"](adapter_factory=_DownAdapter)
     today = pd.Timestamp.now(tz="UTC").floor("D")
     client.post("/api/blocks", files={"file": ("today.csv", blocks_csv([("T1", 3800.0, 3799.0, "blue")],
                                                                        day=today.strftime("%Y-%m-%d")), "text/csv")})
     path = store.resolve_blocks_file(ui["data"], "price_blocks", "today.csv")
     prev, _ = build_live_runner(PriceBlocksSystem(), preset=PRESET, symbol="XAUUSD.x",
                                 inputs=load_inputs(PriceBlocksSystem(), {"blocks": path}), settings=ui["settings"],
-                                notifier=_Silent(), now=today + pd.Timedelta(seconds=1))
+                                notifier=_Silent(), now=today + pd.Timedelta(seconds=1), day_group="000000")
     prev.journal.write_session(prev.session_info())
     t = (today + pd.Timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
     prev.journal.suggestion({"phase": "live", "order_id": "L1", "placed_utc": t, "side": "buy", "kind": "LIMIT",
@@ -362,21 +459,30 @@ def test_continue_does_not_carry_the_sessions_it_rebuilds(ui) -> None:
     prev.journal.event({"phase": "live", "event": "exit", "order_id": "L1", "time_utc": t, "net_pnl": -50.0,
                         "reason": "SL"})
     prev.journal.event({"phase": "live", "event": "order", "order_id": "S1-T1-1", "time_utc": t})  # still open
-    with pytest.raises(StartRefused) as exc:  # a fresh start carries the -50.00 against 2 % x 1000 = 20.00
-        mgr.start(preset=PRESET, blocks_file="today.csv", day_loss_pct=2.0)
-    assert "حد ضرر روزانه حساب امروز پر شده است" in exc.value.messages_fa[0]
+    # the continue/fresh question comes first; a fresh start then asks which account
+    r = mgr.start(preset=PRESET, blocks_file="today.csv", resume="ask", day_loss_pct=2.0)
+    assert r["choice_needed"]["continuable"] and r["choice_needed"]["day_group"] == "000000"
+    assert r.get("day_account_choice") is None
+    r = mgr.start(preset=PRESET, blocks_file="today.csv", resume="fresh", day_loss_pct=2.0)
+    assert [(g["group"], g["full"]) for g in r["day_account_choice"]["groups"]] == [("000000", True)]
+    # continue: no second question, same account, the rebuilt session is not carried
     r = mgr.start(preset=PRESET, blocks_file="today.csv", resume="continue", day_loss_pct=2.0)
-    assert r.get("choice_needed") is None and mgr._runner.start_mode == "continue"
-    assert mgr._runner.day_carry_pnl == 0.0 and mgr._runner.day_limit_usd == 20.0  # rebuilt, not carried
+    assert r.get("choice_needed") is None and r.get("day_account_choice") is None
+    assert mgr._runner.start_mode == "continue" and mgr._runner.day_group == "000000"
+    assert mgr._runner.day_carry_pnl == 0.0 and mgr._runner.day_limit_usd == 20.0
     assert mgr.wait(15)
+
+
 ALL_OFF = {"stop_consec_enabled": False, "stop_losses_enabled": False, "stop_loss_pct_enabled": False,
            "stop_profit_pct_enabled": False}
 
 
-def _replay_exits(client: TestClient, mgr: SessionManager, folder: Path, from_: str) -> tuple[str, list[dict]]:
+def _replay_exits(client: TestClient, mgr: SessionManager, folder: Path, from_: str,
+                  **extra: Any) -> tuple[str, list[dict]]:
     import csv
 
-    assert _start_replay(client, **{"from": from_}).status_code == 200
+    r = _start_replay(client, **{"from": from_}, **extra)
+    assert r.status_code == 200 and r.json()["running"], r.text
     assert mgr.wait(30)
     sid = client.get("/api/status").json()["session_id"]
     with (folder / "events.csv").open(encoding="utf-8-sig", newline="") as fh:
@@ -390,33 +496,38 @@ def test_replay_session_stops_for_the_day_when_the_carry_plus_its_loss_reaches_t
     # 1) a free replay (no stop rule) gives the session's running closed P&L; pick its first new low below 0
     client.post("/api/settings", json={"initial_balance": 1000, **ALL_OFF, "day_loss_pct_enabled": False})
     low, from_ = None, None
-    for start in ("03:00", "05:00", "06:00", "08:00", "00:00"):
+    for start in ("03:00", "05:00", "06:00", "08:00", "01:00"):
         _, free = _replay_exits(client, mgr, folder, start)
-        running, best = 0.0, 0.0
+        running = 0.0
         for e in (e for e in free if e["event"] == "exit"):
             running = round(running + float(e["net_pnl"]), 2)
-            if running < best:
-                best, low = running, (running, e["time_utc"])
+            if running < 0:
+                low = (running, e["time_utc"])
                 break
         if low is not None:
             from_ = start
             break
     assert low is not None, "fixture day must have a session that goes below 0"
     first_low, at = low
-    # 2) an earlier replay lost exactly enough that this session's first low reaches the 20.00 limit
+    # 2) an earlier replay of the SAME account lost exactly enough that this session's first low reaches 20.00
     carry = round(-20.0 - first_low, 2)
     _replay_loss(data, carry)
     client.post("/api/settings", json={"day_loss_pct_enabled": True, "day_loss_pct": 2})
-    _, events = _replay_exits(client, mgr, folder, from_)
+    sid, events = _replay_exits(client, mgr, folder, from_, day_account="replay-0000")
     st = client.get("/api/status").json()
     stops = [e for e in events if e["event"] == "daily_stop"]
     assert [e["reason"] for e in stops] == ["day_loss"]
     assert f"حد ضرر روزانه حساب (20.00$؛ ضرر جلسه‌های قبلی امروز {carry:+.2f}$)" in stops[0]["message_fa"]
-    assert "جلسه جدید امروز هم شروع نمی‌شود" in stops[0]["message_fa"]
+    assert "برای همین حساب امروز جلسه جدید شروع نمی‌شود" in stops[0]["message_fa"]
+    assert "«حساب دیگر» را انتخاب کنید" in stops[0]["message_fa"]
+    assert "توقف پیشنهادها برای این حساب تا پایان روز" in stops[0]["message_fa"]
     assert st["daily_stop"] and st["day_guard"]["stopped"] is True and st["day_guard"]["carry_pnl"] == carry
     stop_at = pd.Timestamp(stops[0]["time_utc"])
     assert stop_at >= pd.Timestamp(at)
     assert not [e for e in events if e["event"] == "order" and pd.Timestamp(e["time_utc"]) > stop_at]
-    # 3) and a new start the same (replay) day is refused: carry + this session's loss >= the limit
-    r = _start_replay(client, **{"from": "12:00"})
-    assert r.status_code == 400 and "حد ضرر روزانه حساب امروز پر شده است" in r.json()["detail"]["messages_fa"][0]
+    # 3) the next start asks again: that account is full (chained through the last replay), another one is not
+    c = _choice(_start_replay(client, **{"from": "12:00"}))
+    assert [(g["group"], g["full"], g["sessions"]) for g in c["groups"]] == [("replay-0000", True, [sid])]
+    r = _start_replay(client, **{"from": "12:00", "day_account": "replay-0000"})
+    assert r.status_code == 400 and "حد ضرر روزانه این حساب امروز پر شده است" in r.json()["detail"]["messages_fa"][0]
+    assert _start_replay(client, **{"from": "12:00", "day_account": "new"}).status_code == 200

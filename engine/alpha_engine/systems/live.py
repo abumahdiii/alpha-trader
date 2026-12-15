@@ -11,7 +11,8 @@ UTC day at a time, and turns what the session does into Persian suggestions for 
   ``Filled`` -> journal + console only (the virtual entry the backtest would have made);
 * a session stop (core account guard or the system's own loss-count cap) -> "توقف پیشنهادها در این جلسه"; a new session counts from zero.
   Exception: the shared daily account loss limit (``day_limit_usd`` with ``day_carry_pnl``, the loss of the day's
-  earlier sessions; stop reason ``day_loss``) belongs to the whole UTC day -- new sessions that day are refused too.
+  earlier sessions OF THE SAME ACCOUNT, ``day_group``; stop reason ``day_loss``) belongs to that account for the whole
+  UTC day -- new sessions of that account are refused too; another account starts its own group.
 
 Only the system's :attr:`~alpha_engine.systems.base.TradingSystem.live_presets` may run live, and the system's
 ``live_readiness`` hook must accept the inputs (price blocks: at least one block valid today).
@@ -479,7 +480,7 @@ class LiveSystemRunner:
                  symbol_spec: SymbolSpec | None = None, replay: bool = False, start_mode: str = "day",
                  overrides: Mapping[str, Any] | None = None, run_from: pd.Timestamp | None = None,
                  continues: Sequence[str] = (), day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
-                 day_start_balance: float | None = None) -> None:
+                 day_start_balance: float | None = None, day_group: str | None = None) -> None:
         if start_mode not in ("day", "now", "continue"):
             raise ValueError(f"unknown start_mode {start_mode!r}")
         if (start_mode == "continue") != (run_from is not None):
@@ -538,6 +539,8 @@ class LiveSystemRunner:
         self.day_carry_pnl = float(day_carry_pnl)
         self.day_limit_usd = max(0.0, float(day_limit_usd))
         self.day_start_balance = None if day_start_balance is None else float(day_start_balance)
+        # day-account group (user 2026-12-15): id of the first session of this account today (None = this session)
+        self.day_group = str(day_group) if day_group else journal.session_id
         self.session = SystemSession(system, params, self.inputs, self.run, day_carry_pnl=self.day_carry_pnl,
                                      day_limit_usd=self.day_limit_usd)
         self.until: pd.Timestamp | None = None
@@ -576,7 +579,7 @@ class LiveSystemRunner:
                 "costs": self.costs.to_dict(), "signal_only": True, "start_mode": self.start_mode,
                 "run_start_utc": iso_z(self.run.start), "continues": list(self.continues),
                 "day_start_balance": self.day_start_balance, "day_carry_pnl": round(self.day_carry_pnl, 2),
-                "day_limit_usd": round(self.day_limit_usd, 2)}
+                "day_limit_usd": round(self.day_limit_usd, 2), "day_group": self.day_group}
 
     def warm_up(self, snapshot: Snapshot) -> list[Alert]:
         """Replay the closed bars up to the start (journal-only), then announce the current picture once."""
@@ -978,10 +981,12 @@ class LiveSystemRunner:
             if reason == STOP_DAY_LOSS:
                 # the shared daily account limit belongs to the whole UTC day: new sessions today are refused too
                 body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز (روز UTC، ساعت ۰۳:۳۰ تهران) "
-                        "پیشنهاد جدیدی داده نمی‌شود؛ جلسه جدید امروز هم شروع نمی‌شود. "
+                        "پیشنهاد جدیدی داده نمی‌شود. برای همین حساب امروز جلسه جدید شروع نمی‌شود. "
+                        "برای حساب دیگر، جلسه را شروع کنید و «حساب دیگر» را انتخاب کنید. "
                         "پوزیشن‌های باز را خودتان مدیریت کنید.")
-                toast = (f"{self._prefix}توقف پیشنهادها تا پایان روز", "حد ضرر روزانه حساب پر شد")
-                en = f"DAY STOP {day} ({reason}): daily account loss limit reached, no new session today"
+                toast = (f"{self._prefix}توقف پیشنهادها برای این حساب تا پایان روز", "حد ضرر روزانه حساب پر شد")
+                en = (f"DAY STOP {day} ({reason}): daily account loss limit reached, no new session of this account "
+                      "today")
             else:
                 # the stop belongs to THIS session only (start_mode "now"): a new session counts from zero
                 body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و در این جلسه پیشنهاد جدیدی داده نمی‌شود. "

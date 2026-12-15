@@ -60,6 +60,9 @@ class StartRequest(BaseModel):
     initial_balance: float | None = Field(default=None, ge=1.0, le=1e9)
     max_open_risk_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     resume: Literal["fresh", "continue", "ask"] = "fresh"
+    # which account the session is for when the shared daily limit is on and the day had sessions already:
+    # "ask" (default: answer with day_account_choice), "new" (another account, from zero) or a day group id
+    day_account: str = Field(default="ask", min_length=1, max_length=64)
 
     model_config = {"populate_by_name": True}
 
@@ -139,6 +142,7 @@ class StatusResponse(BaseModel):
     polls: int = 0
     daily_stop: bool = False
     choice_needed: dict[str, Any] | None = None  # start refused until the user picks continue/fresh
+    day_account_choice: dict[str, Any] | None = None  # start waits for "which account?" ({pct, groups: [...]})
     daily_stop_days: list[str] = []
     virtual_pnl_today: float = 0.0
     suggestions_today: int = 0
@@ -308,7 +312,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
                              replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
                              resume=req.resume,
-                             day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None)
+                             day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None,
+                             day_account=req.day_account)
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 

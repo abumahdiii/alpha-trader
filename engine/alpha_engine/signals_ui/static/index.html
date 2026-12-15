@@ -420,8 +420,8 @@ function renderStatus(st) {
   c.push(`<span class="chip" title="از تنظیمات قابل تغییر است">ساعت: ${esc(tzLabel())}</span>`);
   if (st.preset) c.push(`<span class="chip" title="${esc(st.preset)} — ${esc(st.preset_title_fa || "")}">نسخه: ${esc(presetName(st.preset))}</span>`);
   const dg = st.day_guard || {};
-  if (dg.enabled) c.push(`<span class="chip" title="حد ضرر روزانه حساب: ${fmt(dg.pct, 1)}٪ از ${fmt(dg.base)}"${dg.used_usd >= dg.limit_usd * 0.8 ? ' style="background:var(--sell-bg);color:var(--sell)"' : ""}>ضرر امروز ${fmt(Math.max(0, dg.used_usd))}$ از ${fmt(dg.limit_usd)}$</span>`);
-  if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">${dg.stopped ? "توقف پیشنهادها تا پایان روز" : "توقف پیشنهادها در این جلسه"}</span>`);
+  if (dg.enabled) c.push(`<span class="chip" title="حد ضرر روزانه حساب: ${fmt(dg.pct, 1)}٪ از ${fmt(dg.base)}"${dg.used_usd >= dg.limit_usd * 0.8 ? ' style="background:var(--sell-bg);color:var(--sell)"' : ""}>ضرر امروز (حساب ${hmZ(dg.group_started_utc)}) ${fmt(Math.max(0, dg.used_usd))}$ از ${fmt(dg.limit_usd)}$</span>`);
+  if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">${dg.stopped ? "توقف پیشنهادها برای این حساب تا پایان روز" : "توقف پیشنهادها در این جلسه"}</span>`);
   if (st.last_error) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(st.last_error)}">خطا</span>`);
   $("chips").innerHTML = c.join("");
   $("checkBtn").disabled = !(st.running && st.mode === "live");
@@ -555,7 +555,7 @@ function renderActive() {
     badge.textContent = nAct; badge.className = "badge show"; }
   else if (!st.running && st.ended_reason === "day_end" && st.mode === "live") { bar.className = "alertbar show";
     bar.innerHTML = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید."; badge.className = "badge"; }
-  else if (st.daily_stop && (st.day_guard || {}).stopped) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف پیشنهادها تا پایان روز.</b> حد ضرر روزانه حساب پر شد؛ جلسه جدید امروز شروع نمی‌شود."; badge.className = "badge"; }
+  else if (st.daily_stop && (st.day_guard || {}).stopped) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف پیشنهادها برای این حساب تا پایان روز.</b> حد ضرر روزانه حساب پر شد. برای حساب دیگر، جلسه را شروع کنید و «حساب دیگر» را انتخاب کنید."; badge.className = "badge"; }
   else if (st.daily_stop) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف پیشنهادها در این جلسه.</b> قانون توقف خودکار رسید. برای ادامه در ساعت دیگر، جلسه را متوقف و دوباره شروع کنید (شمارش از صفر)."; badge.className = "badge"; }
   else { bar.className = "alertbar"; badge.className = "badge"; }
 }
@@ -865,9 +865,10 @@ async function startSession() {
     if (!body.replay_date) { toast("روز بازپخش را در تنظیمات انتخاب کنید.", "err"); showPage("settings"); return; } }
   try { S.settings = await post("/api/settings", settingsBody()); }  // the session reads its stop rules from the saved settings
   catch (e) { toast("تنظیمات ذخیره نشد:\n" + e.message, "err"); showPage("settings"); return; }
-  body.resume = body.mode === "live" ? "ask" : "fresh";
+  body.resume = body.mode === "live" ? "ask" : "fresh"; body.day_account = "ask";
   const r = await post("/api/session/start", body);
   if (r.choice_needed) return askResume(body, r.choice_needed);
+  if (r.day_account_choice) return askDayAccount(body, r.day_account_choice);
   started(r, body);
 }
 function started(r, body) {
@@ -887,6 +888,23 @@ function askResume(body, c) {
       ردیف‌های جلسه قبلی با «جلسه متوقف شد» علامت می‌خورند.</label>`;
   openModal("استارت دوباره در همان روز", html, async () => {
     body.resume = document.querySelector('input[name="resume"]:checked').value;
+    const r = await post("/api/session/start", body);
+    if (r.day_account_choice) { askDayAccount(body, r.day_account_choice); return "keep"; }
+    started(r, body);
+  }, { okText: "شروع" });
+}
+// shared daily loss limit on and the day had sessions already: which account is this session for? (user 2026-12-15)
+function askDayAccount(body, c) {
+  const open = c.groups.filter(g => !g.full);
+  const pick = open.length ? open[open.length - 1].group : "new";
+  const rows = c.groups.map(g => `<label class="choice${g.full ? " off" : ""}"><input type="radio" name="dayAcc" value="${esc(g.group)}" ${g.full ? "disabled" : (g.group === pick ? "checked" : "")}>
+      <b>همان حساب جلسه ${hmZ(g.group_started_utc)}</b> — ضرر امروز ${fmt(Math.max(0, -g.carry_pnl))}$ از ${fmt(g.limit_usd)}$
+      ${g.full ? `<span class="note-i">سقف پر است</span>` : ""}</label>`).join("");
+  const html = `<p>امروز جلسه دیگری هم بوده. این جلسه برای کدام حساب است؟</p>${rows}
+    <label class="choice"><input type="radio" name="dayAcc" value="new" ${pick === "new" ? "checked" : ""}>
+      <b>حساب دیگر (از صفر)</b> — ضرر جلسه‌های قبلی حساب نمی‌شود.</label>`;
+  openModal("کدام حساب؟", html, async () => {
+    body.day_account = document.querySelector('input[name="dayAcc"]:checked').value;
     const r = await post("/api/session/start", body);
     started(r, body);
   }, { okText: "شروع" });
