@@ -81,6 +81,7 @@ from ..strategy.params import ParamSpec
 CANCEL_ACCOUNT_GUARD = "account_guard"
 CANCEL_RISK_BUDGET = "risk_budget"
 CANCEL_DAY_RISK = "day_risk"
+CANCEL_NO_HEDGE = "no_hedge"  # account rule "no hedging" (user 2026-12-18)
 STOP_DAY_LOSS = "day_loss"  # the shared daily account loss limit (carry of earlier sessions)
 EPS = 1e-9
 
@@ -101,6 +102,9 @@ ACCOUNT_PARAM_SPECS: tuple[ParamSpec, ...] = (
               label_fa="توقف روزانه با حساب ریسک باز",
               description_fa="سفارشی که اگر همه پوزیشن‌های باز و خودش حد ضرر بخورند ضرر روز را به حد توقف روزانه برساند، "
                              "رد می‌شود"),
+    ParamSpec(name="no_hedge", type="bool", default=False, label_fa="منع هج (خرید و فروش هم‌زمان ممنوع)",
+              description_fa="وقتی پوزیشنی در یک جهت باز است، سفارش Market جهت مخالف رد و سفارش Limit جهت مخالف به‌جای "
+                             "پر شدن لغو می‌شود"),
 )
 
 
@@ -111,6 +115,7 @@ class AccountConfig:
     daily_profit_stop_pct: float = 0.0
     max_open_risk_pct: float = 0.0
     daily_stop_open_risk: bool = False
+    no_hedge: bool = False
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> AccountConfig:
@@ -118,7 +123,8 @@ class AccountConfig:
                    daily_loss_stop_pct=float(params.get("daily_loss_stop_pct", 0.0)),
                    daily_profit_stop_pct=float(params.get("daily_profit_stop_pct", 0.0)),
                    max_open_risk_pct=float(params.get("max_open_risk_pct", 0.0)),
-                   daily_stop_open_risk=bool(params.get("daily_stop_open_risk", False)))
+                   daily_stop_open_risk=bool(params.get("daily_stop_open_risk", False)),
+                   no_hedge=bool(params.get("no_hedge", False)))
 
     def risk_budget(self, balance: float) -> float | None:
         """USD budget for open + working risk at ``balance``; ``None`` when the cap is off."""
@@ -202,5 +208,5 @@ def pct_to_price_distance(balance: float, pct: float, contract_size: float, volu
     return round(distance, digits) if digits is not None else distance
 
 
-__all__ = ["ACCOUNT_PARAM_SPECS", "AccountConfig", "CANCEL_ACCOUNT_GUARD", "CANCEL_DAY_RISK", "CANCEL_RISK_BUDGET", "DailyAccountGuard",
+__all__ = ["ACCOUNT_PARAM_SPECS", "AccountConfig", "CANCEL_ACCOUNT_GUARD", "CANCEL_DAY_RISK", "CANCEL_NO_HEDGE", "CANCEL_RISK_BUDGET", "DailyAccountGuard",
            "STOP_DAY_LOSS", "pct_to_price_distance"]

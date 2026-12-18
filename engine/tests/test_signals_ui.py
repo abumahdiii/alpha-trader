@@ -91,7 +91,9 @@ def test_index_page_is_offline_rtl_and_shows_the_safety_banner(env) -> None:
     html = r.text
     assert 'dir="rtl"' in html and "فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود" in html
     assert "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید" in html
-    assert "بازپخش آزمایشی" in html and "خروجی CSV" in html and "ثبت گزارش" in html
+    assert "بازپخش آزمایشی" not in html and 'data-page="backtest"' in html and 'id="page-trades"' not in html
+    assert "خروجی CSV" in html and "ثبت گزارش" in html and 'id="jSessions"' in html and 'id="noHedge"' in html
+    assert 'id="ntToast"' in html and 'id="ntBrowser"' in html and 'id="ntSound"' in html
     assert "از این سیگنال استفاده نکردم" in html and "معاملات من" in html and 'id="runBtn"' in html
     assert 'id="displayTz"' in html and "Europe/London" in html and "خارج شدم" not in html
     assert not re.search(r"(src|href)=[\"']https?://", html)  # no CDN / remote asset: works offline
@@ -175,7 +177,8 @@ def test_replay_session_end_to_end_matches_journal_and_backtest(env) -> None:
     # the virtual outcome equals the backtest of the same day (start_mode "now" from 00:00 == whole day)
     expected = run_system_backtest(SYSTEM, "XAUUSD.x", pd.Timestamp(DAY, tz="UTC"),
                                    pd.Timestamp(DAY, tz="UTC") + pd.Timedelta(days=1),
-                                   inputs={"blocks": grid_blocks()}, variant=PRESET, frames=day_frames())
+                                   inputs={"blocks": grid_blocks()}, variant=PRESET, frames=day_frames(),
+                                   params=store.session_stop_params({}))  # v9: stops only from the settings page
     closed = [s for s in sug if s["exit_utc"]]
     assert len(closed) == len(expected.trades)
     assert sum(s["virtual_pnl"] for s in closed) == pytest.approx(sum(t.net_pnl for t in expected.trades), abs=0.02)
@@ -485,7 +488,7 @@ def test_replay_uses_saved_account_settings_and_reports_market(env) -> None:
     st = client.get("/api/status").json()
     assert st["overrides"] == {"initial_balance": 250.0, "max_open_risk_pct": 4.0, "risk_pct": 2.0, "daily_loss_limit": True,
                                "max_consecutive_losses": 2, "max_daily_losses": 3, "daily_loss_stop_pct": 0.0,
-                               "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False}  # default stop rules
+                               "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False, "no_hedge": False}  # default stop rules
     assert st["day_guard"] == {"enabled": False}  # shared daily limit off by default
     assert st["market"] is not None and st["market"]["initial_balance"] == 250.0
     assert client.post("/api/session/refresh").status_code == 200  # no live session: just the status
@@ -569,11 +572,11 @@ def test_session_stop_params_mapping_and_validation(env) -> None:
     client = env["client"]
     assert store.session_stop_params({}) == {"daily_loss_limit": True, "max_consecutive_losses": 2,
                                              "max_daily_losses": 3, "daily_loss_stop_pct": 0.0,
-                                             "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False}
+                                             "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False, "no_hedge": False}
     assert store.session_stop_params({"stop_losses_enabled": False, "stop_loss_pct_enabled": True,
                                       "stop_loss_pct": 3}) == {
         "daily_loss_limit": True, "max_consecutive_losses": 2, "max_daily_losses": 0, "daily_loss_stop_pct": 3.0,
-        "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False}
+        "daily_profit_stop_pct": 0.0, "daily_stop_open_risk": False, "no_hedge": False}
     assert store.session_stop_params(ALL_OFF)["daily_loss_limit"] is False
     r = client.post("/api/settings", json={"stop_consec_count": 4, "stop_profit_pct_enabled": True,
                                            "stop_profit_pct": 2.5})

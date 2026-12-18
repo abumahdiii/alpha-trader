@@ -127,6 +127,28 @@
   .empty { text-align: center; color: var(--muted); padding: 28px 10px; }
   .empty b { display: block; color: var(--text); margin-bottom: 4px; }
 
+  /* ---------- journal + backtest (2026-12-18) ---------- */
+  h3.sec { font-size: 13.5px; margin: 4px 0 10px; }
+  .sec-h { margin: 18px 0 8px; }
+  .sessgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+  .sess { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; cursor: pointer; background: #fff; }
+  .sess.sel { border-color: var(--accent); background: var(--accent-bg); }
+  .sess .t { font-weight: bold; } .sess .m { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .sess .end { display: inline-block; font-size: 11.5px; padding: 1px 8px; border-radius: 99px; background: #f1f3f7; margin-top: 6px; }
+  .sess .end.stop_rule { background: var(--sell-bg); color: var(--sell); } .sess .end.running { background: var(--buy-bg); color: var(--buy); }
+  details.raw { margin-top: 18px; } details.raw summary { cursor: pointer; color: var(--accent); }
+  .checks { display: flex; flex-wrap: wrap; gap: 6px; }
+  .checks label { display: inline-flex; gap: 6px; align-items: center; border: 1px solid var(--line); border-radius: 99px; padding: 3px 10px; cursor: pointer; font-size: 12.5px; }
+  .checks label:has(input:checked) { border-color: var(--accent); background: var(--accent-bg); }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; vertical-align: middle; }
+  .chartbox { position: relative; margin-top: 12px; }
+  .chartbox svg { width: 100%; height: 320px; display: block; }
+  .chartbox .tip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 8px;
+                   box-shadow: var(--shadow); padding: 6px 9px; font-size: 12px; display: none; white-space: nowrap; z-index: 3; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; margin-top: 6px; }
+  td.best { font-weight: bold; }
+  .errs { margin-top: 8px; font-size: 12.5px; color: var(--sell); white-space: pre-line; }
+
   /* ---------- terminal (MT5-like tables) ---------- */
   .term { display: flex; flex-direction: column; }
   .tabs { display: flex; gap: 2px; padding: 0 8px; border-bottom: 1px solid var(--line); background: #fafbfd;
@@ -152,7 +174,7 @@
   .k-cancel, .k-log { color: var(--muted); } .k-start, .k-summary, .k-session { color: #6a4bc4; }
   .st { font-size: 11.5px; padding: 1px 8px; border-radius: 99px; background: #f1f3f7; color: var(--muted); }
   .st.tp { background: var(--buy-bg); color: var(--buy); } .st.sl, .st.invalidated { background: var(--sell-bg); color: var(--sell); }
-  .st.open { background: var(--accent-bg); color: var(--accent); } .st.eod, .st.closed { background: var(--warn-bg); color: var(--warn); }
+  .st.open { background: var(--accent-bg); color: var(--accent); } .st.eod, .st.window_end, .st.closed { background: var(--warn-bg); color: var(--warn); }
   .st.cancelled, .st.expired { text-decoration: line-through; }
 
   /* ---------- forms / settings ---------- */
@@ -187,8 +209,8 @@
     <div class="brand"><b>Alpha Trader</b><span>بلوک‌های قیمتی طلا</span></div>
     <nav class="menu" id="menu">
       <button data-page="dash" class="active"><span class="ico">◉</span>سیگنال‌های فعال<span class="badge" id="badgeAct"></span></button>
-      <button data-page="trades"><span class="ico">≡</span>معاملات</button>
-      <button data-page="journal"><span class="ico">☰</span>ژورنال</button>
+      <button data-page="journal"><span class="ico">☰</span>ژورنال و معاملات</button>
+      <button data-page="backtest"><span class="ico">⟲</span>بک‌تست</button>
       <button data-page="summary"><span class="ico">∑</span>خلاصه و تاریخچه</button>
       <button data-page="settings"><span class="ico">⚙</span>تنظیمات</button>
     </nav>
@@ -225,25 +247,76 @@
         </div>
       </section>
 
-      <!-- ============ trades ============ -->
-      <section class="page" id="page-trades">
+      <!-- ============ journal + trades (one page per day, user 2026-12-18; live only, no backtests) ============ -->
+      <section class="page" id="page-journal">
         <div class="panel">
-          <div class="panel-h"><h3>معاملات و پیشنهادها</h3><span class="spacer"></span>
-            <select id="trView"><option value="mine">معاملات من</option><option value="all">همه پیشنهادها</option></select>
-            <input type="date" id="trDate"><select id="trMode"><option value="live">لایو</option><option value="replay">بازپخش</option></select>
-            <button id="trReload">نمایش</button></div>
-          <div class="tablewrap tall" id="trTable"></div>
+          <div class="panel-h"><h3>ژورنال و معاملات روز</h3><span class="spacer"></span>
+            <button class="sm" id="jPrev">روز قبل</button><input type="date" id="jDate"><button class="sm" id="jNext">روز بعد</button>
+            <select id="jDays"><option value="">روزهای دارای ژورنال…</option></select>
+            <button id="jReload">نمایش</button></div>
+          <div class="panel-b">
+            <h3 class="sec">سشن‌های معاملاتی این روز</h3>
+            <div class="sessgrid" id="jSessions"></div>
+            <div class="row sec-h"><h3 class="sec" style="margin:0">معاملات و پیشنهادها</h3><span class="spacer"></span>
+              <select id="jSession"><option value="">همه سشن‌ها</option></select>
+              <select id="trView"><option value="all">همه پیشنهادها</option><option value="mine">معاملات من</option></select></div>
+            <div class="tablewrap" id="trTable"></div>
+            <details class="raw" id="jRaw"><summary>رویدادهای روز (ژورنال کامل)</summary>
+              <div class="row" style="margin:8px 0"><select id="jFilter"><option value="all">همه</option><option value="signals">پیشنهاد و لغو</option>
+                <option value="trades">ورود و خروج مجازی</option><option value="errors">توقف</option><option value="system">شروع و خلاصه</option></select></div>
+              <div class="tablewrap" id="jTable"></div></details>
+          </div>
         </div>
       </section>
 
-      <!-- ============ journal ============ -->
-      <section class="page" id="page-journal">
+      <!-- ============ backtest (user 2026-12-18): past days, silent, history / aggregate / compare ============ -->
+      <section class="page" id="page-backtest">
         <div class="panel">
-          <div class="panel-h"><h3>ژورنال جلسه</h3><span class="spacer"></span>
-            <select id="jFilter"><option value="all">همه</option><option value="signals">پیشنهاد و لغو</option>
-              <option value="trades">ورود و خروج مجازی</option><option value="errors">خطا و توقف</option><option value="system">سیستم</option></select>
-            <label class="muted"><input type="checkbox" id="jFollow" checked> دنبال کردن</label></div>
-          <div class="tablewrap tall" id="jTable"></div>
+          <div class="tabs" id="btTabs">
+            <button data-b="run" class="active">اجرا</button><button data-b="hist">تاریخچه</button>
+            <button data-b="agg">تجمیع استراتژی‌ها</button><button data-b="cmp">مقایسه یک روز</button>
+            <div class="tools muted" id="btJobChip"></div>
+          </div>
+          <div class="panel-b btpane" id="bt-run">
+            <div class="form-grid">
+              <div class="field"><label>از روز</label><input type="date" id="btFrom"></div>
+              <div class="field"><label>تا روز (برای یک روز، همان روز)</label><input type="date" id="btTo"></div>
+              <div class="field"><label><input type="checkbox" id="btFull" checked> کل روز معاملاتی (از اولین تا آخرین ساعت معاملاتی)</label>
+                <div class="row"><input type="time" id="btStart" disabled><span class="muted">تا</span><input type="time" id="btEnd" disabled><span class="hint" id="btTz"></span></div>
+                <span class="hint" id="btDayInfo"></span></div>
+              <div class="field"><label>فایل بلوک هر روز</label>
+                <select id="btBlocksPref"><option value="channel">متن کانال (اول)</option><option value="oi">OI / مولد (اول)</option><option value="file">یک فایل مشخص (فقط یک روز)</option></select>
+                <select id="btBlocksFile" style="display:none"></select></div>
+            </div>
+            <div class="field" style="margin-top:10px"><label>استراتژی‌ها (پریست‌ها)</label><div class="checks" id="btPresets"></div></div>
+            <div class="dsec" style="margin-top:12px"><h4>تنظیمات اعمال‌شده (از صفحه تنظیمات)</h4><div id="btSettings" class="kv"></div></div>
+            <div class="row" style="margin-top:14px"><button class="primary" id="btRun">▶ اجرای بک‌تست</button><button class="danger" id="btCancel" disabled>لغو</button>
+              <span class="hint">بک‌تست هیچ اعلانی نمی‌فرستد و به MT5 وصل نمی‌شود؛ هم‌زمان با جلسه لایو هم اجرا می‌شود.</span></div>
+            <div class="bar" style="margin-top:12px"><i id="btProg"></i></div>
+            <div class="hint" id="btProgText"></div>
+            <div id="btErrors"></div>
+            <div id="btLast" style="margin-top:12px"></div>
+          </div>
+          <div class="panel-b btpane" id="bt-hist" style="display:none">
+            <div class="row"><label class="muted">از</label><input type="date" id="bhFrom"><label class="muted">تا</label><input type="date" id="bhTo">
+              <select id="bhPreset"><option value="">همه پریست‌ها</option></select>
+              <label class="muted"><input type="checkbox" id="bhLegacy" checked> بازپخش‌های قدیمی</label><button id="bhLoad">نمایش</button></div>
+            <div class="tablewrap tall" id="bhTable" style="margin-top:10px"></div>
+          </div>
+          <div class="panel-b btpane" id="bt-agg" style="display:none">
+            <div class="row"><label class="muted">از</label><input type="date" id="baFrom"><label class="muted">تا</label><input type="date" id="baTo">
+              <select id="baDedupe"><option value="latest">آخرین اجرای هر روز</option><option value="all">همه اجراها</option></select>
+              <label class="muted"><input type="checkbox" id="baOld"> شامل نسخه‌های قدیمی (با محافظ داخلی پریست)</label>
+              <button id="baLoad">نمایش</button><button id="baCsv">خروجی CSV</button></div>
+            <div class="tablewrap" id="baTable" style="margin-top:10px"></div>
+            <p class="muted" style="font-size:12.5px">هر ردیف یک استراتژی در بازه انتخابی. «میانگین روزانه» = جمع سود و زیان ÷ تعداد روزهای اجراشده. بیشترین افت = افت پشت‌سرهم سود و زیان روزها.</p>
+          </div>
+          <div class="panel-b btpane" id="bt-cmp" style="display:none">
+            <div class="row"><label class="muted">روز</label><input type="date" id="bcDay"><div class="checks" id="bcPresets"></div>
+              <button id="bcLoad">نمایش</button><button id="bcRunMissing">اجرای موارد ناموجود</button></div>
+            <div class="chartbox" id="bcChart"></div>
+            <div class="tablewrap" id="bcTable" style="margin-top:10px"></div>
+          </div>
         </div>
       </section>
 
@@ -272,8 +345,7 @@
                 <div class="field"><label>نسخه سیستم</label><select id="preset"></select><span class="hint" id="presetHint"></span></div>
                 <div class="field"><label>فایل بلوک</label><select id="blocksFile"></select>
                   <span class="hint"><label style="cursor:pointer;color:var(--accent)">+ بارگذاری فایل CSV یا متن (txt)<input type="file" id="upload" accept=".csv,.txt,text/csv,text/plain" hidden></label></span></div>
-                <div class="field"><label><input type="checkbox" id="replayMode"> بازپخش آزمایشی یک روز گذشته</label>
-                  <div class="row" id="replayOpts" style="display:none"><input type="date" id="replayDate"><input type="time" id="replayFrom" value="00:00"><span class="hint">UTC</span></div></div>
+                <div class="field"><label>بک‌تست روزهای گذشته</label><span class="hint">به منوی «بک‌تست» منتقل شد.</span></div>
               </div>
               <div class="row" style="margin-top:14px"><button id="saveSession">ذخیره</button>
                 <span class="hint">شروع و توقف جلسه با دکمه بالای صفحه است و همین انتخاب‌ها را به کار می‌برد.</span></div>
@@ -312,6 +384,11 @@
                 <div class="field"><label><input type="checkbox" id="dayOpenRisk"> سیگنالی که اگر حد ضرر بخورد ضرر روز را از سقف رد می‌کند پیشنهاد نشود</label>
                   <span class="hint">ریسک پوزیشن‌های باز و خود سیگنال هم حساب می‌شود (برای حد ضرر جلسه و حد ضرر روزانه).</span></div>
               </div>
+              <h4 style="margin:18px 0 4px;font-size:13.5px">قوانین حساب</h4>
+              <div class="form-grid" style="margin-top:6px">
+                <div class="field"><label><input type="checkbox" id="noHedge"> منع هج: خرید و فروش هم‌زمان ممنوع</label>
+                  <span class="hint">وقتی پوزیشنی در یک جهت باز است، سیگنال Market جهت مخالف پیشنهاد نمی‌شود و Limit جهت مخالف به‌جای پر شدن لغو می‌شود. برای حساب‌هایی که هج را ممنوع کرده‌اند.</span></div>
+              </div>
               <div class="row" style="margin-top:14px"><button id="saveSettings">ذخیره</button>
                 <span class="hint">تغییر از جلسه بعد اعمال می‌شود (توقف و شروع دوباره).</span></div>
             </div>
@@ -331,8 +408,18 @@
           </div>
           <div class="panel">
             <div class="panel-h"><h3>اعلان‌ها</h3></div>
-            <div class="panel-b row"><button id="notifyBtn">فعال‌سازی اعلان و صدای مرورگر</button>
-              <span class="hint">اعلان ویندوز از سمت برنامه همیشه فعال است.</span></div>
+            <div class="panel-b">
+              <div class="form-grid">
+                <div class="field"><label><input type="checkbox" id="ntToast"> اعلان ویندوز</label>
+                  <span class="hint">پنجره کوچک ویندوز برای هر سیگنال، خروج و جابه‌جایی حد ضرر (از سمت برنامه).</span></div>
+                <div class="field"><label><input type="checkbox" id="ntBrowser"> اعلان مرورگر</label>
+                  <span class="hint">اعلان همین صفحه در مرورگر (اول با دکمه زیر اجازه بدهید).</span></div>
+                <div class="field"><label><input type="checkbox" id="ntSound"> صدای هشدار</label>
+                  <span class="hint">بوق صفحه و پنجره کنسول.</span></div>
+              </div>
+              <div class="row" style="margin-top:10px"><button class="ghost" id="notifyBtn">اجازه اعلان و صدای مرورگر</button>
+                <span class="hint">تغییر این بخش فورا ذخیره و همان لحظه اعمال می‌شود، حتی وسط جلسه. ردیف‌های صفحه همیشه نمایش داده می‌شوند. بک‌تست هیچ‌وقت اعلان نمی‌دهد.</span></div>
+            </div>
           </div>
         </div>
       </section>
@@ -352,7 +439,7 @@
 const $ = (id) => document.getElementById(id);
 const S = { status: null, rows: [], events: [], lastSeq: 0, first: true, notify: false, audio: null, page: "dash",
             settings: null, modal: null };
-const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", closed: "بسته", eod: "پایان روز",
+const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", closed: "بسته", eod: "پایان روز", window_end: "پایان بازه",
                   cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل", trail: "حد ضرر پله‌ای" };
 const TRACK = { taken: "وارد شدم (باز)", skipped: "استفاده نکردم", closed: "بسته شد", pending: "-" };
 const TZ_FA = { "Asia/Tehran": "تهران", "Europe/London": "لندن", "UTC": "UTC", "America/New_York": "نیویورک", local: "ساعت ویندوز" };
@@ -383,6 +470,12 @@ function hmZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(
 function hmsZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : zfmt(true).format(d); }
 function dhmZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : zfmt(false, true).format(d).replace(",", ""); }
 function when(iso) { return iso ? `<span class="ltr num" title="${hmUtc(iso)} UTC">${hmZ(iso)}</span>` : "-"; }
+// "start – end" of a run; an end on the next local calendar day (full trading day: 03:30 – 03:30 Tehran) is marked
+function dayZ(iso) { const d = new Date(iso); return isNaN(d) ? "" : zfmt(false, true).format(d).slice(0, 5); }
+function spanText(a, b) {
+  const next = a && b && dayZ(a) !== dayZ(b) ? ' <span class="muted">(روز بعد)</span>' : "";
+  return (a ? when(a) : "-") + " – " + (b ? when(b) + next : "پایان روز");
+}
 function todayUtc() { return new Date().toISOString().slice(0, 10); }
 function toast(text, kind = "") { const t = $("toast"); t.textContent = text; t.className = "toast show " + kind;
   clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = "toast"; }, kind === "err" ? 9000 : 4000); }
@@ -400,8 +493,8 @@ function showPage(p) {
   for (const b of document.querySelectorAll("#menu button")) b.classList.toggle("active", b.dataset.page === p);
   for (const s of document.querySelectorAll(".page")) s.classList.toggle("active", s.id === "page-" + p);
   if (p === "summary") loadSummary();
-  if (p === "trades") loadTrades();
-  if (p === "journal") renderJournalPage();
+  if (p === "journal") loadDay();
+  if (p === "backtest") btEnter();
 }
 for (const b of document.querySelectorAll("#menu button")) b.addEventListener("click", () => showPage(b.dataset.page));
 for (const b of document.querySelectorAll("#termTabs button[data-t]")) b.addEventListener("click", () => {
@@ -468,7 +561,7 @@ async function loadRows() {
 function posFor(s) { const m = (S.status && S.status.market) || {}; return (m.positions || []).find((p) => p.order_id === s.order_id); }
 function needsAction(s) {
   // the user is in (taken) but the virtual trade is over -> close the real one
-  if (s.track_status === "taken" && ["tp", "sl", "closed", "eod", "invalidated", "trail"].includes(s.virtual_status)) return true;
+  if (s.track_status === "taken" && ["tp", "sl", "closed", "eod", "window_end", "invalidated", "trail"].includes(s.virtual_status)) return true;
   const p = posFor(s); return !!(p && (p.action === "sl_hit" || p.action === "tp_hit"));
 }
 // R-step trail moved the virtual SL/TP and the user has not confirmed the new level yet ("انجام شد")
@@ -579,19 +672,59 @@ function tradesTable(rows, full) {
   return `<table class="grid">${head}${body}</table>`;
 }
 function renderTermTrades() { $("tTrades").innerHTML = tradesTable(S.rows, false); }
-async function loadTrades() {
-  const date = $("trDate").value || todayUtc(); const mode = $("trMode").value;
-  try { const r = await api(`/api/suggestions?date=${encodeURIComponent(date)}&mode=${mode}`); S.tradeRows = r.suggestions;
-        // "my trades" = only suggestions the user actually traded (skipped / unreported ones are left out)
-        const mine = $("trView").value === "mine";
-        const rows = mine ? r.suggestions.filter((x) => x.track_status === "taken" || x.track_status === "closed") : r.suggestions;
-        $("trTable").innerHTML = tradesTable(rows, mine ? "mine" : true); }
-  catch (e) { toast(e.message, "err"); }
+// ------------------------------------------------------------------ merged journal (one live day, user 2026-12-18)
+const END_FA_CLASS = { stop_rule: "stop_rule", running: "running" };
+function shiftDay(iso, n) { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+async function loadDays() {
+  try { const r = await api("/api/days"); const cur = $("jDays").value;
+    $("jDays").innerHTML = `<option value="">روزهای دارای ژورنال…</option>` + r.days.map((d) => `<option value="${d}">${d}</option>`).join("");
+    $("jDays").value = cur; } catch (e) { /* the list is a convenience */ }
 }
-$("trReload").addEventListener("click", loadTrades); $("trView").addEventListener("change", loadTrades);
+async function loadDay() {
+  const date = $("jDate").value || todayUtc();
+  try { S.day = await api(`/api/day?date=${encodeURIComponent(date)}`); } catch (e) { toast(e.message, "err"); return; }
+  const sel = $("jSession").value; const ids = S.day.sessions.map((s) => s.session_id);
+  $("jSession").innerHTML = `<option value="">همه سشن‌ها</option>` + S.day.sessions.map((s) =>
+    `<option value="${esc(s.session_id)}">${esc(presetName(s.preset))} · ${hmZ(s.started_utc)}</option>`).join("");
+  $("jSession").value = ids.includes(sel) ? sel : "";
+  renderDay(); loadDays();
+}
+function renderDay() {
+  const d = S.day; if (!d) return; const sid = $("jSession").value;
+  $("jSessions").innerHTML = d.sessions.length ? d.sessions.map((s) => `<div class="sess ${s.session_id === sid ? "sel" : ""}" data-sess="${esc(s.session_id)}">
+      <div class="t">${esc(presetName(s.preset))} <span class="faint ltr">${esc(s.session_id)}</span></div>
+      <div class="m">${when(s.started_utc)} تا ${s.ended_utc ? when(s.ended_utc) : "…"} (${esc(tzLabel())}) · ${s.start_mode === "continue" ? "ادامه جلسه قبلی" : "شروع تازه"}${s.initial_balance ? ` · موجودی ${fmt(s.initial_balance, 0)}` : ""}</div>
+      <div class="m">${s.signals} سیگنال · ${s.exits} خروج مجازی · ${s.taken} معامله شما</div>
+      <div class="m">مجازی ${money(s.virtual_pnl)} · واقعی ${money(s.actual_pnl)}</div>
+      <span class="end ${END_FA_CLASS[s.end_kind] || ""}">${esc(s.end_fa)}</span></div>`).join("")
+    : `<div class="empty"><b>در این روز سشن لایوی اجرا نشده است.</b>بک‌تست‌ها در منوی «بک‌تست» هستند.</div>`;
+  const all = sid ? d.suggestions.filter((x) => x.session_id === sid) : d.suggestions;
+  S.tradeRows = all;
+  // "my trades" = only suggestions the user actually traded (skipped / unreported ones are left out)
+  const mine = $("trView").value === "mine";
+  const rows = mine ? all.filter((x) => x.track_status === "taken" || x.track_status === "closed") : all;
+  $("trTable").innerHTML = tradesTable(rows, mine ? "mine" : true);
+  renderJournalPage();
+}
+const loadTrades = loadDay;  // older call sites (after a report) refresh the day
+$("jReload").addEventListener("click", loadDay); $("trView").addEventListener("change", renderDay);
+$("jSession").addEventListener("change", renderDay);
+$("jDate").addEventListener("change", loadDay);
+$("jPrev").addEventListener("click", () => { $("jDate").value = shiftDay($("jDate").value || todayUtc(), -1); loadDay(); });
+$("jNext").addEventListener("click", () => { $("jDate").value = shiftDay($("jDate").value || todayUtc(), 1); loadDay(); });
+$("jDays").addEventListener("change", () => { if ($("jDays").value) { $("jDate").value = $("jDays").value; loadDay(); } });
+document.addEventListener("click", (ev) => { const c = ev.target.closest("[data-sess]"); if (!c) return;
+  $("jSession").value = $("jSession").value === c.dataset.sess ? "" : c.dataset.sess; renderDay(); });
 
 const IMPORTANT = ["order", "exit", "stop", "start", "summary", "error", "session"];
-const JFILTER = { all: null, signals: ["order", "cancel"], trades: ["fill", "exit"], errors: ["error", "stop"], system: ["log", "session", "start", "summary"] };
+const JFILTER = { all: null, signals: ["order", "cancel", "expire"], trades: ["fill", "exit", "modify"], errors: ["error", "stop"], system: ["log", "session", "start", "summary"] };
+const JEV_KIND = { daily_stop: "stop", limits_left: "cancel" };
+function dayEvents() {  // events.csv rows of the day -> journal table items
+  const d = S.day; if (!d) return []; const sid = $("jSession").value;
+  return d.events.filter((e) => !sid || e.session_id === sid).map((e) => { const lines = (e.message_fa || e.event || "").split("\n");
+    return { time_utc: e.time_utc || e.logged_utc, kind: JEV_KIND[e.event] || e.event, title: lines[0], body: lines.slice(1).join("\n") }; })
+    .sort((a, b) => (a.time_utc || "").localeCompare(b.time_utc || ""));
+}
 function journalTable(items) {
   if (!items.length) return `<div class="empty">رویدادی ثبت نشده است.</div>`;
   const rows = items.slice(-600).reverse().map((e) => `<tr class="${e.body ? "clk" : ""}"><td class="ltr num" title="${hmUtc(e.time_utc)} UTC">${hmsZ(e.time_utc)}</td>
@@ -604,8 +737,8 @@ function renderTermJournal() {
   $("tJournal").innerHTML = journalTable(items);
 }
 function renderJournalPage() {
-  const f = JFILTER[$("jFilter").value]; const items = f ? S.events.filter((e) => f.includes(e.kind)) : S.events;
-  $("jTable").innerHTML = journalTable(items); if ($("jFollow").checked) $("jTable").scrollTop = 0;
+  const f = JFILTER[$("jFilter").value]; const ev = dayEvents(); const items = f ? ev.filter((e) => f.includes(e.kind)) : ev;
+  $("jTable").innerHTML = journalTable(items);
 }
 for (const id of ["termImportant"]) $(id).addEventListener("change", renderTermJournal);
 $("jFilter").addEventListener("change", renderJournalPage);
@@ -617,9 +750,10 @@ async function pollEvents() {
   if (!r.events.length) { S.first = false; return; }
   S.lastSeq = r.events[r.events.length - 1].seq;
   S.events.push(...r.events); if (S.events.length > 3000) S.events = S.events.slice(-3000);
-  renderTermJournal(); if (S.page === "journal") renderJournalPage();
+  renderTermJournal();
   if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify"].includes(x.kind) || (x.kind === "exit" && /باطل/.test(x.title)))) {
-    beep(); if (S.notify && "Notification" in window && Notification.permission === "granted") {
+    if (ntOn("notify_sound_enabled")) beep();
+    if (ntOn("notify_browser_enabled") && S.notify && "Notification" in window && Notification.permission === "granted") {
       try { new Notification(e.title, { body: e.body, tag: "alpha-" + e.seq }); } catch (err) { /* ignore */ } } }
   S.first = false;
   if (r.events.some((e) => ["order", "exit", "fill", "modify", "cancel", "stop", "start", "summary", "session"].includes(e.kind))) loadRows();
@@ -677,7 +811,7 @@ async function ackMove(s) {
     actual_sl: s.cur_sl, actual_tp: s.cur_tp != null ? s.cur_tp : s.actual_tp, actual_exit: s.actual_exit,
     actual_pnl_usd: s.actual_pnl_usd, note: s.note || "" });
 }
-const EXIT_FA = { TP: "حد سود", SL: "حد ضرر", TRAIL: "حد ضرر جابه‌جاشده", INVALIDATED: "سناریو باطل", END_OF_DATA: "پایان روز", MANUAL: "خروج دستی" };
+const EXIT_FA = { TP: "حد سود", SL: "حد ضرر", TRAIL: "حد ضرر جابه‌جاشده", INVALIDATED: "سناریو باطل", END_OF_DATA: "پایان روز", WINDOW_END: "پایان بازه", MANUAL: "خروج دستی" };
 // a short, useful line per history event (the full journal text stays as a tooltip)
 function evText(e, x) {
   const side = (x.side || "").toUpperCase(); const kind = x.kind === "MARKET" ? "Market" : (x.kind || "");
@@ -692,7 +826,7 @@ function evText(e, x) {
   }
 }
 const CANCEL_FA = { breakout: "شکست بلوک", trend_filter: "فیلتر روند", daily_loss_limit: "سقف ضرر روزانه", account_guard: "محافظ روزانه حساب",
-  risk_budget: "سقف ریسک باز", end_of_data: "پایان روز", first_leg_done: "پله اول بسته شد", system: "تصمیم سیستم" };
+  risk_budget: "سقف ریسک باز", no_hedge: "منع هج", window_end: "پایان بازه", day_risk: "ضرر احتمالی روز", end_of_data: "پایان روز", loss: "حد ضرر جلسه", profit: "حد سود جلسه", day_loss: "حد ضرر روزانه حساب", first_leg_done: "پله اول بسته شد", system: "تصمیم سیستم" };
 const COLOR_FA = { red: "قرمز", blue: "آبی" };
 const EV_FA = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", expire: "انقضا" };
 const PARAM_FA = { entry_mode: "نوع ورود", confirm_distance: "فاصله کندل تایید ($)", sl_buffer: "حد ضرر پشت لبه بلوک ($)", rr: "حد سود (R)",
@@ -754,7 +888,7 @@ document.addEventListener("click", (ev) => {
   const act = b ? b.dataset.act : "detail";
   if (act === "report") openReport(s);
   else if (act === "ack") ackMove(s).catch((e) => toast(e.message, "err"));
-  else if (act === "detail") openDetail(s, S.page === "trades" ? $("trMode").value : null);
+  else if (act === "detail") openDetail(s, null);
 });
 
 // ------------------------------------------------------------------ summary
@@ -814,15 +948,25 @@ async function loadSettings() {
   for (const [on, onKey, val, valKey] of STOP_FIELDS) { if (S.settings[onKey] != null) $(on).checked = !!S.settings[onKey];
     if (S.settings[valKey] != null) $(val).value = S.settings[valKey]; }
   $("dayOpenRisk").checked = !!S.settings.day_open_risk_enabled;
+  $("noHedge").checked = !!S.settings.no_hedge_enabled;
+  for (const [id, key] of NT_FIELDS) $(id).checked = ntOn(key);
   stopHint();
   $("displayTz").value = S.settings.display_tz || "Asia/Tehran"; tzHint();
 }
 function tzHint() { $("tzHint").textContent = "اکنون: " + hmZ(new Date().toISOString()) + " · UTC " + hmUtc(new Date().toISOString()); }
 function rerenderTimes() { if (S.status) renderStatus(S.status); renderActive(); renderTermTrades(); renderTermJournal();
-  if (S.page === "journal") renderJournalPage(); if (S.page === "trades") loadTrades(); tzHint(); }
+  if (S.page === "journal") renderDay(); if (S.page === "backtest") btRerender(); tzHint(); }
 $("displayTz").addEventListener("change", async () => {
   S.settings = Object.assign({}, S.settings || {}, { display_tz: $("displayTz").value }); rerenderTimes();
   try { S.settings = await post("/api/settings", { display_tz: $("displayTz").value }); toast(`ساعت‌ها به وقت ${tzLabel()} نمایش داده می‌شوند.`, "ok"); }
+  catch (e) { toast(e.message, "err"); }
+});
+// notification switches (user 2026-12-18): saved at once, applied at the next alert (also mid-session)
+const NT_FIELDS = [["ntToast", "notify_toast_enabled"], ["ntBrowser", "notify_browser_enabled"], ["ntSound", "notify_sound_enabled"]];
+function ntOn(key) { return !S.settings || S.settings[key] !== false; }
+for (const [id, key] of NT_FIELDS) $(id).addEventListener("change", async () => {
+  try { S.settings = await post("/api/settings", { [key]: $(id).checked });
+    toast($(id).checked ? "اعلان فعال شد." : "اعلان خاموش شد.", "ok"); }
   catch (e) { toast(e.message, "err"); }
 });
 function settingsBody() { return { preset: $("preset").value || null, blocks_file: $("blocksFile").value || null,
@@ -833,7 +977,7 @@ function settingsBody() { return { preset: $("preset").value || null, blocks_fil
   ladder_ratio: $("ladRatio").value === "" ? null : Number($("ladRatio").value),
   pending_arm: $("pendArm").value === "" ? null : Number($("pendArm").value),
   pending_near_pct: $("pendNear").value === "" ? null : Number($("pendNear").value),
-  day_open_risk_enabled: $("dayOpenRisk").checked,
+  day_open_risk_enabled: $("dayOpenRisk").checked, no_hedge_enabled: $("noHedge").checked,
   ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])) }; }
 async function saveAll() {
   try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }
@@ -855,17 +999,14 @@ $("upload").addEventListener("change", async (ev) => {
         await loadBlocks(r.name); } catch (e) { toast("فایل پذیرفته نشد:\n" + e.message, "err"); }
   ev.target.value = "";
 });
-$("replayMode").addEventListener("change", () => { $("replayOpts").style.display = $("replayMode").checked ? "" : "none"; });
 async function startSession() {
   enableNotify(true);
-  const body = { preset: $("preset").value, blocks_file: $("blocksFile").value, mode: $("replayMode").checked ? "replay" : "live",
+  const body = { preset: $("preset").value, blocks_file: $("blocksFile").value, mode: "live",
                  initial_balance: Number($("balance").value) || null, max_open_risk_pct: $("riskPct").value === "" ? null : Number($("riskPct").value) };
   if (!body.blocks_file) { toast("اول در تنظیمات فایل بلوک را بارگذاری یا انتخاب کنید.", "err"); showPage("settings"); return; }
-  if (body.mode === "replay") { body.replay_date = $("replayDate").value; body.from = $("replayFrom").value || "00:00";
-    if (!body.replay_date) { toast("روز بازپخش را در تنظیمات انتخاب کنید.", "err"); showPage("settings"); return; } }
   try { S.settings = await post("/api/settings", settingsBody()); }  // the session reads its stop rules from the saved settings
   catch (e) { toast("تنظیمات ذخیره نشد:\n" + e.message, "err"); showPage("settings"); return; }
-  body.resume = body.mode === "live" ? "ask" : "fresh"; body.day_account = "ask";
+  body.resume = "ask"; body.day_account = "ask";
   const r = await post("/api/session/start", body);
   if (r.choice_needed) return askResume(body, r.choice_needed);
   if (r.day_account_choice) return askDayAccount(body, r.day_account_choice);
@@ -930,9 +1071,206 @@ async function enableNotify(quiet) { unlockSound();
 $("notifyBtn").addEventListener("click", () => enableNotify(false));
 document.addEventListener("click", unlockSound, { once: true });
 
+// ------------------------------------------------------------------ backtest menu (user 2026-12-18)
+// categorical palette (validated reference order, light surface); a preset keeps its slot = its place in the live list
+const SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
+const BT = { tab: "run", polling: null, lastJob: null };
+function livePresets() { return (S.status && S.status.live_presets) || []; }
+function presetColor(p) { const i = livePresets().indexOf(p); return SERIES[(i < 0 ? 7 : i) % SERIES.length]; }
+function sw(p) { return `<span class="swatch" style="background:${presetColor(p)}"></span>`; }
+function btBootDates(today) {
+  const y = shiftDay(today, -1); for (const id of ["btFrom", "btTo", "bcDay"]) $(id).value = y;
+  for (const id of ["bhTo", "baTo"]) $(id).value = today; for (const id of ["bhFrom", "baFrom"]) $(id).value = shiftDay(today, -30);
+}
+function presetChecks(box, name, checked) {
+  $(box).innerHTML = livePresets().map((p) => `<label><input type="checkbox" name="${name}" value="${esc(p)}" ${checked.includes(p) ? "checked" : ""}>${sw(p)} ${esc(presetName(p))}</label>`).join("");
+}
+function checkedOf(name) { return [...document.querySelectorAll(`input[name=${name}]:checked`)].map((x) => x.value); }
+function btEnter() {
+  if (!$("btPresets").innerHTML) { const cur = (S.settings && S.settings.preset) || livePresets()[0]; presetChecks("btPresets", "btp", cur ? [cur] : []);
+    presetChecks("bcPresets", "bcp", livePresets()); $("bhPreset").innerHTML = `<option value="">همه پریست‌ها</option>` + livePresets().map((p) => `<option value="${esc(p)}">${esc(presetName(p))}</option>`).join(""); }
+  btSettingsSummary(); btDayInfo(); btPoll();
+  if (BT.tab === "hist") loadHist(); if (BT.tab === "agg") loadAgg();
+}
+function btRerender() { btSettingsSummary(); btDayInfo(); if (BT.tab === "hist") loadHist(); if (BT.tab === "cmp" && BT.cmp) drawCompare(BT.cmp); }
+for (const b of document.querySelectorAll("#btTabs button[data-b]")) b.addEventListener("click", () => {
+  BT.tab = b.dataset.b; for (const x of document.querySelectorAll("#btTabs button[data-b]")) x.classList.toggle("active", x === b);
+  for (const p of document.querySelectorAll(".btpane")) p.style.display = p.id === "bt-" + BT.tab ? "" : "none";
+  if (BT.tab === "hist") loadHist(); if (BT.tab === "agg") loadAgg();
+});
+function btSettingsSummary() {
+  const s = S.settings || {}; const kv = (k, v) => `<div><span class="k">${k}</span>${v}</div>`; const stops = [];
+  if (s.stop_consec_enabled) stops.push(`${s.stop_consec_count} ضرر پشت‌سرهم`); if (s.stop_losses_enabled) stops.push(`${s.stop_losses_count} ضرر کل`);
+  if (s.stop_loss_pct_enabled) stops.push(`حد ضرر ${s.stop_loss_pct}٪`); if (s.stop_profit_pct_enabled) stops.push(`حد سود ${s.stop_profit_pct}٪`);
+  if (s.day_loss_pct_enabled) stops.push(`حد ضرر روزانه ${s.day_loss_pct}٪`);
+  $("btSettings").innerHTML = kv("موجودی", fmt(s.initial_balance, 0) + " $") + kv("ریسک هر سیگنال", (s.risk_pct ?? "-") + "٪") +
+    kv("سقف ریسک باز", (s.max_open_risk_pct ?? "-") + "٪") + kv("شرط توقف", stops.length ? esc(stops.join("، ")) : "<b>بدون شرط توقف (تا ساعت پایان)</b>") +
+    kv("منع هج", s.no_hedge_enabled ? "روشن" : "خاموش") + kv("منطقه زمانی", esc(tzLabel()));
+  $("btTz").textContent = "به وقت " + tzLabel();
+}
+async function btDayInfo() {
+  const day = $("btFrom").value; if (!day) return;
+  try { const i = await api(`/api/backtests/day-info?date=${day}`); BT.dayInfo = i;
+    $("btDayInfo").textContent = i.cached ? `روز ${day}: داده از ${i.first_local_hm} تا ${i.end_local_hm}${i.first_local && i.end_local && i.first_local.slice(0, 10) !== i.end_local.slice(0, 10) ? " روز بعد" : ""} (${tzLabel()})؛ فایل بلوک: ${i.blocks.join("، ") || "ندارد"}`
+      : `داده روز ${day} در کش نیست.`;
+    if ($("btFull").checked && i.cached) { $("btStart").value = i.first_local_hm; $("btEnd").value = i.end_local_hm; }
+    const single = $("btFrom").value === ($("btTo").value || $("btFrom").value);
+    $("btBlocksFile").innerHTML = i.blocks.map((b) => `<option>${esc(b)}</option>`).join("");
+    $("btBlocksPref").querySelector("option[value=file]").disabled = !single;
+  } catch (e) { $("btDayInfo").textContent = e.message; }
+}
+$("btFrom").addEventListener("change", () => { if (!$("btTo").value || $("btTo").value < $("btFrom").value) $("btTo").value = $("btFrom").value; btDayInfo(); });
+$("btTo").addEventListener("change", btDayInfo);
+$("btFull").addEventListener("change", () => { const on = $("btFull").checked; $("btStart").disabled = on; $("btEnd").disabled = on; if (on) btDayInfo(); });
+$("btBlocksPref").addEventListener("change", () => { $("btBlocksFile").style.display = $("btBlocksPref").value === "file" ? "" : "none"; });
+$("btRun").addEventListener("click", async () => {
+  const presets = checkedOf("btp"); if (!presets.length) { toast("حداقل یک استراتژی انتخاب کنید.", "err"); return; }
+  const body = { from_date: $("btFrom").value, to_date: $("btTo").value || $("btFrom").value, presets, blocks_pref: $("btBlocksPref").value };
+  if (body.blocks_pref === "file") body.blocks_file = $("btBlocksFile").value;
+  if (!$("btFull").checked) { body.start_local = $("btStart").value || null; body.end_local = $("btEnd").value || null; }
+  try { await post("/api/backtests", body); toast("بک‌تست شروع شد.", "ok"); btPoll(); } catch (e) { toast(e.message, "err"); }
+});
+$("btCancel").addEventListener("click", async () => { try { await post("/api/backtests/job/cancel"); } catch (e) { toast(e.message, "err"); } });
+async function btPoll() {
+  let r; try { r = await api("/api/backtests/job"); } catch (e) { return; }
+  const j = r.job; $("btRun").disabled = r.running; $("btCancel").disabled = !r.running;
+  if (!j) { $("btJobChip").textContent = ""; return; }
+  const part = j.bars ? j.bar / j.bars : 0; const pct = j.total ? 100 * (j.done + (r.running ? part : 0)) / j.total : 0;
+  $("btProg").style.width = pct.toFixed(1) + "%";
+  const STATE = { running: "در حال اجرا", done: "تمام شد", cancelled: "لغو شد", error: "خطا" };
+  $("btProgText").textContent = `${STATE[j.state] || j.state}: ${j.done} از ${j.total} اجرا` + (j.current ? ` — ${j.current.day} ${presetName(j.current.preset)}` : "") + (j.failed ? ` · ${j.failed} ناموفق` : "");
+  $("btJobChip").textContent = r.running ? `بک‌تست: ${j.done}/${j.total}` : "";
+  $("btErrors").innerHTML = j.errors.length ? `<div class="errs">${esc(j.errors.join("\n"))}</div>` : "";
+  if (r.running) { clearTimeout(BT.polling); BT.polling = setTimeout(btPoll, 1000); }
+  else if (BT.lastJob !== j.job_id + j.state) { BT.lastJob = j.job_id + j.state; btShowJob(j);
+    if (BT.afterJob) { const f = BT.afterJob; BT.afterJob = null; f(); } }
+}
+async function btShowJob(j) {
+  BT.lastJobObj = j;
+  if (!j.run_ids.length) { $("btLast").innerHTML = ""; return; }
+  try { const r = await api(`/api/backtests?from=${j.request.from_date}&to=${j.request.to_date}&legacy=false`);
+    const rows = r.runs.filter((x) => j.run_ids.includes(x.run_id));
+    $("btLast").innerHTML = `<h3 class="sec">نتیجه این اجرا</h3>` + histTable(rows); } catch (e) { /* ignore */ }
+}
+const BT_STATUS = { done: "انجام شد", failed: "ناموفق", cancelled: "لغوشده", running: "در حال اجرا" };
+function stopText(s) { return (s.stop_reasons || []).map((r) => CANCEL_FA[r] || r).join("، "); }
+function histTable(rows) {
+  if (!rows.length) return `<div class="empty">اجرایی در این بازه نیست.</div>`;
+  const head = `<tr><th>روز</th><th>استراتژی</th><th>بازه (${esc(tzLabel())})</th><th>سیگنال</th><th>معامله</th><th>درصد برد</th><th>سود/زیان</th><th>بیشترین افت</th><th>توقف</th><th>وضعیت</th><th>زمان اجرا</th><th></th></tr>`;
+  return `<table class="grid">${head}${rows.map((r) => { const s = r.summary || {};
+    return `<tr><td class="ltr num">${esc(r.day)}</td><td>${sw(r.preset)} ${esc(presetName(r.preset))}${r.legacy ? ` <span class="tag">قدیمی</span>` : ""}</td>
+      <td>${spanText(r.start_utc, r.end_utc)}</td><td class="ltr num">${s.signals ?? "-"}</td><td class="ltr num">${s.trades ?? "-"}</td>
+      <td class="ltr num">${s.win_rate != null ? fmt(s.win_rate, 1) + "%" : "-"}</td><td>${money(s.net_pnl)}</td><td class="ltr num">${s.max_dd != null ? fmt(s.max_dd) : "-"}</td>
+      <td>${esc(stopText(s)) || `<span class="faint">-</span>`}</td><td title="${esc(r.error_fa || "")}">${esc(BT_STATUS[r.status] || r.status)}${r.error_fa ? `<span class="note-i">${esc(r.error_fa)}</span>` : ""}</td>
+      <td>${r.created_utc ? `<span class="ltr num">${dhmZ(r.created_utc)}</span>` : "-"}</td>
+      <td>${r.status === "done" ? `<button class="sm ghost" data-bt="detail" data-run="${esc(r.run_id)}">جزئیات</button>` : ""}${r.legacy ? "" : `<button class="sm ghost" data-bt="del" data-run="${esc(r.run_id)}">حذف</button>`}</td></tr>`; }).join("")}</table>`;
+}
+async function loadHist() {
+  const p = $("bhPreset").value;
+  try { const r = await api(`/api/backtests?from=${$("bhFrom").value}&to=${$("bhTo").value}&legacy=${$("bhLegacy").checked}${p ? "&preset=" + encodeURIComponent(p) : ""}`);
+    $("bhTable").innerHTML = histTable(r.runs); } catch (e) { toast(e.message, "err"); }
+}
+$("bhLoad").addEventListener("click", loadHist); $("bhPreset").addEventListener("change", loadHist); $("bhLegacy").addEventListener("change", loadHist);
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-bt]"); if (!b) return; const id = b.dataset.run;
+  if (b.dataset.bt === "del") { openModal("حذف اجرای بک‌تست", `<p>این اجرا و همه فایل‌هایش حذف شود؟</p><p class="muted ltr">${esc(id)}</p>`, async () => {
+      await api(`/api/backtests/${encodeURIComponent(id)}`, { method: "DELETE" }); toast("حذف شد.", "ok"); loadHist(); btShowJob(BT.lastJobObj || { run_ids: [] }); }, { okText: "حذف" }); return; }
+  if (b.dataset.bt === "detail") { let d; try { d = await api(`/api/backtests/${encodeURIComponent(id)}`); } catch (e) { toast(e.message, "err"); return; }
+    const s = d.summary || {}; const m = d.meta || {}; const kv = (k, v) => `<div><span class="k">${k}</span>${v}</div>`;
+    const trades = (d.trades || []).map((t) => `<tr><td>${when(t.entry_utc)}</td><td><span class="ltr ${(t.side || "") === "buy" ? "pos" : "neg"}">${esc(t.side)}</span></td><td class="ltr num">${fmt(t.volume)}</td>
+      <td class="ltr num">${fmt(t.entry_price)}</td><td>${when(t.exit_utc)}</td><td class="ltr num">${fmt(t.exit_price)}</td><td>${esc(EXIT_FA[t.exit_reason] || t.exit_reason || "")}</td><td>${money(t.net_pnl)}</td><td class="ltr num">${t.r_multiple != null ? fmt(t.r_multiple) : "-"}</td></tr>`).join("");
+    const html = `<div class="dsec"><div class="kv">${kv("روز", esc(m.day))}${kv("استراتژی", sw(m.preset) + " " + esc(presetName(m.preset)))}${kv("بازه", spanText(m.start_utc, m.end_utc))}
+      ${kv("سود/زیان", money(s.net_pnl))}${kv("معامله", s.trades)}${kv("درصد برد", s.win_rate != null ? fmt(s.win_rate, 1) + "%" : "-")}${kv("PF", s.profit_factor != null ? fmt(s.profit_factor) : "-")}
+      ${kv("بیشترین افت", fmt(s.max_dd))}${kv("توقف", esc(stopText(s)) || "-")}${kv("فایل بلوک", `<span class="ltr">${esc(m.blocks_file || "-")}</span>`)}${kv("نسخه سیستم", esc(m.system_version))}</div></div>
+      <div class="chartbox" id="dChart"></div>
+      <div class="tablewrap" style="margin-top:10px"><table class="grid"><tr><th>ورود</th><th>نوع</th><th>حجم</th><th>قیمت ورود</th><th>خروج</th><th>قیمت خروج</th><th>دلیل خروج</th><th>سود/زیان</th><th>R</th></tr>${trades || `<tr><td colspan="9" class="empty">معامله‌ای نیست.</td></tr>`}</table></div>`;
+    openModal(`جزئیات بک‌تست — ${presetName(m.preset)} ${m.day}`, html, null, { wide: true, cancelText: "بستن" });
+    drawLines($("dChart"), [{ preset: m.preset, name: presetName(m.preset), equity: s.equity || [] }]); }
+});
+// --------------------------------------------- aggregate
+function aggTable(rows) {
+  if (!rows.length) return `<div class="empty">اجرایی برای این بازه نیست؛ از زبانه «اجرا» بک‌تست بگیرید.</div>`;
+  const cols = [["days", "روز", 0], ["trades", "معامله", 0], ["win_rate", "درصد برد", 1, "%"], ["net_pnl", "جمع سود/زیان", 2, "$", true], ["avg_day", "میانگین روزانه", 2, "$", true],
+    ["median_day", "میانه روزانه", 2, "$", true], ["positive_days_pct", "روزهای مثبت", 1, "%"], ["best_day", "بهترین روز", 2, "$", true], ["worst_day", "بدترین روز", 2, "$", true],
+    ["profit_factor", "PF", 2], ["max_dd_days", "بیشترین افت", 2, "$"], ["avg_r", "میانگین R", 2], ["stopped_days", "روز با توقف", 0]];
+  const higher = { win_rate: 1, net_pnl: 1, avg_day: 1, median_day: 1, positive_days_pct: 1, best_day: 1, worst_day: 1, profit_factor: 1, avg_r: 1, max_dd_days: -1 };
+  const best = {}; for (const [k] of cols) if (higher[k]) { const v = rows.map((r) => r[k]).filter((x) => x != null); if (v.length > 1) best[k] = higher[k] > 0 ? Math.max(...v) : Math.min(...v); }
+  const head = `<tr><th>استراتژی</th>${cols.map((c) => `<th>${c[1]}</th>`).join("")}</tr>`;
+  const body = rows.map((r) => `<tr><td>${sw(r.preset)} ${esc(presetName(r.preset))}${r.mixed_settings ? ` <span class="tag move" title="اجراهای این استراتژی با تنظیمات مختلف گرفته شده‌اند">تنظیمات مختلف</span>` : ""}${r.legacy_runs ? ` <span class="tag">${r.legacy_runs} قدیمی</span>` : ""}</td>` +
+    cols.map(([k, , d, unit, isMoney]) => `<td class="${best[k] != null && r[k] === best[k] ? "best" : ""}">${isMoney ? money(r[k]) : `<span class="ltr num">${r[k] != null ? fmt(r[k], d) + (unit === "%" ? "%" : "") : "-"}</span>`}</td>`).join("") + `</tr>`).join("");
+  return `<table class="grid">${head}${body}</table>`;
+}
+function aggQuery() { return `from=${$("baFrom").value}&to=${$("baTo").value}&dedupe=${$("baDedupe").value}&old=${$("baOld").checked}`; }
+async function loadAgg() { try { const r = await api(`/api/backtests/aggregate?${aggQuery()}`); $("baTable").innerHTML = aggTable(r.rows); } catch (e) { toast(e.message, "err"); } }
+$("baLoad").addEventListener("click", loadAgg); $("baDedupe").addEventListener("change", loadAgg); $("baOld").addEventListener("change", loadAgg);
+$("baCsv").addEventListener("click", () => { window.location.href = `/api/backtests/export.csv?${aggQuery()}`; });
+// --------------------------------------------- compare one day
+async function compareRuns() {
+  const day = $("bcDay").value; const want = checkedOf("bcp");
+  const r = await api(`/api/backtests?from=${day}&to=${day}&legacy=false`);
+  const latest = {}; for (const x of r.runs) if (x.status === "done" && want.includes(x.preset) && !latest[x.preset]) latest[x.preset] = x;  // newest first
+  return { day, want, latest };
+}
+async function loadCompare() {
+  let c; try { c = await compareRuns(); } catch (e) { toast(e.message, "err"); return; }
+  const ids = c.want.filter((p) => c.latest[p]).map((p) => c.latest[p].run_id); const missing = c.want.filter((p) => !c.latest[p]);
+  $("bcRunMissing").disabled = !missing.length;
+  if (!ids.length) { BT.cmp = null; $("bcChart").innerHTML = ""; $("bcTable").innerHTML = `<div class="empty"><b>برای این روز اجرایی نیست.</b>«اجرای موارد ناموجود» را بزنید.</div>`; return; }
+  try { BT.cmp = await api(`/api/backtests/compare?run_ids=${ids.map(encodeURIComponent).join(",")}`); } catch (e) { toast(e.message, "err"); return; }
+  BT.cmp.missing = missing; drawCompare(BT.cmp);
+}
+function drawCompare(cmp) {
+  drawLines($("bcChart"), cmp.items.map((i) => ({ preset: i.preset, name: presetName(i.preset), equity: i.summary.equity || [] })));
+  const rows = [["net_pnl", "سود/زیان", true, 1], ["signals", "سیگنال"], ["trades", "معامله"], ["wins", "برد"], ["losses", "باخت"], ["win_rate", "درصد برد", false, 1, "%"],
+    ["profit_factor", "PF", false, 1], ["max_dd", "بیشترین افت", false, -1], ["best_trade", "بهترین معامله", true], ["worst_trade", "بدترین معامله", true], ["peak_pnl", "اوج سود/زیان", true, 1]];
+  const head = `<tr><th></th>${cmp.items.map((i) => `<th>${sw(i.preset)} ${esc(presetName(i.preset))}</th>`).join("")}</tr>`;
+  const body = rows.map(([k, label, isMoney, dir, unit]) => { const vals = cmp.items.map((i) => i.summary[k]); const v = vals.filter((x) => x != null);
+    const best = dir && v.length > 1 ? (dir > 0 ? Math.max(...v) : Math.min(...v)) : null;
+    return `<tr><td class="muted">${label}</td>${vals.map((x) => `<td class="${best != null && x === best ? "best" : ""}">${isMoney ? money(x) : `<span class="ltr num">${x != null ? (Number.isInteger(x) ? x : fmt(x)) + (unit || "") : "-"}</span>`}</td>`).join("")}</tr>`; }).join("") +
+    `<tr><td class="muted">زمان اوج</td>${cmp.items.map((i) => `<td>${i.summary.peak_utc ? when(i.summary.peak_utc) : "-"}</td>`).join("")}</tr>` +
+    `<tr><td class="muted">توقف / پایان</td>${cmp.items.map((i) => `<td>${esc(stopText(i.summary)) || (i.summary.window_end_exits ? "پایان بازه" : "پایان روز")}</td>`).join("")}</tr>`;
+  $("bcTable").innerHTML = `<table class="grid">${head}${body}</table>` + (cmp.missing && cmp.missing.length ? `<p class="muted">بدون اجرا در این روز: ${esc(cmp.missing.map(presetName).join("، "))}</p>` : "");
+}
+$("bcLoad").addEventListener("click", loadCompare); $("bcDay").addEventListener("change", loadCompare);
+$("bcRunMissing").addEventListener("click", async () => {
+  let c; try { c = await compareRuns(); } catch (e) { toast(e.message, "err"); return; }
+  const missing = c.want.filter((p) => !c.latest[p]); if (!missing.length) return loadCompare();
+  try { await post("/api/backtests", { from_date: c.day, to_date: c.day, presets: missing, blocks_pref: $("btBlocksPref").value === "oi" ? "oi" : "channel" });
+    toast(`بک‌تست ${missing.length} استراتژی شروع شد؛ بعد از پایان، «نمایش» را بزنید.`, "ok"); btPoll(); BT.afterJob = loadCompare; } catch (e) { toast(e.message, "err"); }
+});
+// --------------------------------------------- line chart (cumulative P&L over local time), hover crosshair + tooltip
+function drawLines(box, series) {
+  const pts = series.map((s) => ({ ...s, p: (s.equity || []).map((e) => ({ t: new Date(e.t).getTime(), v: Number(e.pnl) })).filter((e) => !isNaN(e.t)) }));
+  const all = pts.flatMap((s) => s.p); if (!all.length) { box.innerHTML = `<div class="empty">معامله‌ای برای رسم نیست.</div>`; return; }
+  const W = Math.max(360, Math.round(box.clientWidth || 900)), H = 320, L = 56, R = 16, T = 14, B = 30;
+  let t0 = Math.min(...all.map((p) => p.t)), t1 = Math.max(...all.map((p) => p.t)); if (t1 === t0) t1 = t0 + 3600e3;
+  let v0 = Math.min(0, ...all.map((p) => p.v)), v1 = Math.max(0, ...all.map((p) => p.v)); if (v1 === v0) v1 = v0 + 1; const pad = (v1 - v0) * 0.08; v0 -= pad; v1 += pad;
+  const x = (t) => L + (t - t0) / (t1 - t0) * (W - L - R), y = (v) => T + (v1 - v) / (v1 - v0) * (H - T - B);
+  const step = niceStep((v1 - v0) / 5); const grid = [];
+  for (let g = Math.ceil(v0 / step) * step; g <= v1; g += step) grid.push(`<line x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}" stroke="${Math.abs(g) < 1e-9 ? "#9aa3b2" : "#eef1f6"}" stroke-width="1"/><text x="${L - 6}" y="${y(g) + 4}" text-anchor="end" font-size="11" fill="#6b7486" direction="ltr">${fmt(g, step < 1 ? 1 : 0)}</text>`);
+  const ticks = []; for (let i = 0; i <= 6; i++) { const t = t0 + (t1 - t0) * i / 6; ticks.push(`<text x="${x(t)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="#6b7486" direction="ltr">${hmZ(new Date(t).toISOString())}</text>`); }
+  // step line: the P&L changes only when a trade closes
+  const lines = pts.map((s) => { if (!s.p.length) return ""; let d = `M${x(s.p[0].t)},${y(s.p[0].v)}`; for (let i = 1; i < s.p.length; i++) d += ` H${x(s.p[i].t)} V${y(s.p[i].v)}`;
+    const last = s.p[s.p.length - 1]; return `<path d="${d}" fill="none" stroke="${presetColor(s.preset)}" stroke-width="2" stroke-linejoin="round"/>` +
+      s.p.slice(1).map((p) => `<circle cx="${x(p.t)}" cy="${y(p.v)}" r="4" fill="${presetColor(s.preset)}" stroke="#fff" stroke-width="2"/>`).join("") +
+      (pts.length <= 4 ? `<text x="${x(last.t) > W - 120 ? x(last.t) - 6 : x(last.t) + 6}" y="${y(last.v) - 6}" font-size="11.5" fill="#1b2230" direction="ltr" text-anchor="${x(last.t) > W - 120 ? "end" : "start"}">${esc(s.name)} ${fmt(last.v)}</text>` : ""); }).join("");
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="سود و زیان تجمعی در طول روز">${grid.join("")}${ticks.join("")}${lines}
+    <line class="xh" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="#9aa3b2" stroke-dasharray="3 3" style="display:none"/><rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/></svg>
+    <div class="tip"></div>` + (pts.length >= 2 ? `<div class="legend">${pts.map((s) => `<span>${sw(s.preset)} ${esc(s.name)}</span>`).join("")}</div>` : "");
+  const svg = box.querySelector("svg"), tip = box.querySelector(".tip"), xh = box.querySelector(".xh");
+  svg.addEventListener("mousemove", (ev) => { const r = svg.getBoundingClientRect(); const px = (ev.clientX - r.left) / r.width * W; if (px < L || px > W - R) { tip.style.display = "none"; xh.style.display = "none"; return; }
+    const t = t0 + (px - L) / (W - L - R) * (t1 - t0);
+    const rows = pts.map((s) => { let v = null; for (const p of s.p) if (p.t <= t) v = p.v; return `<div>${sw(s.preset)} ${esc(s.name)}: <b class="ltr">${v == null ? "-" : fmt(v)}</b></div>`; }).join("");
+    tip.innerHTML = `<div class="muted ltr">${hmZ(new Date(t).toISOString())}</div>${rows}`; tip.style.display = "block";
+    const left = ev.clientX - r.left; tip.style.left = Math.min(left + 12, r.width - tip.offsetWidth - 4) + "px"; tip.style.top = "8px";
+    xh.setAttribute("x1", px); xh.setAttribute("x2", px); xh.style.display = ""; });
+  svg.addEventListener("mouseleave", () => { tip.style.display = "none"; xh.style.display = "none"; });
+}
+function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw || 1))); const n = raw / p; return (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * p; }
+
 // ------------------------------------------------------------------ boot
 (async function boot() {
-  const today = todayUtc(); $("trDate").value = today; $("replayDate").value = today; $("sumTo").value = today;
+  const today = todayUtc(); $("jDate").value = today; $("sumTo").value = today; btBootDates(today);
   const d = new Date(); d.setUTCDate(d.getUTCDate() - 30); $("sumFrom").value = d.toISOString().slice(0, 10);
   if ("Notification" in window && Notification.permission === "granted") { S.notify = true; $("notifyBtn").textContent = "اعلان مرورگر فعال است"; }
   await loadSettings(); await pollStatus(); await loadBlocks(); await loadRows(); pollEvents();

@@ -33,7 +33,8 @@ import sys
 import threading
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -124,19 +125,42 @@ class UiNotifier:
     log: EventLog
     inner: Notifier | None
     session_id: str = ""
+    # notification settings of the settings page (user 2026-12-18), read at EVERY alert so a change applies at once:
+    # notify_toast_enabled (Windows toast) / notify_sound_enabled (beep); the page row is always written
+    prefs: Callable[[], Mapping[str, Any]] | None = None
+
+    def _target(self) -> Notifier | None:
+        target = self.inner
+        if target is None or self.prefs is None:
+            return target
+        try:
+            p = self.prefs()
+        except Exception:  # noqa: BLE001 - unreadable settings: notify as before
+            if is_dev_mode():
+                logger.debug("signals ui: notification settings unreadable", exc_info=True)
+            return target
+        if not p.get("notify_toast_enabled", True) and isinstance(target, ToastNotifier):
+            target = target.console  # console line (+ beep) only
+        if not p.get("notify_sound_enabled", True):
+            if isinstance(target, ToastNotifier):
+                target = replace(target, console=replace(target.console, beep=None))
+            elif isinstance(target, ConsoleNotifier):
+                target = replace(target, beep=None)
+        return target
 
     def notify(self, title: str, body: str, *, kind: str, en: str | None = None,
                toast: tuple[str, str] | None = None) -> None:
         self.log.add(kind, title, body, session_id=self.session_id)  # the page keeps the full text
-        if self.inner is None:
+        target = self._target()
+        if target is None:
             return
         extra: dict[str, Any] = {}
-        if en is not None and accepts_en(self.inner):
+        if en is not None and accepts_en(target):
             extra["en"] = en
-        if toast is not None and accepts_toast(self.inner):
+        if toast is not None and accepts_toast(target):
             extra["toast"] = toast
         try:
-            self.inner.notify(title, body, kind=kind, **extra)
+            target.notify(title, body, kind=kind, **extra)
         except Exception:
             logger.warning("signals ui: notifier failed for %s", kind)
             if is_dev_mode():
@@ -269,7 +293,8 @@ class SessionManager:
                     frames = load_replay_frames(OhlcvCache(self.data_dir), self.system, sym, replay_day)
                 except SystemRunError as exc:
                     raise StartRefused(exc.messages_fa) from None
-            notifier = UiNotifier(self.log, self._notifier_factory())
+            notifier = UiNotifier(self.log, self._notifier_factory(),
+                                  prefs=lambda: store.read_ui_settings(self.data_dir, self.system.name))
             now = pd.Timestamp.now(tz="UTC")
             journal_day = replay_day or now.date()
             pct = float(day_loss_pct) if day_loss_pct and float(day_loss_pct) > 0 else 0.0

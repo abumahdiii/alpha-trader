@@ -75,13 +75,15 @@ from ..data.schema import Timeframe, iso_z
 from ..data.symbols import SymbolSpec
 from ..logging_setup import get_logger, is_dev_mode
 from ..strategy.params import params_hash
-from .account import CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_RISK_BUDGET, STOP_DAY_LOSS
+from .account import CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_NO_HEDGE, CANCEL_RISK_BUDGET, STOP_DAY_LOSS
 from .base import LoadedInput, RunSpec, TradingSystem
 from .execution import SystemSession
 from .orders import (
     CANCEL_BY_SYSTEM,
     CANCEL_END_OF_DATA,
+    CANCEL_WINDOW_END,
     EXIT_END_OF_DATA,
+    EXIT_WINDOW_END,
     EXIT_INVALIDATED,
     EXIT_MANUAL,
     EXIT_SL,
@@ -110,11 +112,14 @@ CANCEL_REASONS_FA = {
     CANCEL_ACCOUNT_GUARD: "محافظ روزانه حساب",
     CANCEL_RISK_BUDGET: "سقف ریسک پوزیشن‌های باز",
     CANCEL_DAY_RISK: "ضرر احتمالی روز به حد توقف روزانه می‌رسید",
+    CANCEL_NO_HEDGE: "منع هج: پوزیشن باز در جهت مخالف",
     CANCEL_END_OF_DATA: "پایان روز",
+    CANCEL_WINDOW_END: "پایان بازه",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
     "moved_away": "قیمت از بلوک دور شد",
 }
 EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)",
+                   EXIT_WINDOW_END: "پایان بازه",
                    EXIT_INVALIDATED: "سناریو باطل شد", EXIT_TRAIL: "حد ضرر جابه‌جاشده"}
 # Params the user may change for a live session (settings page); everything else is the preset.
 LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
@@ -126,7 +131,9 @@ LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
                     "daily_loss_limit", "max_consecutive_losses", "max_daily_losses",
                     "daily_loss_stop_pct", "daily_profit_stop_pct",
                     # worst-case daily check with the open risk (user 2026-12-15)
-                    "daily_stop_open_risk")
+                    "daily_stop_open_risk",
+                    # account rule "no hedging" (user 2026-12-18)
+                    "no_hedge")
 
 
 class LiveRefused(ValueError):
@@ -480,7 +487,8 @@ class LiveSystemRunner:
                  symbol_spec: SymbolSpec | None = None, replay: bool = False, start_mode: str = "day",
                  overrides: Mapping[str, Any] | None = None, run_from: pd.Timestamp | None = None,
                  continues: Sequence[str] = (), day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
-                 day_start_balance: float | None = None, day_group: str | None = None) -> None:
+                 day_start_balance: float | None = None, day_group: str | None = None,
+                 end_at: pd.Timestamp | None = None) -> None:
         if start_mode not in ("day", "now", "continue"):
             raise ValueError(f"unknown start_mode {start_mode!r}")
         if (start_mode == "continue") != (run_from is not None):
@@ -502,6 +510,10 @@ class LiveSystemRunner:
         self.inputs = dict(inputs)
         self.day = day
         self.day_start, self.day_end = day_bounds(day)
+        # backtest window end (user 2026-12-18): nothing after it is read; open positions close there (WINDOW_END)
+        self.window_end = self.day_end if end_at is None else min(self.day_end, floor_to(_ts(end_at), Timeframe.M1))
+        if self.window_end <= self.day_start:
+            raise LiveRefused(["ساعت پایان باید داخل همان روز معاملاتی باشد."])
         self.started_at = _ts(started_at)
         self.replay = replay
         self.phase_live = "replay" if replay else "live"
@@ -533,7 +545,9 @@ class LiveSystemRunner:
             run_start = self.day_start
         else:
             run_start = max(self.day_start, floor_to(self.started_at, system.decision_timeframe))
-        self.run = RunSpec(symbol=symbol, start=run_start, end=self.day_end, variant=preset, costs=self.costs)
+        if self.window_end <= run_start:
+            raise LiveRefused(["ساعت پایان باید بعد از ساعت شروع باشد."])
+        self.run = RunSpec(symbol=symbol, start=run_start, end=self.window_end, variant=preset, costs=self.costs)
         # shared daily account loss limit (user 2026-12-15; 0 = off): the loss of this UTC day's earlier sessions
         # (carry) counts against one limit for the whole day; runtime only, so params_hash is unchanged
         self.day_carry_pnl = float(day_carry_pnl)
@@ -550,6 +564,7 @@ class LiveSystemRunner:
         self._placed_idx = 0
         self._event_idx = 0
         self._stops_seen: set[str] = set()
+        self._stop_why: dict[str, str] = {}  # UTC day -> Persian stop reason (backtest summaries)
         self._announced: set[str] = set()
         self._closed_net = 0.0  # running net of the exits drained so far (for "جمع امروز")
         self._prefix = "[بازپخش] " if replay else ""
@@ -567,6 +582,11 @@ class LiveSystemRunner:
     def daily_stops(self) -> list[str]:
         """UTC days on which a daily stop was detected (empty = trading allowed)."""
         return sorted(self._stops_seen)
+
+    @property
+    def daily_stop_reasons_fa(self) -> list[str]:
+        """The Persian reason of each detected stop, in day order (shown in the backtest results)."""
+        return [self._stop_why.get(d, d) for d in sorted(self._stops_seen)]
 
     def session_info(self) -> dict[str, Any]:
         return {"system": self.system.name, "system_version": self.system.version, "preset": self.preset,
@@ -629,13 +649,13 @@ class LiveSystemRunner:
             raise RuntimeError("warm_up first")
         if self.finished:
             return []
-        until = min(snapshot.until, self.day_end)
+        until = min(snapshot.until, self.window_end)
         processed = self.session.sync(snapshot.frames, until)
         if self.until is None or until > self.until:
             self.until = until
         minutes = 0
         if snapshot.fill_until is not None:
-            minutes = self.session.advance(snapshot.frames, min(snapshot.fill_until, self.day_end))
+            minutes = self.session.advance(snapshot.frames, min(snapshot.fill_until, self.window_end))
         self._remember_market(snapshot)
         new = self._drain(self.phase_live, snapshot)
         if is_dev_mode():
@@ -694,10 +714,14 @@ class LiveSystemRunner:
         """Day over: process the rest, close virtually (END_OF_DATA, as the backtest) and print the summary."""
         if self.finished:
             return []
-        self.session.sync(frames, self.day_end)
-        self.session.finish(frames, self.day_end)
+        end = self.window_end
+        self.session.sync(frames, end)
+        if end < self.day_end:  # backtest window ended early: limits withdrawn, positions closed at the last price
+            self.session.finish(frames, end, exit_reason=EXIT_WINDOW_END, cancel_reason=CANCEL_WINDOW_END)
+        else:
+            self.session.finish(frames, end)
         self.finished = True
-        snapshot = Snapshot(frames=dict(frames), until=self.day_end, source=self.phase_live)
+        snapshot = Snapshot(frames=dict(frames), until=end, source=self.phase_live)
         out = self._drain(self.phase_live, snapshot)
         out.append(self.summary(final=True))
         return out
@@ -978,6 +1002,7 @@ class LiveSystemRunner:
                 continue
             self._stops_seen.add(day)
             why = self._stop_reason_fa(reason)
+            self._stop_why[day] = why
             if reason == STOP_DAY_LOSS:
                 # the shared daily account limit belongs to the whole UTC day: new sessions today are refused too
                 body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز (روز UTC، ساعت ۰۳:۳۰ تهران) "
@@ -1050,12 +1075,20 @@ def _hm(value: Any) -> str:
 # -------------------------------------------------------------------------------------------- drivers
 
 def run_replay(runner: LiveSystemRunner, feed: ReplayFeed, *, speed: float = 0.0,
-               sleep: Callable[[float], None] = time.sleep) -> list[Alert]:
-    """Warm up to ``runner.started_at``, then step through every later decision close, then end the day."""
+               sleep: Callable[[float], None] = time.sleep,
+               should_stop: Callable[[], bool] | None = None,
+               progress: Callable[[int, int], None] | None = None) -> list[Alert]:
+    """Warm up to ``runner.started_at``, then step through every later decision close, then end the day (or the
+    backtest window). ``should_stop`` (checked between bars) abandons the run WITHOUT ending it (cancelled);
+    ``progress(done, total)`` reports the decision bars."""
     out = runner.warm_up(feed.snapshot(floor_to(runner.started_at, runner.system.decision_timeframe)))
-    for close in feed.closes():
-        if close <= (runner.until or runner.day_start):
-            continue
+    # only the closes after the warm-up and within the window (user 2026-12-18): later bars are never read
+    closes = [c for c in feed.closes() if (runner.until or runner.day_start) < c <= runner.window_end]
+    for done, close in enumerate(closes, start=1):
+        if should_stop is not None and should_stop():
+            return out
+        if progress is not None:
+            progress(done, len(closes))
         out.extend(runner.step(feed.snapshot(close)))
         if speed > 0:
             sleep(speed)
