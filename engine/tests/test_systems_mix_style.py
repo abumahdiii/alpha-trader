@@ -45,3 +45,14 @@ def test_every_signal_gets_a_quick_twin_with_the_same_entry_and_sl() -> None:
 def test_too_small_volume_is_not_split() -> None:
     mix = _run(split_enabled=True, initial_balance=100.0)  # 0.01-lot orders: both parts would be < 0.01
     assert all(t.meta.get("split") is None for t in mix.trades)
+
+
+def test_v12_options_are_off_by_default_and_change_the_quick_part() -> None:
+    d = SCHEMA.defaults()
+    assert d["split_quick_trail"] is False and d["split_free_block"] is False
+    assert not SYSTEM.variants[LIVE_PRESET_MIX].get("split_quick_trail")
+    trailed = _run(split_enabled=True, split_quick_trail=True)
+    quick = [t for t in trailed.trades if t.meta.get("split") == "quick"]
+    assert quick and all(t.exit_reason in ("TP", "TRAIL", "SL", "INVALIDATED", "END_OF_DATA") for t in quick)
+    free = _run(split_enabled=True, split_free_block=True)
+    assert len({t.entry_time for t in free.trades}) >= len({t.entry_time for t in _run(split_enabled=True).trades})

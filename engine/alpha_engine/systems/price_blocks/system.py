@@ -273,6 +273,12 @@ SCHEMA = ParamSchema([
               label_fa="سبک ترکیبی: سهم حجم بخش سریع"),
     ParamSpec(name="split_quick_rr", type="float", default=1.0, min=0.1, max=10.0,
               label_fa="سبک ترکیبی: حد سود بخش سریع (R)"),
+    # v12 (2026-12-18, W50 analysis): the quick part follows the same R-step SL; the block is free for a new signal
+    # while only quick parts are open
+    ParamSpec(name="split_quick_trail", type="bool", default=False,
+              label_fa="سبک ترکیبی: بخش سریع هم حد ضرر پله‌ای دارد"),
+    ParamSpec(name="split_free_block", type="bool", default=False,
+              label_fa="سبک ترکیبی: بلوک با باز بودن فقط بخش سریع آزاد است"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
@@ -429,7 +435,7 @@ PRESET_HINTS_FA: dict[str, str] = {
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 11
+    version: ClassVar[int] = 12
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -710,7 +716,8 @@ class PriceBlocksSystem(TradingSystem):
                 bs.broken_dir = direction
                 bs.s2_placed = False
                 self._register_breakout(state, now, b, direction)
-                held = ([bs.open_position] if bs.open_position is not None else []) + list(bs.ladder_positions)
+                held = (([bs.open_position] if bs.open_position is not None else []) + list(bs.ladder_positions)
+                        + list(bs.quick_positions))
                 for pos in (x for x in ctx.positions
                             if p.get("invalidation_exit") and not step2 and x.position_id in held):
                     if (pos.side == "buy") != (direction == "up"):
@@ -1159,7 +1166,10 @@ class PriceBlocksSystem(TradingSystem):
                     bs.broken_dir, bs.s2_placed = None, False  # back to normal with the new side
             elif event.order_id in bs.ladder_orders:
                 bs.ladder_orders.remove(event.order_id)
-                bs.ladder_positions.append(event.position_id)
+                if event.order_id in state.quick_ids and state.params.get("split_free_block"):
+                    bs.quick_positions.append(event.position_id)  # does not keep the block busy
+                else:
+                    bs.ladder_positions.append(event.position_id)
             else:  # a fill the block does not know (should not happen): track it like the old single-leg code
                 bs.open_position, bs.open_tag = event.position_id, event.tag
             return []
@@ -1184,6 +1194,13 @@ class PriceBlocksSystem(TradingSystem):
             return out
         if isinstance(event, Exited):
             out = []
+            if event.position_id in bs.quick_positions:
+                bs.quick_positions.remove(event.position_id)
+                if bs.busy:  # the rest of its signal is still open: one result per signal
+                    bs.group_net += event.net_pnl
+                    return []
+                # its signal is finished (the block may already carry a new one): a result of its own
+                return self._daily_loss(state, event.time.date(), event.net_pnl, event.time)
             if bs.open_position == event.position_id:
                 bs.open_position, bs.open_tag = None, None
                 # the first leg is out: unfilled extra legs of the signal are withdrawn -- except step2 after a plain
@@ -1326,9 +1343,13 @@ def _split_orders(state: PriceBlocksState, actions: list[Action]) -> list[Action
             state.skip("split_min_volume")
             out.append(a)
             continue
+        trail = None
+        if p.get("split_quick_trail") and a.trail is not None:
+            trail = dataclasses.replace(a.trail, tp_extend=False)  # same SL steps, the 1.5R TP stays fixed
         twin = dataclasses.replace(a, order_id=state.next_order_id(a.tag, a.ref), volume=quick, tp=None,
-                                   tp_distance=None, tp_r_multiple=rr, trail=None, trail_group=None,
+                                   tp_distance=None, tp_r_multiple=rr, trail=trail, trail_group=None,
                                    meta={**dict(a.meta), "split": "quick"})
+        state.quick_ids.add(twin.order_id)
         main = dataclasses.replace(a, volume=rest, meta={**dict(a.meta), "split": "trail"})
         state.by_id[a.ref].ladder_orders.append(twin.order_id)
         out.extend((main, twin))
