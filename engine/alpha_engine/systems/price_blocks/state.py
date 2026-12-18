@@ -30,6 +30,8 @@ class BlockState:
     # v5 entry ladder: extra legs of the current signal (the first leg is pending_order/open_position)
     ladder_orders: list[str] = field(default_factory=list)  # working extra-leg orders
     ladder_positions: list[int] = field(default_factory=list)  # open extra-leg positions
+    # v12 mixed style with split_free_block: open quick parts that no longer keep the block busy
+    quick_positions: list[int] = field(default_factory=list)
     signal_id: str | None = None  # current signal group (all legs)
     final_sl: float | None = None  # step2: SL of the deepest leg (a decision close beyond it ends the signal)
     final_side: str | None = None  # step2: the signal's side (buy/sell)
@@ -61,6 +63,7 @@ class PriceBlocksState:
     day_consecutive_losses: int = 0
     halted_days: list[dt.date] = field(default_factory=list)
     day_signals: dict[dt.date, int] = field(default_factory=dict)  # v10 max_signals_per_day
+    quick_ids: set[str] = field(default_factory=set)  # v11/v12 order ids of the quick parts (mixed style)
     skipped: dict[str, int] = field(default_factory=dict)  # reason -> count (orders not placed by a rule)
     contract_size: float = 100.0
     digits: int = 2

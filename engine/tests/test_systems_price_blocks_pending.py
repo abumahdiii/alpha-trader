@@ -54,7 +54,7 @@ def test_preset_params_and_live() -> None:
         "pending", 3.0, 2.0, 0.4)
     assert (p["sizing"], p["trail"], p["use_tp"], p["sl_buffer"], p["s2_enabled"], p["invalidation_exit"]) == (
         "risk", True, False, 2.5, False, True)
-    assert NC in SYSTEM.live_presets and SYSTEM.version == 10
+    assert NC in SYSTEM.live_presets and SYSTEM.version == 12
     assert {"pending_arm", "pending_near_share"} <= set(LIVE_OVERRIDABLE)
     assert SYSTEM.resolve_params("NC-a4")[0]["pending_arm"] == 4.0
     assert SYSTEM.resolve_params("NC-s50")[0]["pending_near_share"] == 0.5
