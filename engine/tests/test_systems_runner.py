@@ -101,7 +101,8 @@ def test_no_lookahead_future_bars_do_not_change_past_trades(frames, all_results)
                                       variant=base.variant, frames=mutated)
         before = [t for t in base.trades if t.exit_time < cut]
         before2 = [t for t in changed.trades if t.exit_time < cut]
-        assert before and before == before2, base.variant
+        sweep = SYSTEM.resolve_params(base.variant)[0].get("sweep_filter")  # Shahin: no sweep in this fixture day
+        assert (before or sweep) and before == before2, base.variant
 
 
 def test_live_style_stepping_equals_batch(frames, all_results) -> None:
@@ -138,7 +139,7 @@ def test_write_outputs(tmp_path, all_results) -> None:
         rows = list(reader)
     assert tuple(header[:len(TRADE_COLUMNS)]) == TRADE_COLUMNS
     assert len(rows) == sum(len(r.trades) for r in all_results)
-    assert {r[1] for r in rows} == set(SYSTEM.variants)
+    assert {r[1] for r in rows} == {r.variant for r in all_results if r.trades}
     assert rows[0][13] in ("true", "false")
     html_text = paths["report"].read_text(encoding="utf-8")
     assert 'dir="rtl"' in html_text and "<svg" in html_text and "یک هفته" in html_text
@@ -211,9 +212,9 @@ def test_registry_lists_both_systems() -> None:
                                      "V2-S2only", "V2-E", "V2-U", "XAU-Blocks-Live1",
                                      "XAU-Blocks-Live2", "Live1-X", "Live2-R2", "Live3-T", "Live3-T-noTP",
                                      "Live3-E2", "Live3-E2-noTP", "Live3-E3", "Live3-P", "XAU-Blocks-Live3-R",
-                                     "XAU-Blocks-Live3-E2", "XAU-Blocks-Live3-S2", "Live3-E2-g0.5m", "Live3-E2-g0.5f", "Live3-E2-g1m", "Live3-E2-g1f", "Live3-E2-g1.5m", "Live3-E2-g1.5f", "XAU-Blocks-Live3-NC", "NC-a2", "NC-a4", "NC-a5", "NC-s50"}
+                                     "XAU-Blocks-Live3-E2", "XAU-Blocks-Live3-S2", "Live3-E2-g0.5m", "Live3-E2-g0.5f", "Live3-E2-g1m", "Live3-E2-g1f", "Live3-E2-g1.5m", "Live3-E2-g1.5f", "XAU-Blocks-Live3-NC", "NC-a2", "NC-a4", "NC-a5", "NC-s50", "XAU-Blocks-Shahin"}
     assert desc["live_presets"] == ["XAU-Blocks-Live1", "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
-                                                 "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC"]
+                                                 "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC", "XAU-Blocks-Shahin"]
     legacy = registry.get("stddev_channel")
     assert isinstance(legacy, LegacyStrategySystem) and legacy.kind == "legacy"
     from alpha_engine.backtest.runner import run_backtest

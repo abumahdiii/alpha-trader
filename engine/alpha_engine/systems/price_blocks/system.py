@@ -114,7 +114,9 @@ CANCEL_DAILY_LOSS = "daily_loss_limit"
 CANCEL_FIRST_LEG = "first_leg_done"  # extra ladder legs withdrawn: the signal's first leg closed / never filled
 
 # Session filter (v3): window of the decision-bar CLOSE time of day (UTC, minutes, half-open [lo, hi)).
-SESSION_FILTERS = ("all", "asia", "no_ny")
+SESSION_FILTERS = ("all", "asia", "no_ny", "london_ny")
+# london_ny (Shahin v0.1, 2026-12-18): new orders only in 07:00-10:00 and 13:00-16:30 UTC (10:30-13:30 / 16:30-20:00 Tehran)
+SESSION_LONDON_NY = ((7 * 60, 10 * 60), (13 * 60, 16 * 60 + 30))
 SESSION_ASIA = (0, 7 * 60)  # new orders ONLY when the close is in 00:00 <= t < 07:00
 SESSION_NY = (12 * 60, 21 * 60)  # no_ny: NO new orders when the close is in 12:00 <= t < 21:00
 SKIP_SESSION = "session_filter"
@@ -147,6 +149,8 @@ def session_allows(session_filter: str, close_time: pd.Timestamp) -> bool:
         return SESSION_ASIA[0] <= minute < SESSION_ASIA[1]
     if session_filter == "no_ny":
         return not (SESSION_NY[0] <= minute < SESSION_NY[1])
+    if session_filter == "london_ny":
+        return any(a <= minute < b for a, b in SESSION_LONDON_NY)
     raise ValueError(f"unknown session_filter {session_filter!r}")
 
 
@@ -247,6 +251,19 @@ SCHEMA = ParamSchema([
                              "هر دو Limit برداشته می‌شوند"),
     ParamSpec(name="pending_near_share", type="float", default=0.4, min=0.05, max=0.95,
               label_fa="سهم ریسک Limit لبه نزدیک", description_fa="بقیه ریسک سیگنال برای Limit لبه دور است"),
+    # --- v10 (Shahin v0.1, 2026-12-18): entry filters, all off by default; decided on CLOSED M15 bars only
+    ParamSpec(name="regime_filter", type="bool", default=False, label_fa="فیلتر رژیم",
+              description_fa="سیگنال جدید داده نمی‌شود وقتی ATR دوساعته کمتر از حد و دامنه ۴ ساعته بیشتر از حد است "
+                             "(آرام شدن بعد از حرکت بزرگ)"),
+    ParamSpec(name="regime_atr_min", type="float", default=9.2, min=0.0, max=1000.0,
+              label_fa="فیلتر رژیم: حداقل ATR دوساعته (دلار)"),
+    ParamSpec(name="regime_range_max", type="float", default=45.0, min=0.0, max=10000.0,
+              label_fa="فیلتر رژیم: حداکثر دامنه ۴ ساعته (دلار)"),
+    ParamSpec(name="sweep_filter", type="bool", default=False, label_fa="فیلتر جارو",
+              description_fa="خرید فقط بعد از شکستن کف رنج آسیا (۰۰:۰۰ تا ۰۷:۰۰ UTC) و برگشت close بالای آن در همان روز؛ "
+                             "فروش برعکس با سقف آسیا"),
+    ParamSpec(name="max_signals_per_day", type="int", default=0, min=0, max=100,
+              label_fa="حداکثر سیگنال در روز (۰ = بدون سقف)"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
@@ -259,8 +276,10 @@ LIVE_PRESET_3E2 = "XAU-Blocks-Live3-E2"
 LIVE_PRESET_3S = "XAU-Blocks-Live3-S2"
 # Live 3 no-confirmation (user 2026-12-11): two limits (near edge 40 % + far edge 60 %), placed within $3 of the edge
 LIVE_PRESET_3NC = "XAU-Blocks-Live3-NC"
+# Shahin v0.1 (2026-12-18, .claude/wiki/knowledge/shahin-strategy.md): E2 + Asian-range sweep filter + 2 signals/day
+LIVE_PRESET_SHAHIN = "XAU-Blocks-Shahin"
 LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S,
-                                 LIVE_PRESET_3NC)
+                                 LIVE_PRESET_3NC, LIVE_PRESET_SHAHIN)
 
 # v9 (user 2026-12-18): the LIVE presets carry NO stop rule / daily guard -- a session (live or backtest) stops only
 # by the settings page's rules (``signals_ui.store.session_stop_params``); none ticked = no stop at all. The guard
@@ -324,6 +343,8 @@ VARIANTS: dict[str, dict[str, Any]] = {
        for a in (2.0, 4.0, 5.0)},
     "NC-s50": {**_LIVE3G, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False,
                "pending_near_share": 0.5},
+    LIVE_PRESET_SHAHIN: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
+                         "sweep_filter": True, "max_signals_per_day": 2},
 }
 
 VARIANT_TITLES_FA = {
@@ -361,6 +382,7 @@ VARIANT_TITLES_FA = {
                      "— لایو ۳ بدون تایید",
     **{f"NC-a{a:g}": f"بدون تایید، فاصله گذاشتن {a:g}$" for a in (2.0, 4.0, 5.0)},
     "NC-s50": "بدون تایید، سهم ۵۰/۵۰",
+    LIVE_PRESET_SHAHIN: "شاهین ۰.۱: دوپله‌ای حرفه‌ای + فقط بعد از جاروی رنج آسیا و برگشت + حداکثر ۲ سیگنال در روز",
 }
 
 # Short Persian names of the live presets for the signals page (user 2026-12-11: nickname style); the technical id
@@ -372,6 +394,7 @@ PRESET_NAMES_FA: dict[str, str] = {
     LIVE_PRESET_3E2: "حرفه‌ای",
     LIVE_PRESET_3S: "آزمایشی",
     LIVE_PRESET_3NC: "کمین",
+    LIVE_PRESET_SHAHIN: "شاهین",
 }
 PRESET_HINTS_FA: dict[str, str] = {
     LIVE_PRESET_1: "ورود Market بعد از کندل تایید، حجم ثابت ۰٫۰۱ لات، حد سود ۱٫۵R. کم‌ریسک‌ترین؛ برای شروع و آشنایی.",
@@ -382,12 +405,14 @@ PRESET_HINTS_FA: dict[str, str] = {
     LIVE_PRESET_3S: "دوپله‌ای با فاصله ثابت و حجم ۱:۲. در بک‌تست ضعیف بود؛ فقط برای آزمون.",
     LIVE_PRESET_3NC: "دو Limit از قبل روی لبه نزدیک و لبه دور، بدون تایید؛ حد ضرر متحرک. تاخیر ورود روی آن اثری ندارد؛ "
                      "وقتی ورود Market شما کند است.",
+    LIVE_PRESET_SHAHIN: "مثل حرفه‌ای، ولی خرید فقط بعد از شکستن کف رنج آسیا (۰۳:۳۰ تا ۱۰:۳۰ تهران) و برگشت بالای آن، "
+                        "فروش برعکس؛ حداکثر ۲ سیگنال در روز. قبل از ۱۰:۳۰ تهران سیگنال نمی‌دهد. هر هفته به‌روز می‌شود.",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 9
+    version: ClassVar[int] = 10
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -698,6 +723,11 @@ class PriceBlocksSystem(TradingSystem):
 
         halted = p["daily_loss_limit"] and bar_open.date() in state.halted_days
         in_session = session_allows(str(p.get("session_filter", "all")), now)
+        regime_ok, sweep = _shahin_context(p, ctx)
+        day_key = now.floor("D").date()
+        cap = int(p.get("max_signals_per_day", 0) or 0)
+        used = state.day_signals.get(day_key, 0)
+        n_before = len(actions)
         confirm = p["entry_mode"] == "confirm"
         pending = p["entry_mode"] == "pending"
         confirm_distance = float(p["confirm_distance"])
@@ -733,6 +763,9 @@ class PriceBlocksSystem(TradingSystem):
                     continue
                 if bs.s2_placed:
                     continue
+                if not regime_ok or (cap > 0 and used + _new_signals(actions[n_before:]) >= cap) or not sweep.get(bs.broken_dir == "up", True):
+                    state.skip("shahin_filter")
+                    continue
                 if confirm:
                     up = bs.broken_dir == "up"
                     if b.block_id in broke_now or not _confirmed(b, up, ctx.bar, confirm_distance):
@@ -767,6 +800,9 @@ class PriceBlocksSystem(TradingSystem):
                 if trend is not None and _against(bs, trend):
                     state.skip("trend_filter")
                     continue
+                if not regime_ok or (cap > 0 and used + _new_signals(actions[n_before:]) >= cap) or not sweep.get(direction == "up", True):
+                    state.skip("shahin_filter")
+                    continue
                 if confirm:
                     if not _confirmed(b, direction == "up", ctx.bar, confirm_distance):
                         continue
@@ -790,6 +826,8 @@ class PriceBlocksSystem(TradingSystem):
                 if order is None or order == "reject":
                     continue
                 actions.append(order)
+        if cap > 0:
+            state.day_signals[day_key] = used + _new_signals(actions[n_before:])
         if dev:
             logger.debug("[%s] decision %s close=%.2f live_blocks=%d trend=%s halted=%s -> %d action(s)", state.variant,
                          now, close, len(live), state.trend, halted, len(actions))
@@ -1206,6 +1244,54 @@ class PriceBlocksSystem(TradingSystem):
                              state.variant, time, state.day_losses, state.day_consecutive_losses, len(cancels))
             return cancels
         return []
+
+
+def _shahin_context(p: Mapping[str, Any], ctx: BarContext) -> tuple[bool, dict[bool, bool]]:
+    """Regime and sweep filters on the CLOSED M15 bars (no look-ahead).
+
+    * regime: refuse new signals when the 2-hour ATR (8 bars) < ``regime_atr_min`` AND the 4-hour range (16 bars)
+      > ``regime_range_max`` -- the market calming down after a big move (worst group of W47-W50: 11 trades, -28.5).
+    * sweep: {True (buy): allowed, False (sell): allowed}. A buy needs today's low after 07:00 UTC below the Asian
+      range low (00:00-07:00 UTC) and the last close back above it; a sell the mirror with the Asian high. Before
+      07:00 UTC (no complete Asian range) both are refused.
+    """
+    regime_ok, sweep = True, {}
+    if not (p.get("regime_filter") or p.get("sweep_filter")):
+        return regime_ok, sweep
+    bars = ctx.bars(Timeframe.M15)
+    if p.get("regime_filter") and len(bars) >= 16:
+        last = bars.iloc[-16:]
+        hi, lo, cl = last["high"].to_numpy(), last["low"].to_numpy(), last["close"].to_numpy()
+        tr = [hi[i] - lo[i] if i == 0 else max(hi[i] - lo[i], abs(hi[i] - cl[i - 1]), abs(lo[i] - cl[i - 1]))
+              for i in range(len(hi))]
+        atr2h = float(sum(tr[-8:]) / 8.0)
+        range4h = float(hi.max() - lo.min())
+        regime_ok = not (atr2h < float(p["regime_atr_min"]) and range4h > float(p["regime_range_max"]))
+        if is_dev_mode():
+            logger.debug("shahin regime %s atr2h=%.2f range4h=%.2f -> %s", ctx.now, atr2h, range4h, regime_ok)
+    if p.get("sweep_filter"):
+        day0 = ctx.now.floor("D")
+        if ctx.now.hour * 60 + ctx.now.minute == 0:
+            day0 = day0 - pd.Timedelta(days=1)  # the 23:45 bar closes at 00:00: it belongs to the previous day
+        t = pd.to_datetime(bars["time"], utc=True) if len(bars) else None
+        asia = bars[(t >= day0) & (t < day0 + pd.Timedelta(hours=7))] if t is not None else bars
+        after = bars[t >= day0 + pd.Timedelta(hours=7)] if t is not None else bars
+        if len(asia) < 20 or after.empty:
+            sweep = {True: False, False: False}
+        else:
+            a_hi, a_lo = float(asia["high"].max()), float(asia["low"].min())
+            last_close = float(bars["close"].iloc[-1])
+            sweep = {True: float(after["low"].min()) < a_lo and last_close > a_lo,
+                     False: float(after["high"].max()) > a_hi and last_close < a_hi}
+        if is_dev_mode():
+            logger.debug("shahin sweep %s -> buy=%s sell=%s", ctx.now, sweep.get(True), sweep.get(False))
+    return regime_ok, sweep
+
+
+def _new_signals(actions: list[Action]) -> int:
+    """Number of signals among new actions: one per block that got new orders (ladder legs share the block id)."""
+    return len({a.order_id.split("-", 1)[1].rsplit("-", 1)[0] for a in actions
+                if isinstance(a, PlaceOrder) and a.order_id.count("-") >= 2})
 
 
 def _session_skip(state: PriceBlocksState, now: pd.Timestamp, block_id: str, tag: str) -> None:
