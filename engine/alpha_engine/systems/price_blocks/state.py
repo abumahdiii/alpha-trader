@@ -60,6 +60,7 @@ class PriceBlocksState:
     day_losses: int = 0
     day_consecutive_losses: int = 0
     halted_days: list[dt.date] = field(default_factory=list)
+    day_signals: dict[dt.date, int] = field(default_factory=dict)  # v10 max_signals_per_day
     skipped: dict[str, int] = field(default_factory=dict)  # reason -> count (orders not placed by a rule)
     contract_size: float = 100.0
     digits: int = 2

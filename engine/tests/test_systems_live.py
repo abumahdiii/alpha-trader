@@ -96,7 +96,7 @@ def read_csv(path) -> list[dict[str, str]]:
 
 def test_live_preset_is_listed_and_equals_the_optimisation_pick() -> None:
     assert SYSTEM.live_presets == (PRESET, "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
-                                   "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC")
+                                   "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC", "XAU-Blocks-Shahin")
     assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R — لایو ۱"
     live, errors = SYSTEM.resolve_params(PRESET)
     # v9 (user 2026-12-18): the optimisation pick WITHOUT its daily guard -- stops come only from the settings page
@@ -120,7 +120,7 @@ def test_live_presets_carry_no_stop_rule_but_comparison_variants_keep_the_guard(
         assert (params["daily_loss_limit"], params["max_consecutive_losses"], params["max_daily_losses"]) == \
             (True, 2, 3), name
     assert SYSTEM.describe()["live_presets"] == [PRESET, "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
-                                                 "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC"]
+                                                 "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC", "XAU-Blocks-Shahin"]
 
 
 def test_live_presets_must_be_variants() -> None:
