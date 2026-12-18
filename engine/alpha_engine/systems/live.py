@@ -564,6 +564,7 @@ class LiveSystemRunner:
         self._placed_idx = 0
         self._event_idx = 0
         self._stops_seen: set[str] = set()
+        self._stop_why: dict[str, str] = {}  # UTC day -> Persian stop reason (backtest summaries)
         self._announced: set[str] = set()
         self._closed_net = 0.0  # running net of the exits drained so far (for "جمع امروز")
         self._prefix = "[بازپخش] " if replay else ""
@@ -581,6 +582,11 @@ class LiveSystemRunner:
     def daily_stops(self) -> list[str]:
         """UTC days on which a daily stop was detected (empty = trading allowed)."""
         return sorted(self._stops_seen)
+
+    @property
+    def daily_stop_reasons_fa(self) -> list[str]:
+        """The Persian reason of each detected stop, in day order (shown in the backtest results)."""
+        return [self._stop_why.get(d, d) for d in sorted(self._stops_seen)]
 
     def session_info(self) -> dict[str, Any]:
         return {"system": self.system.name, "system_version": self.system.version, "preset": self.preset,
@@ -996,6 +1002,7 @@ class LiveSystemRunner:
                 continue
             self._stops_seen.add(day)
             why = self._stop_reason_fa(reason)
+            self._stop_why[day] = why
             if reason == STOP_DAY_LOSS:
                 # the shared daily account limit belongs to the whole UTC day: new sessions today are refused too
                 body = (f"{why} رسید؛ همه پیشنهادهای در انتظار لغو شد و تا پایان روز (روز UTC، ساعت ۰۳:۳۰ تهران) "

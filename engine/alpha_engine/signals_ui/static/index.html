@@ -470,6 +470,12 @@ function hmZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(
 function hmsZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : zfmt(true).format(d); }
 function dhmZ(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? "-" : zfmt(false, true).format(d).replace(",", ""); }
 function when(iso) { return iso ? `<span class="ltr num" title="${hmUtc(iso)} UTC">${hmZ(iso)}</span>` : "-"; }
+// "start – end" of a run; an end on the next local calendar day (full trading day: 03:30 – 03:30 Tehran) is marked
+function dayZ(iso) { const d = new Date(iso); return isNaN(d) ? "" : zfmt(false, true).format(d).slice(0, 5); }
+function spanText(a, b) {
+  const next = a && b && dayZ(a) !== dayZ(b) ? ' <span class="muted">(روز بعد)</span>' : "";
+  return (a ? when(a) : "-") + " – " + (b ? when(b) + next : "پایان روز");
+}
 function todayUtc() { return new Date().toISOString().slice(0, 10); }
 function toast(text, kind = "") { const t = $("toast"); t.textContent = text; t.className = "toast show " + kind;
   clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = "toast"; }, kind === "err" ? 9000 : 4000); }
@@ -820,7 +826,7 @@ function evText(e, x) {
   }
 }
 const CANCEL_FA = { breakout: "شکست بلوک", trend_filter: "فیلتر روند", daily_loss_limit: "سقف ضرر روزانه", account_guard: "محافظ روزانه حساب",
-  risk_budget: "سقف ریسک باز", no_hedge: "منع هج", window_end: "پایان بازه", day_risk: "ضرر احتمالی روز", end_of_data: "پایان روز", first_leg_done: "پله اول بسته شد", system: "تصمیم سیستم" };
+  risk_budget: "سقف ریسک باز", no_hedge: "منع هج", window_end: "پایان بازه", day_risk: "ضرر احتمالی روز", end_of_data: "پایان روز", loss: "حد ضرر جلسه", profit: "حد سود جلسه", day_loss: "حد ضرر روزانه حساب", first_leg_done: "پله اول بسته شد", system: "تصمیم سیستم" };
 const COLOR_FA = { red: "قرمز", blue: "آبی" };
 const EV_FA = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", expire: "انقضا" };
 const PARAM_FA = { entry_mode: "نوع ورود", confirm_distance: "فاصله کندل تایید ($)", sl_buffer: "حد ضرر پشت لبه بلوک ($)", rr: "حد سود (R)",
@@ -1105,7 +1111,7 @@ function btSettingsSummary() {
 async function btDayInfo() {
   const day = $("btFrom").value; if (!day) return;
   try { const i = await api(`/api/backtests/day-info?date=${day}`); BT.dayInfo = i;
-    $("btDayInfo").textContent = i.cached ? `روز ${day}: داده از ${i.first_local_hm} تا ${i.end_local_hm} (${tzLabel()})؛ فایل بلوک: ${i.blocks.join("، ") || "ندارد"}`
+    $("btDayInfo").textContent = i.cached ? `روز ${day}: داده از ${i.first_local_hm} تا ${i.end_local_hm}${i.first_local && i.end_local && i.first_local.slice(0, 10) !== i.end_local.slice(0, 10) ? " روز بعد" : ""} (${tzLabel()})؛ فایل بلوک: ${i.blocks.join("، ") || "ندارد"}`
       : `داده روز ${day} در کش نیست.`;
     if ($("btFull").checked && i.cached) { $("btStart").value = i.first_local_hm; $("btEnd").value = i.end_local_hm; }
     const single = $("btFrom").value === ($("btTo").value || $("btFrom").value);
@@ -1153,7 +1159,7 @@ function histTable(rows) {
   const head = `<tr><th>روز</th><th>استراتژی</th><th>بازه (${esc(tzLabel())})</th><th>سیگنال</th><th>معامله</th><th>درصد برد</th><th>سود/زیان</th><th>بیشترین افت</th><th>توقف</th><th>وضعیت</th><th>زمان اجرا</th><th></th></tr>`;
   return `<table class="grid">${head}${rows.map((r) => { const s = r.summary || {};
     return `<tr><td class="ltr num">${esc(r.day)}</td><td>${sw(r.preset)} ${esc(presetName(r.preset))}${r.legacy ? ` <span class="tag">قدیمی</span>` : ""}</td>
-      <td>${r.start_utc ? when(r.start_utc) : "-"} – ${r.end_utc ? when(r.end_utc) : "پایان روز"}</td><td class="ltr num">${s.signals ?? "-"}</td><td class="ltr num">${s.trades ?? "-"}</td>
+      <td>${spanText(r.start_utc, r.end_utc)}</td><td class="ltr num">${s.signals ?? "-"}</td><td class="ltr num">${s.trades ?? "-"}</td>
       <td class="ltr num">${s.win_rate != null ? fmt(s.win_rate, 1) + "%" : "-"}</td><td>${money(s.net_pnl)}</td><td class="ltr num">${s.max_dd != null ? fmt(s.max_dd) : "-"}</td>
       <td>${esc(stopText(s)) || `<span class="faint">-</span>`}</td><td title="${esc(r.error_fa || "")}">${esc(BT_STATUS[r.status] || r.status)}${r.error_fa ? `<span class="note-i">${esc(r.error_fa)}</span>` : ""}</td>
       <td>${r.created_utc ? `<span class="ltr num">${dhmZ(r.created_utc)}</span>` : "-"}</td>
@@ -1173,7 +1179,7 @@ document.addEventListener("click", async (ev) => {
     const s = d.summary || {}; const m = d.meta || {}; const kv = (k, v) => `<div><span class="k">${k}</span>${v}</div>`;
     const trades = (d.trades || []).map((t) => `<tr><td>${when(t.entry_utc)}</td><td><span class="ltr ${(t.side || "") === "buy" ? "pos" : "neg"}">${esc(t.side)}</span></td><td class="ltr num">${fmt(t.volume)}</td>
       <td class="ltr num">${fmt(t.entry_price)}</td><td>${when(t.exit_utc)}</td><td class="ltr num">${fmt(t.exit_price)}</td><td>${esc(EXIT_FA[t.exit_reason] || t.exit_reason || "")}</td><td>${money(t.net_pnl)}</td><td class="ltr num">${t.r_multiple != null ? fmt(t.r_multiple) : "-"}</td></tr>`).join("");
-    const html = `<div class="dsec"><div class="kv">${kv("روز", esc(m.day))}${kv("استراتژی", sw(m.preset) + " " + esc(presetName(m.preset)))}${kv("بازه", (m.start_utc ? when(m.start_utc) : "-") + " – " + (m.end_utc ? when(m.end_utc) : "پایان روز"))}
+    const html = `<div class="dsec"><div class="kv">${kv("روز", esc(m.day))}${kv("استراتژی", sw(m.preset) + " " + esc(presetName(m.preset)))}${kv("بازه", spanText(m.start_utc, m.end_utc))}
       ${kv("سود/زیان", money(s.net_pnl))}${kv("معامله", s.trades)}${kv("درصد برد", s.win_rate != null ? fmt(s.win_rate, 1) + "%" : "-")}${kv("PF", s.profit_factor != null ? fmt(s.profit_factor) : "-")}
       ${kv("بیشترین افت", fmt(s.max_dd))}${kv("توقف", esc(stopText(s)) || "-")}${kv("فایل بلوک", `<span class="ltr">${esc(m.blocks_file || "-")}</span>`)}${kv("نسخه سیستم", esc(m.system_version))}</div></div>
       <div class="chartbox" id="dChart"></div>
@@ -1247,7 +1253,7 @@ function drawLines(box, series) {
   const lines = pts.map((s) => { if (!s.p.length) return ""; let d = `M${x(s.p[0].t)},${y(s.p[0].v)}`; for (let i = 1; i < s.p.length; i++) d += ` H${x(s.p[i].t)} V${y(s.p[i].v)}`;
     const last = s.p[s.p.length - 1]; return `<path d="${d}" fill="none" stroke="${presetColor(s.preset)}" stroke-width="2" stroke-linejoin="round"/>` +
       s.p.slice(1).map((p) => `<circle cx="${x(p.t)}" cy="${y(p.v)}" r="4" fill="${presetColor(s.preset)}" stroke="#fff" stroke-width="2"/>`).join("") +
-      (pts.length <= 4 ? `<text x="${Math.min(x(last.t) + 6, W - R - 4)}" y="${y(last.v) - 6}" font-size="11.5" fill="#1b2230" text-anchor="${x(last.t) > W - 120 ? "end" : "start"}">${esc(s.name)} ${fmt(last.v)}</text>` : ""); }).join("");
+      (pts.length <= 4 ? `<text x="${x(last.t) > W - 120 ? x(last.t) - 6 : x(last.t) + 6}" y="${y(last.v) - 6}" font-size="11.5" fill="#1b2230" direction="ltr" text-anchor="${x(last.t) > W - 120 ? "end" : "start"}">${esc(s.name)} ${fmt(last.v)}</text>` : ""); }).join("");
   box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="سود و زیان تجمعی در طول روز">${grid.join("")}${ticks.join("")}${lines}
     <line class="xh" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="#9aa3b2" stroke-dasharray="3 3" style="display:none"/><rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/></svg>
     <div class="tip"></div>` + (pts.length >= 2 ? `<div class="legend">${pts.map((s) => `<span>${sw(s.preset)} ${esc(s.name)}</span>`).join("")}</div>` : "");

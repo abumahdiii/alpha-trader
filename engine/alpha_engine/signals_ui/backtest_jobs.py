@@ -242,7 +242,7 @@ class BacktestManager:
             trades = runner.session.trades
             bt.write_trades(folder / "trades.csv", trades)
             summary = bt.summarize(trades, balance, signals=len(runner.session.placed_log),
-                                   stop_reasons=runner.daily_stops, start_utc=runner.run.start)
+                                   stop_reasons=runner.daily_stop_reasons_fa, start_utc=runner.run.start)
             summary.update(hedge_refused=runner.session.hedge_refused, risk_refused=runner.session.risk_refused)
             bt.write_json(folder / "summary.json", summary)
             meta["status"] = "cancelled" if cancelled else "done"

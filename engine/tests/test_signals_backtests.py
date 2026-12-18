@@ -137,6 +137,7 @@ def test_stop_rules_from_the_settings_are_applied(env) -> None:
     job = run_job(env, presets=[P3])
     s = env["client"].get(f"/api/backtests/{job['run_ids'][0]}").json()["summary"]
     assert s["stopped"] and s["stop_reasons"]
+    assert not any(r[:4].isdigit() for r in s["stop_reasons"])  # the Persian reason, not the UTC day
 
 
 def test_multi_day_job_with_a_missing_day_and_several_presets(env) -> None:
