@@ -97,12 +97,28 @@ def read_csv(path) -> list[dict[str, str]]:
 def test_live_preset_is_listed_and_equals_the_optimisation_pick() -> None:
     assert SYSTEM.live_presets == (PRESET, "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
                                    "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC")
-    assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱"
+    assert SYSTEM.variant_titles_fa[PRESET] == "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R — لایو ۱"
     live, errors = SYSTEM.resolve_params(PRESET)
+    # v9 (user 2026-12-18): the optimisation pick WITHOUT its daily guard -- stops come only from the settings page
     pick, _ = SYSTEM.resolve_params("V2-Base", {"confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
-                                                "s2_enabled": False, "daily_loss_limit": True,
-                                                "max_consecutive_losses": 2, "max_daily_losses": 3})
+                                                "s2_enabled": False, "daily_loss_limit": False,
+                                                "max_consecutive_losses": 0, "max_daily_losses": 0})
     assert not errors and live == pick and live["session_filter"] == "all"
+
+
+def test_live_presets_carry_no_stop_rule_but_comparison_variants_keep_the_guard() -> None:
+    """v9 (user 2026-12-18): a live preset never stops a session by itself; the older comparison variants (results up
+    to v8) keep the 2 consecutive / 3 a day guard."""
+    for name in SYSTEM.live_presets:
+        params, errors = SYSTEM.resolve_params(name)
+        assert not errors
+        assert (params["daily_loss_limit"], params["max_consecutive_losses"], params["max_daily_losses"]) == \
+            (False, 0, 0), name
+        assert params["daily_loss_stop_pct"] == 0 and params["daily_profit_stop_pct"] == 0, name
+    for name in ("Live3-T", "Live3-E2", "Live2-R2", "NC-s50", "Live1-X"):
+        params, _ = SYSTEM.resolve_params(name)
+        assert (params["daily_loss_limit"], params["max_consecutive_losses"], params["max_daily_losses"]) == \
+            (True, 2, 3), name
     assert SYSTEM.describe()["live_presets"] == [PRESET, "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
                                                  "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC"]
 

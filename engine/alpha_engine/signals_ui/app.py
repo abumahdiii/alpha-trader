@@ -15,7 +15,14 @@ Endpoints (JSON unless noted):
 * ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
 * ``GET /api/summary?from=&to=`` -- per day / per ISO week, virtual vs actual;
-* ``GET /api/export.csv?from=&to=`` -- one CSV joining suggestions, outcome and tracking.
+* ``GET /api/export.csv?from=&to=`` -- one CSV joining suggestions, outcome and tracking;
+* ``GET /api/days`` / ``GET /api/day?date=`` -- the merged journal (user 2026-12-18): live journal days, and one day's
+  sessions (start/end, preset, how each ended, counts, P&L) + suggestions + raw events (no replays / backtests);
+* backtests of past days (user 2026-12-18; offline, silent, independent of the live session):
+  ``GET /api/backtests/day-info?date=`` (cache coverage + block files), ``POST /api/backtests`` (start a job: days x
+  presets; 409 when one runs), ``GET /api/backtests/job``, ``POST /api/backtests/job/cancel``,
+  ``GET /api/backtests?from=&to=&preset=`` (history), ``GET /api/backtests/aggregate?from=&to=&presets=&dedupe=``,
+  ``GET /api/backtests/compare?run_ids=``, ``GET /api/backtests/export.csv``, ``GET``/``DELETE /api/backtests/{id}``.
 
 POST requests that carry a browser ``Origin`` other than this local host are refused (403), so a web page open in
 the same browser cannot start/stop sessions or write tracking rows behind the user's back.
@@ -38,7 +45,9 @@ from pydantic import BaseModel, Field
 
 from ..config import Settings, get_settings
 from ..logging_setup import get_logger, is_dev_mode
+from . import backtests as bt
 from . import store
+from .backtest_jobs import BacktestManager
 from .worker import SessionManager, StartRefused, today_utc
 
 logger = get_logger(__name__)
@@ -92,6 +101,21 @@ class SettingsRequest(BaseModel):
     day_loss_pct_enabled: bool | None = None
     day_loss_pct: float | None = None
     day_open_risk_enabled: bool | None = None
+    no_hedge_enabled: bool | None = None  # account rule "no hedging" (user 2026-12-18)
+    notify_toast_enabled: bool | None = None  # notifications (user 2026-12-18)
+    notify_browser_enabled: bool | None = None
+    notify_sound_enabled: bool | None = None
+
+
+class BacktestRequest(BaseModel):
+    from_date: str
+    to_date: str | None = None
+    presets: list[str] = Field(min_length=1, max_length=20)
+    start_local: str | None = Field(default=None, max_length=5)  # HH:MM in the settings page's time zone
+    end_local: str | None = Field(default=None, max_length=5)
+    blocks_pref: Literal["channel", "oi", "file"] = "channel"
+    blocks_file: str | None = Field(default=None, max_length=200)
+    symbol: str | None = None
 
 
 class TrackRequest(BaseModel):
@@ -239,18 +263,22 @@ def _range(from_: str | None, to: str | None) -> tuple[dt.date, dt.date]:
 
 # ------------------------------------------------------------------------------------------------- app
 
-def create_app(settings: Settings | None = None, manager: SessionManager | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, manager: SessionManager | None = None,
+               backtests: BacktestManager | None = None) -> FastAPI:
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
+    btm = backtests or BacktestManager(settings, mgr.system)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
+        btm.cancel()
         mgr.stop(timeout=10.0)
 
     app = FastAPI(title="Alpha Trader — signals UI", version="1.0", lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url="/api/openapi.json")
     app.state.manager = mgr
+    app.state.backtests = btm
     data_dir = Path(settings.data_dir)
     system = mgr.system
 
@@ -298,17 +326,9 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     def start(req: StartRequest) -> dict[str, Any]:
         try:
             saved = store.read_ui_settings(data_dir, system.name)
-            overrides = {k: (getattr(req, k) if getattr(req, k) is not None else saved.get(k))
-                         for k in ("initial_balance", "max_open_risk_pct")}
-            overrides["risk_pct"] = float(saved.get("risk_pct", 2.0))  # used by presets with risk-based volume
-            preset_params, _ = system.resolve_params(req.preset) if req.preset in system.variants else ({}, [])
-            if preset_params.get("entry_ladder") == "step2":  # only that ladder reads them (keeps other hashes)
-                for key, default in (("ladder_step", 3.0), ("ladder_sl_step", 3.0), ("ladder_ratio", 2.0)):
-                    overrides[key] = float(saved.get(key, default))  # only the step2 ladder reads them
-            if preset_params.get("entry_mode") == "pending":  # only the no-confirmation entry reads them
-                overrides["pending_arm"] = float(saved.get("pending_arm", 3.0))
-                overrides["pending_near_share"] = float(saved.get("pending_near_pct", 40.0)) / 100.0
-            overrides.update(store.session_stop_params(saved))  # the settings page's session auto-stop rules
+            overrides = store.session_overrides(system, req.preset, saved,
+                                                {"initial_balance": req.initial_balance,
+                                                 "max_open_risk_pct": req.max_open_risk_pct})
             return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
                              replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
                              resume=req.resume,
@@ -392,7 +412,119 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         return Response(data, media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
+    # ------------------------------------------------------------------------------- merged journal (B5.5)
+    @app.get("/api/days")
+    def journal_days() -> dict[str, Any]:
+        return {"days": store.journal_days(data_dir, system.name)}
+
+    @app.get("/api/day")
+    def day_view(date: str | None = None) -> dict[str, Any]:
+        try:
+            day = store.parse_day(date, default=today_utc())
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        st = mgr.status()
+        running = st.get("session_id") if st.get("running") and st.get("mode") == "live" else None
+        return store.day_view(data_dir, system.name, day, running_session=running)
+
+    # ------------------------------------------------------------------------------------- backtests (B3/B4)
+    def _tz() -> str:
+        return str(store.read_ui_settings(data_dir, system.name).get("display_tz") or "Asia/Tehran")
+
+    def _presets(text: str | None) -> list[str] | None:
+        return [p for p in (text or "").split(",") if p] or None
+
+    def _bt_rows(from_: str | None, to: str | None, presets: str | None, legacy: bool,
+                 min_version: int | None) -> list[dict[str, Any]]:
+        start, end = _range(from_, to)
+        return bt.list_runs(data_dir, system.name, start=start, end=end, presets=_presets(presets),
+                            include_legacy=legacy, min_version=min_version)
+
+    @app.get("/api/backtests/day-info")
+    def backtest_day_info(date: str, symbol: str | None = None) -> dict[str, Any]:
+        try:
+            return bt.day_info(data_dir, system, symbol or btm.default_symbol, store.parse_day(date), _tz())
+        except (store.StoreError, bt.BacktestError) as exc:
+            raise _bad(exc.messages_fa) from None
+
+    @app.post("/api/backtests")
+    def backtest_start(req: BacktestRequest) -> dict[str, Any]:
+        try:
+            return btm.start(from_date=req.from_date, to_date=req.to_date, presets=req.presets,
+                             start_local=req.start_local or None, end_local=req.end_local or None,
+                             blocks_pref=req.blocks_pref, blocks_file=req.blocks_file, symbol=req.symbol)
+        except bt.BacktestError as exc:
+            raise _bad(exc.messages_fa, exc.status_code) from None
+
+    @app.get("/api/backtests/job")
+    def backtest_job() -> dict[str, Any]:
+        return btm.status()
+
+    @app.post("/api/backtests/job/cancel")
+    def backtest_cancel() -> dict[str, Any]:
+        return btm.cancel()
+
+    @app.get("/api/backtests")
+    def backtest_list(from_: str | None = Query(default=None, alias="from"), to: str | None = None,
+                      preset: str | None = None, legacy: bool = True) -> dict[str, Any]:
+        try:
+            return {"runs": _bt_rows(from_, to, preset, legacy, None), "tz": _tz()}
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+
+    @app.get("/api/backtests/aggregate")
+    def backtest_aggregate(from_: str | None = Query(default=None, alias="from"), to: str | None = None,
+                           presets: str | None = None, dedupe: Literal["latest", "all"] = "latest",
+                           old: bool = False) -> dict[str, Any]:
+        """``old`` = also runs of older system versions and the legacy replays (made with the preset guard)."""
+        try:
+            rows = _bt_rows(from_, to, presets, old, None if old else system.version)
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        return {**bt.aggregate(rows, dedupe=dedupe), "system_version": system.version}
+
+    @app.get("/api/backtests/compare")
+    def backtest_compare(run_ids: str) -> dict[str, Any]:
+        ids = [r for r in run_ids.split(",") if r][:12]
+        try:
+            return {**bt.compare(data_dir, system.name, ids), "tz": _tz()}
+        except bt.BacktestError as exc:
+            raise _bad(exc.messages_fa, exc.status_code) from None
+
+    @app.get("/api/backtests/export.csv")
+    def backtest_export(from_: str | None = Query(default=None, alias="from"), to: str | None = None,
+                        presets: str | None = None, dedupe: Literal["latest", "all"] = "latest",
+                        old: bool = False) -> Response:
+        try:
+            rows = _bt_rows(from_, to, presets, old, None if old else system.version)
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        agg = bt.aggregate(rows, dedupe=dedupe)["rows"]
+        cols = ("preset", "preset_name_fa", "days", "runs", "signals", "trades", "wins", "losses", "win_rate",
+                "net_pnl", "avg_day", "median_day", "positive_days_pct", "best_day", "worst_day", "profit_factor",
+                "max_dd_days", "avg_r", "stopped_days", "mixed_settings")
+        data = store._csv_bytes(cols, agg)
+        return Response(data, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="price_blocks_backtests.csv"'})
+
+    @app.get("/api/backtests/{run_id:path}")
+    def backtest_get(run_id: str) -> dict[str, Any]:
+        try:
+            return {**bt.read_run(data_dir, system.name, run_id), "tz": _tz()}
+        except bt.BacktestError as exc:
+            raise _bad(exc.messages_fa, exc.status_code) from None
+
+    @app.delete("/api/backtests/{run_id:path}")
+    def backtest_delete(run_id: str) -> dict[str, Any]:
+        if btm.running():
+            raise _bad(["تا پایان بک‌تست در حال اجرا، حذف ممکن نیست."], 409)
+        try:
+            bt.delete_run(data_dir, system.name, run_id)
+        except bt.BacktestError as exc:
+            raise _bad(exc.messages_fa, exc.status_code) from None
+        return {"ok": True}
+
     return app
 
 
-__all__ = ["BlocksUploadResponse", "StartRequest", "StatusResponse", "TrackRequest", "create_app"]
+__all__ = ["BacktestRequest", "BlocksUploadResponse", "StartRequest", "StatusResponse", "TrackRequest", "create_app"]

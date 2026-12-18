@@ -266,7 +266,10 @@ def test_live3_presets_r_without_tp_and_two_legs() -> None:
         "risk", 2.0, "single", True, False, 15.0)
     e2, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-E2")
     assert (e2["entry_ladder"], e2["trail"], e2["use_tp"]) == ("edge2", True, False)
-    assert e2 == SYSTEM.resolve_params("Live3-E2-noTP")[0]
+    # the comparison variant = the live preset + the old 2/3 daily guard (v9: live presets carry no stop rule)
+    guard = ("daily_loss_limit", "max_consecutive_losses", "max_daily_losses")
+    cmp_ = SYSTEM.resolve_params("Live3-E2-noTP")[0]
+    assert {k: v for k, v in e2.items() if k not in guard} == {k: v for k, v in cmp_.items() if k not in guard}
     assert {"XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2"} <= set(SYSTEM.live_presets)
 
 
@@ -326,7 +329,7 @@ def test_near_edge_moves_the_edge_leg_deeper() -> None:
     assert leg2("Live3-E2-g1.5f") == 3799.0  # far edge
     s = session(CONFIRM + [[flat(3801.2)]], "Live3-E2-g1.5f")
     assert s.state.skipped["ladder_moved_deeper"] == 1
-    assert SYSTEM.version == 8 and "XAU-Blocks-Live3-E2" in SYSTEM.live_presets
+    assert SYSTEM.version == 9 and "XAU-Blocks-Live3-E2" in SYSTEM.live_presets
     p, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-E2")
     assert p["ladder_min_gap"] == 0.0  # the live preset keeps the backtested behaviour
 

@@ -43,10 +43,12 @@ EXIT_SL = "SL"
 EXIT_MANUAL = "MANUAL"
 EXIT_END_OF_DATA = "END_OF_DATA"
 EXIT_INVALIDATED = "INVALIDATED"  # the system closed the position at market: its scenario failed
+EXIT_WINDOW_END = "WINDOW_END"  # backtest window end time reached (user 2026-12-18): closed at the last price
 EXIT_TRAIL = "TRAIL"  # the stop-loss was hit after the R-step trail had moved it (see RTrail)
 
 CANCEL_BY_SYSTEM = "system"
 CANCEL_END_OF_DATA = "end_of_data"
+CANCEL_WINDOW_END = "window_end"  # backtest window end time reached (user 2026-12-18)
 
 
 def side_sign(side: Side) -> int:
@@ -361,7 +363,7 @@ class ExecutionCosts:
 
 
 __all__ = [
-    "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CancelOrder", "Cancelled", "ClosePosition",
+    "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CANCEL_WINDOW_END", "EXIT_WINDOW_END", "CancelOrder", "Cancelled", "ClosePosition",
     "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "EXIT_TRAIL", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
     "Modified", "OrderView", "PlaceOrder", "PositionView", "RTrail", "Side", "TradeRecord", "side_sign",
 ]

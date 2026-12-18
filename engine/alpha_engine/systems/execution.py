@@ -83,7 +83,8 @@ import pandas as pd
 
 from ..data.schema import Timeframe
 from ..logging_setup import get_logger, is_dev_mode
-from .account import CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_RISK_BUDGET, AccountConfig, DailyAccountGuard
+from .account import (CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_NO_HEDGE, CANCEL_RISK_BUDGET, AccountConfig,
+                      DailyAccountGuard)
 from .base import BarContext, LoadedInput, RunSpec, TradingSystem
 from .orders import (
     CANCEL_END_OF_DATA,
@@ -222,6 +223,7 @@ class SystemSession:
         self.guard_refused = 0
         self.risk_refused = 0
         self.day_risk_refused = 0
+        self.hedge_refused = 0  # orders refused / cancelled by the "no hedging" account rule
         self.max_concurrent = 0
         self.decision_bars = 0
         self.fill_bars = 0
@@ -336,8 +338,10 @@ class SystemSession:
             i += 1
         return processed
 
-    def finish(self, frames: Mapping[Timeframe, pd.DataFrame], end: pd.Timestamp | None = None) -> None:
-        """Process the remaining fill bars up to ``end`` and close everything (``END_OF_DATA``)."""
+    def finish(self, frames: Mapping[Timeframe, pd.DataFrame], end: pd.Timestamp | None = None, *,
+               exit_reason: str = EXIT_END_OF_DATA, cancel_reason: str = CANCEL_END_OF_DATA) -> None:
+        """Process the remaining fill bars up to ``end`` and close everything (``END_OF_DATA``; a backtest window that
+        ends before the day passes ``WINDOW_END`` / ``window_end``). Bars at or after ``end`` are never read."""
         if self.finished:
             return
         end_ns = min(int(pd.Timestamp(end).value) if end is not None else self._end_ns, self._end_ns)
@@ -352,11 +356,11 @@ class SystemSession:
         if self._last_bar is not None:
             last_ns, last_close = self._last_bar
             for pid in list(self._positions):
-                self._close(self._positions[pid], last_ns, last_close, EXIT_END_OF_DATA, ambiguous=False)
+                self._close(self._positions[pid], last_ns, last_close, exit_reason, ambiguous=False)
         else:
             last_ns = self._start_ns
         for oid in list(self._orders):
-            self._cancel(oid, last_ns, CANCEL_END_OF_DATA)
+            self._cancel(oid, last_ns, cancel_reason)
         self.finished = True
 
     # ----------------------------------------------------------------------------------- internals
@@ -392,6 +396,14 @@ class SystemSession:
                 if action.expires_at is not None and int(pd.Timestamp(action.expires_at).value) <= at_ns:
                     self._emit(Expired(order_id=action.order_id, time=_ts(at_ns), tag=action.tag, ref=action.ref),
                                at_ns)
+                    continue
+                if action.kind == "MARKET" and self._hedges(action.side):
+                    self.hedge_refused += 1
+                    if self._dev:
+                        logger.debug("order %s refused: no hedging and a %s position is open", action.order_id,
+                                     "sell" if action.side == "buy" else "buy")
+                    self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_NO_HEDGE,
+                                         tag=action.tag, ref=action.ref), at_ns)
                     continue
                 est_risk = self._estimate_risk(action)
                 budget = self.account.risk_budget(self.balance)
@@ -442,6 +454,10 @@ class SystemSession:
                     logger.debug("close ignored: position %d is not open", action.position_id)
             else:
                 raise TypeError(f"unknown action {action!r}")
+
+    def _hedges(self, side: str) -> bool:
+        """True when the "no hedging" rule is on and a position of the opposite side is open."""
+        return self.account.no_hedge and any(p.order.side != side for p in self._positions.values())
 
     def _estimate_risk(self, order: PlaceOrder) -> float | None:
         """Gross USD risk of an order at placement (``None`` = unknown: no stop-loss or no reference price)."""
@@ -514,6 +530,12 @@ class SystemSession:
             if filled is None:
                 continue
             price, gap = float(filled[0]), bool(filled[1])
+            if self._hedges(working.order.side):  # the order would open against an open position: withdrawn
+                self.hedge_refused += 1
+                if self._dev:
+                    logger.debug("order %s cancelled at %s: its fill would hedge an open position", oid, _ts(t))
+                self._cancel(oid, t, CANCEL_NO_HEDGE)
+                continue
             del self._orders[oid]
             pos = self._open(working, t, price, gap, spread_points)
             # entry bar: only the stop-loss is checked (conservative, flagged ambiguous)

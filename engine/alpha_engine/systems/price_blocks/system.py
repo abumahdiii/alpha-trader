@@ -262,12 +262,19 @@ LIVE_PRESET_3NC = "XAU-Blocks-Live3-NC"
 LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S,
                                  LIVE_PRESET_3NC)
 
+# v9 (user 2026-12-18): the LIVE presets carry NO stop rule / daily guard -- a session (live or backtest) stops only
+# by the settings page's rules (``signals_ui.store.session_stop_params``); none ticked = no stop at all. The guard
+# below (2 consecutive / 3 losses a day) stays only in the older comparison variants, so their recorded results
+# keep their meaning.
+_NO_GUARD: dict[str, Any] = {"daily_loss_limit": False, "max_consecutive_losses": 0, "max_daily_losses": 0}
+_GUARD_2_3: dict[str, Any] = {"daily_loss_limit": True, "max_consecutive_losses": 2, "max_daily_losses": 3}
 _LIVE2: dict[str, Any] = {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
-                          "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
-                          "max_daily_losses": 3, "invalidation_exit": True, "max_open_risk_pct": 10.0}
+                          "s2_enabled": False, **_NO_GUARD, "invalidation_exit": True, "max_open_risk_pct": 10.0}
 # Live 3 family (user 2026-12-11): Live 2 + risk-based volume 2 % per signal (min 0.01 with a warning) + the R-step
 # trail; open-risk budget 15 % (the trail lowers the risk counted for a position once its SL moved).
 _LIVE3: dict[str, Any] = {**_LIVE2, "sizing": "risk", "risk_pct": 2.0, "max_open_risk_pct": 15.0, "trail": True}
+# the same families WITH the old guard, for the comparison variants (results up to v8 were made with it)
+_LIVE3G: dict[str, Any] = {**_LIVE3, **_GUARD_2_3}
 
 VARIANTS: dict[str, dict[str, Any]] = {
     "Base": {},
@@ -288,36 +295,34 @@ VARIANTS: dict[str, dict[str, Any]] = {
     # (user 2026-12-08: must work at any hour, so no session filter): S1 only, confirmation close >= $0.5 beyond
     # the edge, SL $2.5 beyond the far edge, TP 1.5R, daily guard 2 consecutive / 3 losses.
     LIVE_PRESET_1: {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
-                    "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
-                    "max_daily_losses": 3},
+                    "s2_enabled": False, **_NO_GUARD},
     # Live preset 2 (user 2026-12-09): Live 1 + early exit when an M15 bar closes beyond the block against the
     # position + open-risk budget 10 % of the balance (the live settings may change balance and budget).
     LIVE_PRESET_2: {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
-                    "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
-                    "max_daily_losses": 3, "invalidation_exit": True, "max_open_risk_pct": 10.0},
+                    "s2_enabled": False, **_NO_GUARD, "invalidation_exit": True, "max_open_risk_pct": 10.0},
     "Live1-X": {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_buffer": 2.5, "rr": 1.5,
                 "s2_enabled": False, "daily_loss_limit": True, "max_consecutive_losses": 2,
                 "max_daily_losses": 3, "invalidation_exit": True},
     # v5 comparison set (backtest 2026-12-11)
-    "Live2-R2": {**_LIVE3, "trail": False},
-    "Live3-T": {**_LIVE3},
-    "Live3-T-noTP": {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
-    "Live3-E2": {**_LIVE3, "entry_ladder": "edge2"},
-    "Live3-E2-noTP": {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
-    "Live3-E3": {**_LIVE3, "entry_ladder": "edge_mid3"},
-    "Live3-P": {**_LIVE3, "entry_ladder": "pyramid"},
+    "Live2-R2": {**_LIVE3G, "trail": False},
+    "Live3-T": {**_LIVE3G},
+    "Live3-T-noTP": {**_LIVE3G, "use_tp": False, "trail_tp_extend": False},
+    "Live3-E2": {**_LIVE3G, "entry_ladder": "edge2"},
+    "Live3-E2-noTP": {**_LIVE3G, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
+    "Live3-E3": {**_LIVE3G, "entry_ladder": "edge_mid3"},
+    "Live3-P": {**_LIVE3G, "entry_ladder": "pyramid"},
     LIVE_PRESET_3R: {**_LIVE3, "use_tp": False, "trail_tp_extend": False},
     LIVE_PRESET_3E2: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False},
     LIVE_PRESET_3S: {**_LIVE3, "entry_ladder": "step2", "use_tp": False, "trail_tp_extend": False},
     # v6 comparison set (user 2026-12-11): the edge leg moves deeper when the market is already near the edge
-    **{f"Live3-E2-g{g:g}{w[0]}": {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
+    **{f"Live3-E2-g{g:g}{w[0]}": {**_LIVE3G, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
                                    "ladder_min_gap": g, "ladder_near_to": w}
        for g in (0.5, 1.0, 1.5) for w in ("mid", "far")},
     # v8 (user 2026-12-11): no-confirmation two-limit entry with the Live3-R management
     LIVE_PRESET_3NC: {**_LIVE3, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False},
-    **{f"NC-a{a:g}": {**_LIVE3, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False, "pending_arm": a}
+    **{f"NC-a{a:g}": {**_LIVE3G, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False, "pending_arm": a}
        for a in (2.0, 4.0, 5.0)},
-    "NC-s50": {**_LIVE3, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False,
+    "NC-s50": {**_LIVE3G, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False,
                "pending_near_share": 0.5},
 }
 
@@ -336,7 +341,7 @@ VARIANT_TITLES_FA = {
     "V2-S2only": "V2 فقط پولبک (S2)",
     "V2-E": "V2 + سقف ضرر روزانه E",
     "V2-U": "V2 + توقف روزانه کاربر ‎-۳٪/+۶٪",
-    LIVE_PRESET_1: "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R، محافظ روزانه — لایو ۱",
+    LIVE_PRESET_1: "بلوک تاییدی طلا، فقط S1، حد سود ۱٫۵R — لایو ۱",
     LIVE_PRESET_2: "لایو ۱ + خروج با باطل شدن سناریو + سقف ریسک باز ۱۰٪ — لایو ۲",
     "Live1-X": "لایو ۱ + خروج با باطل شدن سناریو (بدون سقف ریسک)",
     "Live2-R2": "لایو ۲ با حجم ریسکی ۲٪ (بدون مدیریت پله‌ای)",
@@ -382,7 +387,7 @@ PRESET_HINTS_FA: dict[str, str] = {
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 8
+    version: ClassVar[int] = 9
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "

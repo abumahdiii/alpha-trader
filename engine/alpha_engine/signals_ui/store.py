@@ -69,7 +69,12 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         # shared daily account loss limit (user 2026-12-15): % of the day-start
                                         # balance, all of today's sessions together; worst-case check with open risk
                                         "day_loss_pct_enabled": False, "day_loss_pct": 7.0,
-                                        "day_open_risk_enabled": False}
+                                        "day_open_risk_enabled": False,
+                                        # account rule "no hedging" (user 2026-12-18): never buy and sell at once
+                                        "no_hedge_enabled": False,
+                                        # notifications (user 2026-12-18): each one can be switched off entirely
+                                        "notify_toast_enabled": True, "notify_browser_enabled": True,
+                                        "notify_sound_enabled": True}
 # session auto-stop rules: (enabled key, value key, min, max, integer?)
 STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_consec_enabled", "stop_consec_count", 1, 100, True),
@@ -78,7 +83,8 @@ STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_profit_pct_enabled", "stop_profit_pct", 0.1, 1000.0, False),
     ("day_loss_pct_enabled", "day_loss_pct", 0.1, 100.0, False),
 )
-SETTINGS_FLAGS = ("day_open_risk_enabled",)  # plain on/off settings
+SETTINGS_FLAGS = ("day_open_risk_enabled", "no_hedge_enabled", "notify_toast_enabled", "notify_browser_enabled",
+                  "notify_sound_enabled")  # plain on/off settings
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc", "actual_volume")
 TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "actual_volume")
@@ -150,14 +156,38 @@ def session_stop_params(ui: Mapping[str, Any]) -> dict[str, Any]:
     ``max_consecutive_losses`` 2, ``max_daily_losses`` 0, ``daily_loss_stop_pct`` 3.0, ``daily_profit_stop_pct`` 0.0.
     ``day_open_risk_enabled`` -> ``daily_stop_open_risk`` (always passed, True or False: False is the parameter's
     default, so two sessions with the same settings keep the same ``params_hash``). The shared daily limit
-    (``day_loss_pct``) is NOT a parameter: see :func:`day_carry` and the worker."""
+    (``day_loss_pct``) is NOT a parameter: see :func:`day_carry` and the worker. ``no_hedge_enabled`` -> ``no_hedge``
+    (account rule, always passed like ``daily_stop_open_risk``)."""
     d = {**UI_SETTINGS_DEFAULTS, **{k: v for k, v in ui.items() if v is not None}}
     consec = int(d["stop_consec_count"]) if d["stop_consec_enabled"] else 0
     losses = int(d["stop_losses_count"]) if d["stop_losses_enabled"] else 0
     return {"daily_loss_limit": bool(consec or losses), "max_consecutive_losses": consec, "max_daily_losses": losses,
             "daily_loss_stop_pct": float(d["stop_loss_pct"]) if d["stop_loss_pct_enabled"] else 0.0,
             "daily_profit_stop_pct": float(d["stop_profit_pct"]) if d["stop_profit_pct_enabled"] else 0.0,
-            "daily_stop_open_risk": bool(d["day_open_risk_enabled"])}
+            "daily_stop_open_risk": bool(d["day_open_risk_enabled"]),
+            "no_hedge": bool(d["no_hedge_enabled"])}
+
+
+def session_overrides(system: TradingSystem, preset: str, saved: Mapping[str, Any],
+                      explicit: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Live parameter overrides of one session from the settings page (shared by live sessions and backtests).
+
+    ``explicit`` (balance / open-risk budget of the start request) wins over ``saved``. The ladder / no-confirmation
+    values are passed only to the presets that read them (keeps the other presets' ``params_hash``); then the stop
+    rules and account rules (:func:`session_stop_params`)."""
+    explicit = explicit or {}
+    overrides: dict[str, Any] = {k: (explicit.get(k) if explicit.get(k) is not None else saved.get(k))
+                                 for k in ("initial_balance", "max_open_risk_pct")}
+    overrides["risk_pct"] = float(saved.get("risk_pct", 2.0))  # used by presets with risk-based volume
+    preset_params, _ = system.resolve_params(preset) if preset in system.variants else ({}, [])
+    if preset_params.get("entry_ladder") == "step2":
+        for key, default in (("ladder_step", 3.0), ("ladder_sl_step", 3.0), ("ladder_ratio", 2.0)):
+            overrides[key] = float(saved.get(key, default))
+    if preset_params.get("entry_mode") == "pending":
+        overrides["pending_arm"] = float(saved.get("pending_arm", 3.0))
+        overrides["pending_near_share"] = float(saved.get("pending_near_pct", 40.0)) / 100.0
+    overrides.update(session_stop_params(saved))
+    return overrides
 
 
 def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) -> dict[str, Any]:
@@ -415,7 +445,8 @@ def _outcome(events: list[dict[str, str]]) -> dict[str, Any]:
             reason = ev.get("reason") or ""
             out.update(exit_utc=ev.get("time_utc"), exit_price=_num(ev.get("price")), exit_reason=reason,
                        virtual_pnl=_num(ev.get("net_pnl")),
-                       virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod", "TRAIL": "trail",
+                       virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod", "WINDOW_END": "window_end",
+                                       "TRAIL": "trail",
                                        "INVALIDATED": "invalidated"}.get(reason, "closed"))
         elif kind in ("cancel", "expire") and out["virtual_status"] in ("pending", "open"):
             out.update(virtual_status="expired" if kind == "expire" else "cancelled", cancel_reason=ev.get("reason"))
@@ -743,6 +774,69 @@ def live_days(data_dir: Path, system: str, start: dt.date, end: dt.date) -> list
         if start <= d <= end:
             days.append(d)
     return sorted(days)
+
+
+# ------------------------------------------------------------------------------------------- day journal (B5.5)
+
+STOP_REASONS_FA = {"daily_loss_limit": "سقف تعداد ضرر", "account_guard": "حد ضرر یا سود جلسه",
+                   "day_loss": "حد ضرر روزانه حساب", "day_risk": "ضرر احتمالی روز"}
+
+
+def journal_days(data_dir: Path, system: str, *, limit: int = 120) -> list[str]:
+    """The live journal days (newest first); replays and backtests are never in the journal (user 2026-12-18)."""
+    today = dt.date.today() + dt.timedelta(days=2)
+    return [d.isoformat() for d in reversed(live_days(data_dir, system, dt.date(2000, 1, 1), today))][:limit]
+
+
+def day_view(data_dir: Path, system: str, day: dt.date, *, running_session: str | None = None) -> dict[str, Any]:
+    """One live day for the merged journal page: the sessions that ran (start/end, preset, how it ended, counts, P&L),
+    the day's suggestions with outcome and tracking, and the raw events. ``source`` = ``signal`` (a later
+    "direct trades" source will use ``direct``)."""
+    folder = _journal_dir(data_dir, system, day, False)
+    events = _read_csv(folder / "events.csv")
+    suggestions = day_suggestions(data_dir, system, day)
+    infos = _session_infos(folder)
+    sessions = []
+    for sid in sorted(set(infos) | {e.get("session_id", "") for e in events} - {""}):
+        info = infos.get(sid, {})
+        mine = [e for e in events if e.get("session_id") == sid]
+        exits = [_num(e.get("net_pnl")) for e in mine if e.get("event") == "exit"]
+        stops = [e for e in mine if e.get("event") == "daily_stop"]
+        summaries = [e for e in mine if e.get("event") == "summary"]
+        day_end = (pd.Timestamp(day.isoformat(), tz="UTC") + pd.Timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if sid == running_session:
+            end_kind, end_fa = "running", "در حال اجرا"
+        elif stops:
+            reason = stops[0].get("reason") or ""
+            end_kind, end_fa = "stop_rule", f"شرط توقف: {STOP_REASONS_FA.get(reason, reason)}"
+        elif summaries and summaries[-1].get("time_utc") == day_end:
+            end_kind, end_fa = "day_end", "پایان روز"
+        elif summaries:
+            end_kind, end_fa = "manual", "توقف دستی"
+        else:
+            end_kind, end_fa = "unknown", "بدون پایان ثبت‌شده (بسته شدن برنامه؟)"
+        rows = [s for s in suggestions if s.get("session_id") == sid]
+        actual = [s["actual_pnl_usd"] for s in rows if s.get("actual_pnl_usd") is not None]
+        sessions.append({
+            "session_id": sid, "source": "signal", "preset": info.get("preset"),
+            "started_utc": info.get("started_at_utc") or (mine[0].get("logged_utc") if mine else None),
+            "run_start_utc": info.get("run_start_utc"),
+            "ended_utc": (summaries[-1].get("logged_utc") if summaries else None) if end_kind != "running" else None,
+            "start_mode": info.get("start_mode"), "continues": info.get("continues") or [],
+            "day_group": info.get("day_group"), "end_kind": end_kind, "end_fa": end_fa,
+            "stop_at_utc": stops[0].get("time_utc") if stops else None,
+            "signals": sum(1 for e in mine if e.get("event") == "order"),
+            "fills": sum(1 for e in mine if e.get("event") == "fill"), "exits": len(exits),
+            "virtual_pnl": round(sum(x for x in exits if x is not None), 2) if exits else 0.0,
+            "taken": sum(1 for s in rows if s.get("track_status") in ("taken", "closed")),
+            "actual_pnl": round(sum(actual), 2) if actual else None,
+            "initial_balance": (info.get("params") or {}).get("initial_balance"),
+        })
+    sessions.sort(key=lambda s: s.get("started_utc") or "")
+    for s in suggestions:
+        s.setdefault("source", "signal")
+    return {"date": day.isoformat(), "sessions": sessions, "suggestions": suggestions,
+            "events": [{**e, "source": "signal"} for e in events]}
 
 
 # ----------------------------------------------------------------------------------------------- tracking
