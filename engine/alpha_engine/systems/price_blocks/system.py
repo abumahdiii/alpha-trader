@@ -73,6 +73,7 @@ then disarmed until an M15 close >= 3801.00 (above) or <= 3798.00 (below).
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Mapping
 from typing import Any, ClassVar
@@ -264,6 +265,14 @@ SCHEMA = ParamSchema([
                              "فروش برعکس با سقف آسیا"),
     ParamSpec(name="max_signals_per_day", type="int", default=0, min=0, max=100,
               label_fa="حداکثر سیگنال در روز (۰ = بدون سقف)"),
+    # --- v11 mixed style (user 2026-12-18, ideas_backlog I6): split every order into a quick part with a fixed TP
+    # (``split_quick_rr`` R) and the rest with the strategy's own management (R-step trail, no TP)
+    ParamSpec(name="split_enabled", type="bool", default=False, label_fa="سبک ترکیبی (تقسیم حجم)",
+              description_fa="هر سفارش دو بخش می‌شود: بخش سریع با حد سود ثابت و بخش متحرک با مدیریت خود استراتژی"),
+    ParamSpec(name="split_quick_share", type="float", default=0.5, min=0.05, max=0.95,
+              label_fa="سبک ترکیبی: سهم حجم بخش سریع"),
+    ParamSpec(name="split_quick_rr", type="float", default=1.0, min=0.1, max=10.0,
+              label_fa="سبک ترکیبی: حد سود بخش سریع (R)"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
@@ -278,8 +287,10 @@ LIVE_PRESET_3S = "XAU-Blocks-Live3-S2"
 LIVE_PRESET_3NC = "XAU-Blocks-Live3-NC"
 # Shahin v0.1 (2026-12-18, .claude/wiki/knowledge/shahin-strategy.md): E2 + Asian-range sweep filter + 2 signals/day
 LIVE_PRESET_SHAHIN = "XAU-Blocks-Shahin"
+# Mixed style (user 2026-12-18, ideas_backlog I6): Live3-R with half of every order closed at a fixed 1.5R TP
+LIVE_PRESET_MIX = "XAU-Blocks-Mix"
 LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S,
-                                 LIVE_PRESET_3NC, LIVE_PRESET_SHAHIN)
+                                 LIVE_PRESET_3NC, LIVE_PRESET_SHAHIN, LIVE_PRESET_MIX)
 
 # v9 (user 2026-12-18): the LIVE presets carry NO stop rule / daily guard -- a session (live or backtest) stops only
 # by the settings page's rules (``signals_ui.store.session_stop_params``); none ticked = no stop at all. The guard
@@ -345,6 +356,8 @@ VARIANTS: dict[str, dict[str, Any]] = {
                "pending_near_share": 0.5},
     LIVE_PRESET_SHAHIN: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
                          "sweep_filter": True, "max_signals_per_day": 2},
+    LIVE_PRESET_MIX: {**_LIVE3, "use_tp": False, "trail_tp_extend": False, "split_enabled": True,
+                      "split_quick_share": 0.5, "split_quick_rr": 1.5},
 }
 
 VARIANT_TITLES_FA = {
@@ -382,6 +395,7 @@ VARIANT_TITLES_FA = {
                      "— لایو ۳ بدون تایید",
     **{f"NC-a{a:g}": f"بدون تایید، فاصله گذاشتن {a:g}$" for a in (2.0, 4.0, 5.0)},
     "NC-s50": "بدون تایید، سهم ۵۰/۵۰",
+    LIVE_PRESET_MIX: "سبک ترکیبی: پرریسک با نیمی از حجم با حد سود ثابت 1.5R و نیم دیگر با حد ضرر پله‌ای بدون حد سود",
     LIVE_PRESET_SHAHIN: "شاهین ۰.۱: دوپله‌ای حرفه‌ای + فقط بعد از جاروی رنج آسیا و برگشت + حداکثر ۲ سیگنال در روز",
 }
 
@@ -395,6 +409,7 @@ PRESET_NAMES_FA: dict[str, str] = {
     LIVE_PRESET_3S: "آزمایشی",
     LIVE_PRESET_3NC: "کمین",
     LIVE_PRESET_SHAHIN: "شاهین",
+    LIVE_PRESET_MIX: "ترکیبی",
 }
 PRESET_HINTS_FA: dict[str, str] = {
     LIVE_PRESET_1: "ورود Market بعد از کندل تایید، حجم ثابت ۰٫۰۱ لات، حد سود ۱٫۵R. کم‌ریسک‌ترین؛ برای شروع و آشنایی.",
@@ -407,12 +422,14 @@ PRESET_HINTS_FA: dict[str, str] = {
                      "وقتی ورود Market شما کند است.",
     LIVE_PRESET_SHAHIN: "مثل حرفه‌ای، ولی خرید فقط بعد از شکستن کف رنج آسیا (۰۳:۳۰ تا ۱۰:۳۰ تهران) و برگشت بالای آن، "
                         "فروش برعکس؛ حداکثر ۲ سیگنال در روز. قبل از ۱۰:۳۰ تهران سیگنال نمی‌دهد. هر هفته به‌روز می‌شود.",
+    LIVE_PRESET_MIX: "مثل پرریسک، ولی هر سیگنال دو پوزیشن هم‌حجم دارد: یکی با حد سود 1.5R (سود سریع در نوسان) و "
+                     "یکی با حد ضرر پله‌ای بدون حد سود (حرکت‌های بزرگ). افت حساب کمتر از پرریسک؛ حجم کل حداقل ۰٫۰۲ لات.",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 10
+    version: ClassVar[int] = 11
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -826,6 +843,8 @@ class PriceBlocksSystem(TradingSystem):
                 if order is None or order == "reject":
                     continue
                 actions.append(order)
+        if p.get("split_enabled"):
+            actions = actions[:n_before] + _split_orders(state, actions[n_before:])
         if cap > 0:
             state.day_signals[day_key] = used + _new_signals(actions[n_before:])
         if dev:
@@ -1286,6 +1305,34 @@ def _shahin_context(p: Mapping[str, Any], ctx: BarContext) -> tuple[bool, dict[b
         if is_dev_mode():
             logger.debug("shahin sweep %s -> buy=%s sell=%s", ctx.now, sweep.get(True), sweep.get(False))
     return regime_ok, sweep
+
+
+def _split_orders(state: PriceBlocksState, actions: list[Action]) -> list[Action]:
+    """Mixed style: each new order gets a "quick" twin with ``split_quick_share`` of its volume and a fixed TP at
+    ``split_quick_rr`` R (no trail); the original keeps the rest and its own management. The twin is registered as an
+    extra leg of the same signal (``ladder_orders``), so it is cancelled with the first leg, counts in the signal's
+    one result and keeps the block busy while open. Both parts need at least 0.01 lot, otherwise no split."""
+    p = state.params
+    share, rr = float(p["split_quick_share"]), float(p["split_quick_rr"])
+    out: list[Action] = []
+    for a in actions:
+        if not isinstance(a, PlaceOrder) or a.ref not in state.by_id:
+            out.append(a)
+            continue
+        quick = math.floor(a.volume * share / 0.01 + 1e-9) * 0.01
+        rest = round(a.volume - quick, 2)
+        quick = round(quick, 2)
+        if quick < 0.01 - EPS or rest < 0.01 - EPS:
+            state.skip("split_min_volume")
+            out.append(a)
+            continue
+        twin = dataclasses.replace(a, order_id=state.next_order_id(a.tag, a.ref), volume=quick, tp=None,
+                                   tp_distance=None, tp_r_multiple=rr, trail=None, trail_group=None,
+                                   meta={**dict(a.meta), "split": "quick"})
+        main = dataclasses.replace(a, volume=rest, meta={**dict(a.meta), "split": "trail"})
+        state.by_id[a.ref].ladder_orders.append(twin.order_id)
+        out.extend((main, twin))
+    return out
 
 
 def _new_signals(actions: list[Action]) -> int:
