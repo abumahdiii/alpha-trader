@@ -11,6 +11,7 @@ import sys
 
 WORKER_FLAG = "--plugin-worker"
 PLUGIN_CHECK_FLAG = "--plugin-check"
+CONSOLE_PROBE_FLAG = "--console-probe"  # read-only account type of one running MT5 console (consoles.py)
 
 # The sandboxed plugin worker (alpha_engine/plugins/worker.py) must start with nothing but the standard library
 # loaded: dispatch BEFORE uvicorn / the app / the settings are imported (``python -m alpha_engine --plugin-worker``).
@@ -76,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"usage: {PLUGIN_CHECK_FLAG} path/to/plugin.py", file=sys.stderr)
             return 2
         return plugin_check(args[1])
+    if args[:1] == [CONSOLE_PROBE_FLAG]:
+        if len(args) != 2:
+            print(f"usage: {CONSOLE_PROBE_FLAG} path/to/terminal64.exe", file=sys.stderr)
+            return 2
+        from .consoles import probe_child
+
+        return probe_child(args[1])
     try:
         settings = get_settings()
     except ValueError as exc:  # pydantic ValidationError; inputs are hidden from the message

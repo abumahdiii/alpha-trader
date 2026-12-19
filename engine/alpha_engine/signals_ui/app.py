@@ -11,6 +11,8 @@ Endpoints (JSON unless noted):
 * ``POST /api/session/start`` / ``POST /api/session/stop`` -- one session at a time (409 when busy);
 * ``POST /api/session/refresh`` -- "check now": an immediate MT5 poll, then the status with the market picture;
 * ``GET /api/settings`` / ``POST /api/settings`` -- the settings page (preset, block file, balance, risk budget);
+* ``GET /api/consoles`` (MT5 terminals on this PC, no connection) / ``POST /api/consoles/probe`` (account type of a
+  running one, read-only, in a child process; :mod:`alpha_engine.consoles`);
 * ``GET /api/events?after=<seq>`` -- new alerts and console lines;
 * ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
@@ -33,7 +35,7 @@ from __future__ import annotations
 import datetime as dt
 import email.parser
 import email.policy
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -43,6 +45,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from .. import consoles
 from ..config import Settings, get_settings
 from ..logging_setup import get_logger, is_dev_mode
 from . import backtests as bt
@@ -105,6 +108,11 @@ class SettingsRequest(BaseModel):
     notify_toast_enabled: bool | None = None  # notifications (user 2026-12-18)
     notify_browser_enabled: bool | None = None
     notify_sound_enabled: bool | None = None
+    trade_console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = none
+
+
+class ConsoleProbeRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=500)
 
 
 class BacktestRequest(BaseModel):
@@ -264,7 +272,9 @@ def _range(from_: str | None, to: str | None) -> tuple[dt.date, dt.date]:
 # ------------------------------------------------------------------------------------------------- app
 
 def create_app(settings: Settings | None = None, manager: SessionManager | None = None,
-               backtests: BacktestManager | None = None) -> FastAPI:
+               backtests: BacktestManager | None = None, *,
+               discover_consoles: Callable[[], list[consoles.Console]] = consoles.discover,
+               probe_console: Callable[[consoles.Console], dict[str, Any]] = consoles.probe) -> FastAPI:
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
     btm = backtests or BacktestManager(settings, mgr.system)
@@ -349,10 +359,36 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     def set_ui_settings(req: SettingsRequest) -> dict[str, Any]:
         if req.preset is not None and req.preset not in system.live_presets:
             raise _bad([f"نسخه «{req.preset}» برای لایو مجاز نیست."])
+        if req.trade_console:  # only a terminal found on this PC, never an arbitrary program path
+            found = consoles.find(req.trade_console, discover_consoles())
+            if found is None:
+                raise _bad(["این کنسول روی سیستم پیدا نشد؛ فهرست کنسول‌ها را تازه کنید."])
+            req.trade_console = found.path
         try:
             return store.write_ui_settings(data_dir, system.name, req.model_dump())
         except store.StoreError as exc:
             raise _bad(exc.messages_fa) from None
+
+    @app.get("/api/consoles")
+    def list_consoles() -> dict[str, Any]:
+        """MT5 consoles on this PC (no connection). ``data_console`` = the terminal of the market data
+        (``MT5_TERMINAL_PATH``); it is shown only: the cache and the server-time offset belong to that broker."""
+        rows = discover_consoles()
+        chosen = store.read_ui_settings(data_dir, system.name)["trade_console"]
+        data = settings.mt5_terminal_path
+        return {"consoles": [{**c.to_dict(), "is_data": bool(data) and consoles.path_key(c.path) == consoles.path_key(data),
+                              "is_trade": bool(chosen) and consoles.path_key(c.path) == consoles.path_key(chosen)}
+                             for c in rows],
+                "data_console": data, "trade_console": chosen,
+                "trade_console_missing": bool(chosen) and consoles.find(chosen, rows) is None}
+
+    @app.post("/api/consoles/probe")
+    def probe_account(req: ConsoleProbeRequest) -> dict[str, Any]:
+        """Account type of one RUNNING console (read-only, separate process; masked login)."""
+        found = consoles.find(req.path, discover_consoles())
+        if found is None:
+            raise _bad(["این کنسول روی سیستم پیدا نشد؛ فهرست کنسول‌ها را تازه کنید."])
+        return probe_console(found)
 
     @app.post("/api/session/stop", response_model=StatusResponse)
     def stop() -> dict[str, Any]:
