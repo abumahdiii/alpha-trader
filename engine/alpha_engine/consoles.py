@@ -18,6 +18,7 @@ with no login/password (attach only). Only a masked login leaves it; balance and
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -178,6 +179,8 @@ def read_account(path: str, adapter: Any) -> dict[str, Any]:
             return {"ok": False, "error_fa": "کنسول دیگری پاسخ داد؛ نوع حساب این کنسول معلوم نشد."}
         return {"ok": True, "company": str(getattr(acc, "company", "") or ""),
                 "server": str(getattr(acc, "server", "") or ""), "login_masked": mask_login(getattr(acc, "login", None)),
+                # binds a permission to login + server (trade_permission.py); kept on this PC, not shown on the page
+                "account_key": hashlib.sha256(f"{getattr(acc, 'server', '')}|{getattr(acc, 'login', '')}".encode()).hexdigest(),
                 "trade_mode": TRADE_MODES.get(getattr(acc, "trade_mode", None), "unknown"),
                 "margin_mode": MARGIN_MODES.get(getattr(acc, "margin_mode", None), "unknown"),
                 "connected": bool(getattr(term, "connected", False)),

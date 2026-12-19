@@ -221,6 +221,7 @@
     <div class="topbar">
       <div class="chips" id="chips"><span class="chip">در حال بارگذاری…</span></div>
       <button id="checkBtn" title="قیمت لحظه‌ای را از MT5 بگیر و وضعیت را همین الان به‌روز کن">⟳ بررسی همین الان</button>
+      <button id="tradeStop" style="display:none;background:var(--sell-bg);color:var(--sell)" title="اجازه معامله همین حالا خاموش می‌شود؛ جلسه فقط با سیگنال ادامه می‌دهد">⛔ توقف فوری معامله</button>
       <button class="primary" id="runBtn" title="جلسه با نسخه و فایل بلوکِ انتخاب‌شده در تنظیمات شروع می‌شود">▶ شروع</button>
     </div>
 
@@ -397,7 +398,10 @@
             <div class="panel-h"><h3>کنسول‌های MT5</h3><span class="spacer"></span><button class="ghost" id="conRefresh">تازه‌سازی فهرست</button></div>
             <div class="panel-b">
               <div id="conList"></div>
-              <span class="hint muted" style="font-size:12px">«بررسی حساب» فقط نوع حساب کنسول باز را می‌خواند و چیزی را تغییر نمی‌دهد؛ رمز پرسیده نمی‌شود. کنسول معامله فعلا فقط ذخیره می‌شود: برنامه هیچ سفارشی نمی‌فرستد. کنسول داده از فایل تنظیمات موتور می‌آید.</span>
+              <span class="hint muted" style="font-size:12px">«بررسی حساب» فقط نوع حساب کنسول باز را می‌خواند و چیزی را تغییر نمی‌دهد؛ رمز پرسیده نمی‌شود. کنسول داده از فایل تنظیمات موتور می‌آید.</span>
+              <h4 style="margin:18px 0 4px;font-size:13.5px">حالت کار</h4>
+              <div id="tradeMode"></div>
+              <span class="hint muted" style="font-size:12px">بخش ارسال سفارش هنوز ساخته نشده است: این اجازه فقط ثبت می‌شود و برنامه هیچ سفارشی نمی‌فرستد.</span>
             </div>
           </div>
           <div class="panel">
@@ -502,7 +506,7 @@ function showPage(p) {
   if (p === "summary") loadSummary();
   if (p === "journal") loadDay();
   if (p === "backtest") btEnter();
-  if (p === "settings") loadConsoles();
+  if (p === "settings") { loadConsoles(); loadTrade(); }
 }
 for (const b of document.querySelectorAll("#menu button")) b.addEventListener("click", () => showPage(b.dataset.page));
 for (const b of document.querySelectorAll("#termTabs button[data-t]")) b.addEventListener("click", () => {
@@ -526,6 +530,7 @@ function renderStatus(st) {
   if (st.last_error) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(st.last_error)}">خطا</span>`);
   $("chips").innerHTML = c.join("");
   $("checkBtn").disabled = !(st.running && st.mode === "live");
+  $("tradeStop").style.display = st.trade_session ? "" : "none";
   const rb = $("runBtn"); if (!rb.dataset.busy) { rb.textContent = st.running ? "■ توقف" : "▶ شروع";
     rb.className = st.running ? "danger" : "primary"; }
   $("sessState").textContent = st.running ? `در حال اجرا از ${hmZ(st.started_wall_utc || st.started_at_utc)} — ${st.blocks_file || ""}` :
@@ -1013,10 +1018,46 @@ $("conList").addEventListener("click", async (ev) => {
 $("conList").addEventListener("change", async (ev) => {
   if (ev.target.name !== "conTrade") return;
   const c = ev.target.value === "" ? null : CON.rows[Number(ev.target.value)];
-  try { S.settings = await post("/api/settings", { trade_console: c ? c.path : "" }); toast(c ? "کنسول معامله ذخیره شد (هیچ سفارشی فرستاده نمی‌شود)." : "کنسول معامله پاک شد.", "ok"); }
+  try { S.settings = await post("/api/settings", { trade_console: c ? c.path : "" }); toast(c ? "کنسول معامله ذخیره شد." : "کنسول معامله پاک شد.", "ok"); }
   catch (e) { toast(e.message, "err"); }
-  loadConsoles();
+  loadConsoles(); loadTrade();
 });
+// work mode (roadmap E4): signal only / may trade. Bookkeeping only, no orders exist yet
+function accText(a) { return a ? `<span class="tag ${a.trade_mode === "real" ? "act" : "move"}">${CON_TYPE[a.trade_mode] || CON_TYPE.unknown}</span> ${esc(a.company || "")} · <span dir="ltr">${esc(a.server || "")} ${esc(a.login_masked || "")}</span>` : ""; }
+function renderTrade(t) {
+  const on = t.mode === "may_trade";
+  $("tradeMode").innerHTML = `<p style="margin:4px 0 8px"><b>${on ? "اجازه معامله" : "فقط سیگنال"}</b> ${on ? accText(t.account) : ""}</p>
+    <div class="row">${on ? '<button id="tmOff">برگشت به فقط سیگنال</button>' : '<button id="tmOn">روشن کردن اجازه معامله…</button>'}
+    ${t.saved ? '<button class="ghost" id="tmForget">لغو اجازه ذخیره‌شده</button>' : ""}
+    <span class="hint">${on ? (t.saved ? "اجازه برای سشن‌های بعدی همین حساب ذخیره شده است." : "در شروع هر سشن یک بار پرسیده می‌شود.") : "پیش‌فرض برنامه است."}</span></div>`;
+}
+async function loadTrade() { try { renderTrade(await api("/api/trade")); } catch (e) { toast(e.message, "err"); } }
+async function tradeOff() {
+  try { renderTrade(await post("/api/trade/off")); toast("اجازه معامله خاموش شد؛ فقط سیگنال.", "ok"); renderStatus(await api("/api/status")); }
+  catch (e) { toast("خاموش نشد:\n" + e.message, "err"); }
+}
+async function tradeOn() {
+  const c = CON.rows.find((x) => x.is_trade); if (!c) { toast("اول کنسول معامله را انتخاب کنید.", "err"); return; }
+  if (!c.running) { toast("کنسول معامله باز نیست؛ آن را باز و لاگین کنید و «تازه‌سازی فهرست» را بزنید.", "err"); return; }
+  toast("در حال خواندن حساب…"); let i;
+  try { i = await post("/api/consoles/probe", { path: c.path }); } catch (e) { toast(e.message, "err"); return; }
+  if (!i.ok) { toast(i.error_fa, "err"); return; }
+  const type = CON_TYPE[i.trade_mode] || CON_TYPE.unknown; const demo = i.trade_mode === "demo";
+  openModal("اجازه معامله", `<p style="font-size:26px;font-weight:700;margin:0;text-align:center;color:${demo ? "var(--buy)" : "var(--sell)"}">${type}</p>
+    <p style="margin:0;text-align:center">${esc(i.company)}<br><span dir="ltr">${esc(i.server)} ${esc(i.login_masked || "")}</span></p>
+    <label class="choice"><input type="checkbox" id="tmOk"> بررسی کردم، این حساب <b>${type}</b> است و اجازه معامله می‌دهم.</label>
+    ${demo ? "" : '<div class="field"><label>۴ رقم آخر شماره حساب</label><input id="tmLast" inputmode="numeric" maxlength="4" autocomplete="off"></div>'}`, async () => {
+    if (!$("tmOk").checked) { toast("اول نوع حساب را تایید کنید.", "err"); return "keep"; }
+    renderTrade(await post("/api/trade/enable", { confirmed: true, trade_mode: i.trade_mode, login_masked: i.login_masked || "", last4: $("tmLast") ? $("tmLast").value : "" }));
+    toast("اجازه معامله ثبت شد؛ در شروع سشن پرسیده می‌شود.", "ok");
+  }, { okText: "اجازه می‌دهم" });
+}
+$("tradeMode").addEventListener("click", async (ev) => {
+  if (ev.target.id === "tmOn") return tradeOn();
+  if (ev.target.id === "tmOff") return tradeOff();
+  if (ev.target.id === "tmForget") { try { renderTrade(await post("/api/trade/forget")); toast("از سشن بعدی دوباره پرسیده می‌شود.", "ok"); } catch (e) { toast(e.message, "err"); } }
+});
+$("tradeStop").addEventListener("click", tradeOff);
 function settingsBody() { return { preset: $("preset").value || null, blocks_file: $("blocksFile").value || null,
   initial_balance: Number($("balance").value), max_open_risk_pct: Number($("riskPct").value), display_tz: $("displayTz").value,
   risk_pct: $("sigRisk").value === "" ? null : Number($("sigRisk").value),
@@ -1054,11 +1095,28 @@ async function startSession() {
   if (!body.blocks_file) { toast("اول در تنظیمات فایل بلوک را بارگذاری یا انتخاب کنید.", "err"); showPage("settings"); return; }
   try { S.settings = await post("/api/settings", settingsBody()); }  // the session reads its stop rules from the saved settings
   catch (e) { toast("تنظیمات ذخیره نشد:\n" + e.message, "err"); showPage("settings"); return; }
-  body.resume = "ask"; body.day_account = "ask";
+  body.resume = "ask"; body.day_account = "ask"; body.trade = "ask";
   const r = await post("/api/session/start", body);
   if (r.choice_needed) return askResume(body, r.choice_needed);
   if (r.day_account_choice) return askDayAccount(body, r.day_account_choice);
+  if (r.trade_choice) return askTrade(body, r.trade_choice);
   started(r, body);
+}
+// "may trade" is on and not saved (or the console is not usable): asked last, once per session (user 2026-12-18)
+function askTrade(body, c) {
+  const html = c.available ? `<p>این سشن روی کنسول زیر وارد معامله شود؟</p><p>${accText(c.account)}</p>
+    <label class="choice"><input type="radio" name="trd" value="no" checked> <b>نه، فقط سیگنال</b></label>
+    <label class="choice"><input type="radio" name="trd" value="yes"> <b>بله، اجازه معامله دارد</b></label>
+    <label><input type="checkbox" id="trdSave"> برای سشن‌های بعدی هم ذخیره شود</label>
+    <p class="muted" style="font-size:12px">بخش ارسال سفارش هنوز ساخته نشده است؛ فعلا فقط اجازه ثبت می‌شود.</p>`
+    : `<p><b>این سشن نمی‌تواند وارد معامله شود.</b></p><p>${esc(c.reason_fa)}</p><p>${accText(c.account)}</p><p>فقط با سیگنال شروع شود؟</p>`;
+  openModal("اجازه معامله این سشن", html, async () => {
+    body.trade = c.available ? document.querySelector('input[name="trd"]:checked').value : "no";
+    body.trade_remember = body.trade === "yes" && $("trdSave").checked;
+    const r = await post("/api/session/start", body);
+    if (r.trade_choice) { askTrade(body, r.trade_choice); return "keep"; }
+    started(r, body);
+  }, { okText: c.available ? "شروع" : "شروع فقط با سیگنال" });
 }
 function started(r, body) {
   renderStatus(r); S.events = [];
@@ -1079,6 +1137,7 @@ function askResume(body, c) {
     body.resume = document.querySelector('input[name="resume"]:checked').value;
     const r = await post("/api/session/start", body);
     if (r.day_account_choice) { askDayAccount(body, r.day_account_choice); return "keep"; }
+    if (r.trade_choice) { askTrade(body, r.trade_choice); return "keep"; }
     started(r, body);
   }, { okText: "شروع" });
 }
@@ -1095,6 +1154,7 @@ function askDayAccount(body, c) {
   openModal("کدام حساب؟", html, async () => {
     body.day_account = document.querySelector('input[name="dayAcc"]:checked').value;
     const r = await post("/api/session/start", body);
+    if (r.trade_choice) { askTrade(body, r.trade_choice); return "keep"; }
     started(r, body);
   }, { okText: "شروع" });
 }

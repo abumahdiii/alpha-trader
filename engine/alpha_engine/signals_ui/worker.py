@@ -242,6 +242,7 @@ class SessionManager:
         self._info: dict[str, Any] = {}
         self._day_guard: dict[str, Any] = {}  # shared daily account limit of the current session ({} = off)
         self._mt5: dict[str, Any] = {"state": "not_used"}
+        self._trade: dict[str, Any] | None = None  # trade permission of the current session (None = signal only)
         self._handler: _ErrorHandler | None = None
 
     @property
@@ -255,7 +256,9 @@ class SessionManager:
     def start(self, *, preset: str, blocks_file: str, mode: str = "live", replay_date: str | None = None,
               from_time: str | None = None, symbol: str | None = None,
               overrides: dict[str, Any] | None = None, resume: str = "fresh",
-              day_loss_pct: float | None = None, day_account: str = "ask") -> dict[str, Any]:
+              day_loss_pct: float | None = None, day_account: str = "ask",
+              trade_gate: Callable[[], tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
+              ) -> dict[str, Any]:
         """``resume`` (live only; user decision 2026-12-11): ``fresh`` = start from now; ``continue`` = continue the
         day's latest session (same orders, busy blocks, open risk, daily counts); ``ask`` = when that session left
         orders/positions open, start nothing and return ``choice_needed`` so the page can ask the user.
@@ -263,7 +266,10 @@ class SessionManager:
         ``day_account`` (user decision 2026-12-15; only with ``day_loss_pct`` and earlier sessions that day, never on
         "continue", which keeps the continued session's group): ``ask`` = return ``day_account_choice`` so the page
         asks which account this session is for; ``new`` = another account (own group, from zero); a group id = the
-        same account as that group (refused when its limit is already used)."""
+        same account as that group (refused when its limit is already used).
+        ``trade_gate`` (live only, roadmap E4) is called last, when nothing else is left to ask: it returns
+        ``(permission, question)``; a question starts nothing and is returned as ``trade_choice``. The permission is
+        only recorded for this session: nothing in the app sends orders."""
         with self._lock:
             if resume not in ("fresh", "continue", "ask"):
                 raise StartRefused([f"حالت شروع نامعتبر: {resume}"])
@@ -355,7 +361,13 @@ class SessionManager:
                                                          **self._day_kwargs(day_guard))
             except LiveRefused as exc:
                 raise StartRefused(exc.messages_fa) from None
+            permission: dict[str, Any] | None = None
+            if replay_day is None and trade_gate is not None:
+                permission, question = trade_gate()
+                if question is not None:
+                    return {**self.status(), "trade_choice": question}
             notifier.session_id = runner.journal.session_id
+            self._trade = permission
             self._stop.clear()
             self._wake.clear()
             self._refresh.clear()
@@ -597,6 +609,20 @@ class SessionManager:
         if is_dev_mode():
             logger.debug("signals ui: session %s ended (%s)", self._info.get("session_id"), reason)
 
+    # ---------------------------------------------------------------------------- trade permission
+    @property
+    def trade_permission(self) -> dict[str, Any] | None:
+        """Permission of the RUNNING session (None = signal only)."""
+        return self._trade if self.running() else None
+
+    def revoke_trade(self) -> bool:
+        """The running session continues as signal only; True when it had a permission."""
+        had, self._trade = self.trade_permission is not None, None
+        if had:
+            self.log.add("session", "اجازه معامله این جلسه لغو شد؛ جلسه فقط با سیگنال ادامه دارد.", "",
+                         session_id=self._info.get("session_id"))
+        return had
+
     # ------------------------------------------------------------------------------------- stop
     def stop(self, timeout: float = 15.0) -> dict[str, Any]:
         thread = self._thread
@@ -641,6 +667,9 @@ class SessionManager:
             "polls": st.polls, "daily_stop": False, "daily_stop_days": [], "virtual_pnl_today": 0.0,
             "suggestions_today": 0, "processed_until_utc": None, "market": None, "overrides": {},
             "day_guard": {"enabled": False},
+            # like ``mt5``: never the server name here
+            "trade_session": ({k: self._trade["account"].get(k) for k in ("company", "login_masked", "trade_mode")}
+                              if running and self._trade else None),
         }
         if runner is not None:
             try:

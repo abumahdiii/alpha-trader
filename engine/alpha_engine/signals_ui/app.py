@@ -13,6 +13,8 @@ Endpoints (JSON unless noted):
 * ``GET /api/settings`` / ``POST /api/settings`` -- the settings page (preset, block file, balance, risk budget);
 * ``GET /api/consoles`` (MT5 terminals on this PC, no connection) / ``POST /api/consoles/probe`` (account type of a
   running one, read-only, in a child process; :mod:`alpha_engine.consoles`);
+* ``GET /api/trade``, ``POST /api/trade/enable`` / ``off`` / ``forget`` -- the work mode (signal only / may trade) and the
+  saved session permission (:mod:`alpha_engine.trade_permission`). Permission bookkeeping only: no orders exist;
 * ``GET /api/events?after=<seq>`` -- new alerts and console lines;
 * ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
@@ -48,6 +50,7 @@ from pydantic import BaseModel, Field
 from .. import consoles
 from ..config import Settings, get_settings
 from ..logging_setup import get_logger, is_dev_mode
+from ..trade_permission import MAY_TRADE, PermissionRefused, TradePermission
 from . import backtests as bt
 from . import store
 from .backtest_jobs import BacktestManager
@@ -75,6 +78,9 @@ class StartRequest(BaseModel):
     # which account the session is for when the shared daily limit is on and the day had sessions already:
     # "ask" (default: answer with day_account_choice), "new" (another account, from zero) or a day group id
     day_account: str = Field(default="ask", min_length=1, max_length=64)
+    # may this live session trade? "no" (default) = signal only, "ask" = answer with trade_choice unless saved
+    trade: Literal["no", "ask", "yes"] = "no"
+    trade_remember: bool = False  # with "yes": save the permission for later sessions of the same account
 
     model_config = {"populate_by_name": True}
 
@@ -109,6 +115,15 @@ class SettingsRequest(BaseModel):
     notify_browser_enabled: bool | None = None
     notify_sound_enabled: bool | None = None
     trade_console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = none
+
+
+class TradeEnableRequest(BaseModel):
+    """What the user saw and confirmed; compared with a fresh probe of the trade console."""
+
+    confirmed: bool
+    trade_mode: str = Field(max_length=20)
+    login_masked: str = Field(max_length=40)
+    last4: str = Field(default="", max_length=8)
 
 
 class ConsoleProbeRequest(BaseModel):
@@ -174,6 +189,8 @@ class StatusResponse(BaseModel):
     polls: int = 0
     daily_stop: bool = False
     choice_needed: dict[str, Any] | None = None  # start refused until the user picks continue/fresh
+    trade_choice: dict[str, Any] | None = None  # start waits for "may this session trade?" ({available, account, ...})
+    trade_session: dict[str, Any] | None = None  # account the running session may trade on (None = signal only)
     day_account_choice: dict[str, Any] | None = None  # start waits for "which account?" ({pct, groups: [...]})
     daily_stop_days: list[str] = []
     virtual_pnl_today: float = 0.0
@@ -291,6 +308,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     app.state.backtests = btm
     data_dir = Path(settings.data_dir)
     system = mgr.system
+    permission = TradePermission(store.live_dir(data_dir, system.name) / "trade_permission.json",
+                                 discover=discover_consoles, probe=probe_console)
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:
@@ -339,11 +358,16 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             overrides = store.session_overrides(system, req.preset, saved,
                                                 {"initial_balance": req.initial_balance,
                                                  "max_open_risk_pct": req.max_open_risk_pct})
-            return mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
+            result = mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
                              replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
                              resume=req.resume,
                              day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None,
-                             day_account=req.day_account)
+                             day_account=req.day_account,
+                             trade_gate=lambda: permission.session_gate(req.trade, remember=req.trade_remember))
+            if mgr.trade_permission is not None and permission.view()["mode"] != MAY_TRADE:
+                mgr.revoke_trade()  # switched off in the instant between the gate and the start
+                return mgr.status()
+            return result
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 
@@ -365,9 +389,12 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                 raise _bad(["این کنسول روی سیستم پیدا نشد؛ فهرست کنسول‌ها را تازه کنید."])
             req.trade_console = found.path
         try:
-            return store.write_ui_settings(data_dir, system.name, req.model_dump())
+            saved = store.write_ui_settings(data_dir, system.name, req.model_dump())
         except store.StoreError as exc:
             raise _bad(exc.messages_fa) from None
+        if req.trade_console is not None and permission.console_changed(saved["trade_console"]):
+            mgr.revoke_trade()  # the permission belonged to the other console
+        return saved
 
     @app.get("/api/consoles")
     def list_consoles() -> dict[str, Any]:
@@ -388,7 +415,33 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         found = consoles.find(req.path, discover_consoles())
         if found is None:
             raise _bad(["این کنسول روی سیستم پیدا نشد؛ فهرست کنسول‌ها را تازه کنید."])
-        return probe_console(found)
+        return {k: v for k, v in probe_console(found).items() if k != "account_key"}
+
+    @app.get("/api/trade")
+    def trade_view() -> dict[str, Any]:
+        return permission.view()
+
+    @app.post("/api/trade/enable")
+    def trade_enable(req: TradeEnableRequest) -> dict[str, Any]:
+        if not req.confirmed:
+            raise _bad(["برای روشن کردن «اجازه معامله» باید نوع حساب را تایید کنید."])
+        try:
+            return permission.enable(store.read_ui_settings(data_dir, system.name)["trade_console"],
+                                     confirmed_type=req.trade_mode, login_masked=req.login_masked, last4=req.last4)
+        except PermissionRefused as exc:
+            raise _bad([exc.message_fa]) from None
+
+    @app.post("/api/trade/off")
+    def trade_off() -> dict[str, Any]:
+        """Instant stop: signal only from now on, also for the running session."""
+        view = permission.disable()
+        mgr.revoke_trade()
+        return view
+
+    @app.post("/api/trade/forget")
+    def trade_forget() -> dict[str, Any]:
+        """Drop the saved session permission: the next session asks again (the running one keeps its answer)."""
+        return permission.set_saved(False)
 
     @app.post("/api/session/stop", response_model=StatusResponse)
     def stop() -> dict[str, Any]:
