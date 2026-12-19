@@ -202,8 +202,8 @@ class BacktestManager:
             "system": self.system.name, "system_version": self.system.version, "preset": preset,
             "preset_name_fa": self.system.preset_names_fa.get(preset), "symbol": symbol, "day": day.isoformat(),
             "tz": tz, "start_local": start_local, "end_local": end_local, "signal_only": True,
-            "settings_snapshot": {k: saved.get(k) for k in store.UI_SETTINGS_DEFAULTS if k not in ("preset",
-                                                                                               "blocks_file")},
+            "settings_snapshot": {k: saved.get(k) for k in store.UI_SETTINGS_DEFAULTS if k not in ("preset", "blocks_file",
+                                                                                               "trade_console")},
             "overrides": overrides, "settings_key": _settings_key({**overrides, "day_loss_pct": day_loss_pct}),
             "day_loss_pct": day_loss_pct or None, "blocks_pref": blocks_pref,
         }

@@ -74,7 +74,10 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "no_hedge_enabled": False,
                                         # notifications (user 2026-12-18): each one can be switched off entirely
                                         "notify_toast_enabled": True, "notify_browser_enabled": True,
-                                        "notify_sound_enabled": True}
+                                        "notify_sound_enabled": True,
+                                        # MT5 console the user picked for trading (roadmap E3). Only remembered for
+                                        # now: nothing sends orders; "" = none
+                                        "trade_console": ""}
 # session auto-stop rules: (enabled key, value key, min, max, integer?)
 STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_consec_enabled", "stop_consec_count", 1, 100, True),
@@ -207,6 +210,8 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
     for key in ("preset", "blocks_file"):
         if key in values and values[key] is not None:
             current[key] = str(values[key])[:200]
+    if values.get("trade_console") is not None:  # "" clears it; the API checks that the console exists
+        current["trade_console"] = str(values["trade_console"])[:500]
     for flag in SETTINGS_FLAGS:
         if values.get(flag) is not None:
             current[flag] = bool(values[flag])
