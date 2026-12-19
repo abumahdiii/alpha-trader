@@ -56,6 +56,9 @@ with reason ``TRAIL``. The open-risk budget counts the CURRENT risk of a positio
 Market close (:class:`~alpha_engine.systems.orders.ClosePosition`): the position is closed at the OPEN of the
 next fill bar (before that bar's SL/TP checks), with the action's reason; ignored if it already exited.
 
+Stop-loss move (:class:`~alpha_engine.systems.orders.ModifyPosition`): tightens the SL of an open position, never
+loosens it. Requested during a fill bar it is applied at the END of that bar (acts from the next one).
+
 Live minute updates (:meth:`SystemSession.advance`): the fill bars of the decision bar that is still forming may
 be processed as soon as they close (exits, fills, expiries) -- they come before that decision bar's decision in
 the batch order too, so the trades are the same as one batch ``sync``.
@@ -100,6 +103,7 @@ from .orders import (
     Expired,
     Filled,
     Modified,
+    ModifyPosition,
     OrderView,
     PlaceOrder,
     PositionView,
@@ -204,6 +208,8 @@ class SystemSession:
         self._decision_cursor_ns = self._start_ns  # decision bars with open < this are done
         self._last_decision_close_ns: int | None = None
         self._pending_closes: dict[int, tuple[str, int]] = {}  # position id -> (reason, first fill bar open ns)
+        self._in_bar = False  # a fill bar is being processed
+        self._pending_sl: list[ModifyPosition] = []  # SL moves requested during the current fill bar
         # trail groups: group -> (member position ids, best favourable price since the members last changed)
         self._group_best: dict[str, tuple[tuple[int, ...], float]] = {}
         self._last_bar: tuple[int, float] | None = None  # (open ns, close) of the last processed fill bar
@@ -452,8 +458,32 @@ class SystemSession:
                                      action.reason)
                 elif self._dev:
                     logger.debug("close ignored: position %d is not open", action.position_id)
+            elif isinstance(action, ModifyPosition):
+                if self._in_bar:
+                    self._pending_sl.append(action)
+                else:
+                    self._move_sl(action, at_ns)
             else:
                 raise TypeError(f"unknown action {action!r}")
+
+    def _move_sl(self, action: ModifyPosition, at_ns: int) -> None:
+        pos = self._positions.get(action.position_id)
+        sl = round(float(action.sl), self.costs.digits)
+        if pos is None or (pos.sl is not None and (sl - pos.sl) * side_sign(pos.order.side) <= EPS):
+            if self._dev:
+                logger.debug("sl move ignored: position %d -> %.5f (%s)", action.position_id, sl,
+                             "not open" if pos is None else f"current sl {pos.sl}")
+            return
+        prev = pos.sl
+        pos.sl = sl
+        pos.trail_steps += 1
+        if self._dev:
+            logger.debug("sl moved %s pos %d at %s: %s -> %.5f (reached %.2fR)", pos.order.order_id, pos.position_id,
+                         _ts(at_ns), prev, sl, action.reached_r)
+        self._emit(Modified(order_id=pos.order.order_id, position_id=pos.position_id, time=_ts(at_ns),
+                            side=pos.order.side, reached_r=float(action.reached_r),
+                            level=sl if action.level is None else float(action.level), sl=sl, tp=pos.tp, prev_sl=prev,
+                            prev_tp=pos.tp, tag=pos.order.tag, ref=pos.order.ref), at_ns)
 
     def _hedges(self, side: str) -> bool:
         """True when the "no hedging" rule is on and a position of the opposite side is open."""
@@ -495,6 +525,7 @@ class SystemSession:
 
     def _fill_bar(self, t: int, o: float, h: float, l: float, c: float, spread_points: int) -> None:  # noqa: E741
         self.fill_bars += 1
+        self._in_bar = True
         # 0) expiries
         for oid in list(self._orders):
             working = self._orders.get(oid)
@@ -545,6 +576,19 @@ class SystemSession:
                     beyond = pos.sl >= pos.entry_price if pos.order.side == "buy" else pos.sl <= pos.entry_price
                     # filled at/through an absolute stop: out at the fill price (never a phantom gain)
                     self._close(pos, t, pos.entry_price if beyond else pos.sl, EXIT_SL, ambiguous=not beyond)
+        # 3) SL moves requested during this bar act from the next one (several for one position: the tightest wins)
+        self._in_bar = False
+        moves, self._pending_sl = self._pending_sl, []
+        best: dict[int, ModifyPosition] = {}
+        for m in moves:
+            pos_m = self._positions.get(m.position_id)
+            if pos_m is None:
+                continue
+            old = best.get(m.position_id)
+            if old is None or (m.sl - old.sl) * side_sign(pos_m.order.side) > 0:
+                best[m.position_id] = m
+        for m in best.values():
+            self._move_sl(m, t)
         self._last_bar = (t, float(c))
 
     def _activation_distance(self, order: PlaceOrder, h: float, l: float) -> float:  # noqa: E741

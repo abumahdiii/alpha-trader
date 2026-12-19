@@ -100,11 +100,12 @@ from ..orders import (
     Expired,
     Filled,
     Modified,
+    ModifyPosition,
     PlaceOrder,
     RTrail,
 )
 from .inputs import BlockSet, PriceBlock, combine_block_sets, load_block_set
-from .state import BlockState, BreakDir, PriceBlocksState
+from .state import BlockState, ExitPart, BreakDir, PriceBlocksState
 
 logger = get_logger(__name__)
 
@@ -295,6 +296,14 @@ SCHEMA = ParamSchema([
     ParamSpec(name="exit_runner", type="bool", default=False, label_fa="خروج چندبخشی: یک بخش اضافه بدون حد سود"),
     ParamSpec(name="exit_fixed_sl", type="bool", default=False,
               label_fa="خروج چندبخشی: حد ضرر ثابت (بدون حد ضرر پله‌ای)"),
+    # v14 (2026-12-19, roadmap E2): SL steps driven by the TP of the parts. With the default R-step trail the SL is
+    # already past these levels, so they only matter with a fixed SL (or a slower trail)
+    ParamSpec(name="split_be_after_quick", type="bool", default=False,
+              label_fa="سبک ترکیبی: سربه‌سر شدن بخش دوم بعد از حد سود بخش سریع"),
+    ParamSpec(name="exit_be_steps", type="bool", default=False,
+              label_fa="خروج چندبخشی: بالا رفتن حد ضرر با هر حد سود",
+              description_fa="بعد از حد سود بخش اول، حد ضرر بقیه به نقطه ورود می‌رود؛ بعد از هر بخش بعدی، به حد سود "
+                             "بخش قبلی"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
@@ -451,7 +460,7 @@ PRESET_HINTS_FA: dict[str, str] = {
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 13
+    version: ClassVar[int] = 14
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -1171,6 +1180,9 @@ class PriceBlocksSystem(TradingSystem):
 
     # -------------------------------------------------------------------------------------- events
     def on_event(self, state: PriceBlocksState, event: Event) -> list[Action]:
+        return _part_sl_moves(state, event) + self._block_event(state, event)
+
+    def _block_event(self, state: PriceBlocksState, event: Event) -> list[Action]:
         bs = state.by_id.get(event.ref)
         if bs is None:
             return []
@@ -1370,6 +1382,8 @@ def _split_orders(state: PriceBlocksState, actions: list[Action]) -> list[Action
         state.quick_ids.add(twin.order_id)
         main = dataclasses.replace(a, volume=rest, meta={**dict(a.meta), "split": "trail"})
         state.by_id[a.ref].ladder_orders.append(twin.order_id)
+        if p.get("split_be_after_quick"):
+            _register_parts(state, [(main, None), (twin, rr)])
         out.extend((main, twin))
     return out
 
@@ -1412,12 +1426,52 @@ def _exit_parts(state: PriceBlocksState, actions: list[Action]) -> list[Action]:
         out.append(dataclasses.replace(a, volume=round(last_u * 0.01, 2), tp=None, tp_distance=None,
                                        tp_r_multiple=last_lv, trail=runner_trail if last_lv is None else tp_trail,
                                        meta=meta_last))
+        placed: list[tuple[PlaceOrder, float | None]] = [(out[-1], last_lv)]  # type: ignore[list-item]
         for lv, u in extra:
             twin = dataclasses.replace(a, order_id=state.next_order_id(a.tag, a.ref), volume=round(u * 0.01, 2),
                                        tp=None, tp_distance=None, tp_r_multiple=lv, trail=tp_trail, trail_group=None,
                                        meta={**dict(a.meta), "split": f"tp{lv:g}"})
             state.by_id[a.ref].ladder_orders.append(twin.order_id)
             out.append(twin)
+            placed.append((twin, lv))
+        if p.get("exit_be_steps"):
+            _register_parts(state, placed)
+    return out
+
+
+def _register_parts(state: PriceBlocksState, parts: list[tuple[PlaceOrder, float | None]]) -> None:
+    """Remember the parts of one entry (the first is the original order) for :func:`_part_sl_moves`."""
+    levels = sorted(lv for _, lv in parts if lv is not None)
+    for order, lv in parts:
+        below = [x for x in levels if lv is not None and x < lv - EPS]
+        state.exit_parts[order.order_id] = ExitPart(root=parts[0][0].order_id, level=lv,
+                                                    sl_after_r=below[-1] if below else 0.0, tp_reason=order.tp_reason)
+
+
+def _part_sl_moves(state: PriceBlocksState, event: Event) -> list[Action]:
+    """v14 SL steps: when a part closes at its TP, the open parts of the same entry get their SL one step up.
+
+    The first TP moves it to the entry, each later TP to the previous part's TP level. Worked example (buy 3800, SL
+    3795, plan 1_2_3): TP 3805 hit -> SL of the others 3800; TP 3810 hit -> SL of the last part 3805."""
+    part = state.exit_parts.get(event.order_id)
+    if part is None:
+        return []
+    if isinstance(event, Filled):
+        part.position_id, part.entry, part.sl = event.position_id, event.price, event.sl
+        part.sign = 1 if event.side == "buy" else -1
+        return []
+    if not isinstance(event, (Exited, Cancelled, Expired)):
+        return []
+    del state.exit_parts[event.order_id]
+    if not isinstance(event, Exited) or event.reason != part.tp_reason or part.level is None:
+        return []
+    out: list[Action] = []
+    for x in state.exit_parts.values():
+        if x.root != part.root or x.position_id is None or x.sl is None:
+            continue
+        r = abs(x.entry - x.sl)
+        out.append(ModifyPosition(x.position_id, round(x.entry + x.sign * part.sl_after_r * r, state.digits),
+                                  reached_r=part.level, level=round(x.entry + x.sign * part.level * r, state.digits)))
     return out
 
 
