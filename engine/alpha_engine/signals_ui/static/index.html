@@ -214,14 +214,14 @@
       <button data-page="summary"><span class="ico">∑</span>خلاصه و تاریخچه</button>
       <button data-page="settings"><span class="ico">⚙</span>تنظیمات</button>
     </nav>
-    <div class="side-foot"><b>فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.</b><br>پوزیشن را خودتان در متاتریدر باز و بسته کنید.</div>
+    <div class="side-foot" id="sideFoot"><b>فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.</b><br>پوزیشن را خودتان در متاتریدر باز و بسته کنید.</div>
   </aside>
 
   <div class="main">
     <div class="topbar">
       <div class="chips" id="chips"><span class="chip">در حال بارگذاری…</span></div>
       <button id="checkBtn" title="قیمت لحظه‌ای را از MT5 بگیر و وضعیت را همین الان به‌روز کن">⟳ بررسی همین الان</button>
-      <button id="tradeStop" style="display:none;background:var(--sell-bg);color:var(--sell)" title="اجازه معامله همین حالا خاموش می‌شود؛ جلسه فقط با سیگنال ادامه می‌دهد">⛔ توقف فوری معامله</button>
+      <button id="tradeStop" style="display:none;background:var(--sell-bg);color:var(--sell)" title="همین حالا همه سفارش‌ها و پوزیشن‌های برنامه بسته می‌شوند و جلسه فقط با سیگنال ادامه می‌دهد">⛔ توقف فوری معامله</button>
       <button class="primary" id="runBtn" title="جلسه با نسخه و فایل بلوکِ انتخاب‌شده در تنظیمات شروع می‌شود">▶ شروع</button>
     </div>
 
@@ -235,6 +235,7 @@
           <div class="panel kpi"><div class="k">ریسک باز / سقف</div><div class="v ltr num" id="kRisk">-</div><div class="bar"><i id="kRiskBar"></i></div></div>
           <div class="panel kpi"><div class="k">بررسی بعدی</div><div class="v ltr num" id="kNext">-</div><div class="s" id="kNextS">-</div></div>
         </div>
+        <div class="panel" id="realPanel" style="display:none;margin-bottom:12px"></div>
         <div class="row" style="margin-bottom:10px"><h2 style="margin:0">سیگنال‌های فعال</h2><span class="muted" id="activeInfo"></span></div>
         <div class="panel sigs"><div class="tablewrap" id="cards"></div></div>
         <div class="panel term">
@@ -401,7 +402,7 @@
               <span class="hint muted" style="font-size:12px">«بررسی حساب» فقط نوع حساب کنسول باز را می‌خواند و چیزی را تغییر نمی‌دهد؛ رمز پرسیده نمی‌شود. کنسول داده از فایل تنظیمات موتور می‌آید.</span>
               <h4 style="margin:18px 0 4px;font-size:13.5px">حالت کار</h4>
               <div id="tradeMode"></div>
-              <span class="hint muted" style="font-size:12px">بخش ارسال سفارش هنوز ساخته نشده است: این اجازه فقط ثبت می‌شود و برنامه هیچ سفارشی نمی‌فرستد.</span>
+              <span class="hint muted" style="font-size:12px">با «اجازه معامله»، برنامه سیگنال‌ها را خودش در کنسول معامله اجرا می‌کند (فقط بروکر xChief). حجم از عدد کوچک‌ترِ «موجودی» بالا و ارزش واقعی حساب حساب می‌شود. با توقف جلسه یا بستن برنامه، پوزیشن‌های برنامه بسته می‌شوند.</span>
             </div>
           </div>
           <div class="panel">
@@ -455,7 +456,7 @@ const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "ح
 const TRACK = { taken: "وارد شدم (باز)", skipped: "استفاده نکردم", closed: "بسته شد", pending: "-" };
 const TZ_FA = { "Asia/Tehran": "تهران", "Europe/London": "لندن", "UTC": "UTC", "America/New_York": "نیویورک", local: "ساعت ویندوز" };
 const KINDS = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", stop: "توقف", start: "شروع",
-                summary: "خلاصه", session: "جلسه", error: "خطا", log: "سیستم" };
+                summary: "خلاصه", session: "جلسه", trade: "معامله واقعی", error: "خطا", log: "سیستم" };
 const MT5 = { connected: "MT5 وصل", disconnected: "MT5 قطع", connecting: "اتصال…", not_used: "بازپخش (بدون MT5)", error: "خطای MT5" };
 
 // ------------------------------------------------------------------ helpers
@@ -531,6 +532,9 @@ function renderStatus(st) {
   $("chips").innerHTML = c.join("");
   $("checkBtn").disabled = !(st.running && st.mode === "live");
   $("tradeStop").style.display = st.trade_session ? "" : "none";
+  $("sideFoot").innerHTML = st.trade_session ? "<b>معامله خودکار روشن است.</b><br>برنامه خودش پوزیشن باز و بسته می‌کند."
+    : "<b>فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.</b><br>پوزیشن را خودتان در متاتریدر باز و بسته کنید.";
+  renderReal(st);
   const rb = $("runBtn"); if (!rb.dataset.busy) { rb.textContent = st.running ? "■ توقف" : "▶ شروع";
     rb.className = st.running ? "danger" : "primary"; }
   $("sessState").textContent = st.running ? `در حال اجرا از ${hmZ(st.started_wall_utc || st.started_at_utc)} — ${st.blocks_file || ""}` :
@@ -729,8 +733,8 @@ $("jDays").addEventListener("change", () => { if ($("jDays").value) { $("jDate")
 document.addEventListener("click", (ev) => { const c = ev.target.closest("[data-sess]"); if (!c) return;
   $("jSession").value = $("jSession").value === c.dataset.sess ? "" : c.dataset.sess; renderDay(); });
 
-const IMPORTANT = ["order", "exit", "stop", "start", "summary", "error", "session"];
-const JFILTER = { all: null, signals: ["order", "cancel", "expire"], trades: ["fill", "exit", "modify"], errors: ["error", "stop"], system: ["log", "session", "start", "summary"] };
+const IMPORTANT = ["trade", "order", "exit", "stop", "start", "summary", "error", "session"];
+const JFILTER = { all: null, signals: ["order", "cancel", "expire"], trades: ["trade", "fill", "exit", "modify"], errors: ["error", "stop"], system: ["log", "session", "start", "summary"] };
 const JEV_KIND = { daily_stop: "stop", limits_left: "cancel" };
 function dayEvents() {  // events.csv rows of the day -> journal table items
   const d = S.day; if (!d) return []; const sid = $("jSession").value;
@@ -1022,7 +1026,22 @@ $("conList").addEventListener("change", async (ev) => {
   catch (e) { toast(e.message, "err"); }
   loadConsoles(); loadTrade();
 });
-// work mode (roadmap E4): signal only / may trade. Bookkeeping only, no orders exist yet
+// real orders of the permitted session (roadmap E5): last state reported by the executor
+function renderReal(st) {
+  const r = st.trade_live, box = $("realPanel"); box.style.display = r && (st.trade_session || r.left_open) ? "" : "none"; if (!r) return;
+  const rows = (r.positions || []).map((p) => `<tr><td><span class="ltr ${p.side === "buy" ? "pos" : "neg"}">${esc(p.side)}</span></td><td class="ltr num">${fmt(p.volume)}</td>
+    <td class="ltr num">${fmt(p.price)}</td><td class="ltr num">${p.sl ? fmt(p.sl) : "-"}</td><td class="ltr num">${p.tp ? fmt(p.tp) : "-"}</td><td class="ltr num">${money(p.profit)}</td></tr>`)
+    .concat((r.pending || []).map((p) => `<tr class="muted"><td><span class="ltr">${esc(p.side)} limit</span></td><td class="ltr num">${fmt(p.volume)}</td><td class="ltr num">${fmt(p.price)}</td><td colspan="3">در انتظار قیمت</td></tr>`)).join("");
+  box.innerHTML = `<div class="panel-h"><h3>معامله واقعی</h3><span>${accText(st.trade_session)}</span><span class="spacer"></span><span class="muted" style="font-size:12px">${r.utc ? `به‌روزرسانی ${hmsZ(r.utc)}` : ""}</span></div>
+    <div class="panel-b"><div class="row" style="gap:18px;flex-wrap:wrap">
+      <span>ارزش حساب: <b class="ltr num">${r.equity != null ? fmt(r.equity) : "-"}</b></span><span>سود/زیان بسته‌شده جلسه: <b class="ltr num">${r.closed_pnl_session != null ? money(r.closed_pnl_session) : "-"}</b></span>
+      <span>شناور: <b class="ltr num">${r.floating != null ? money(r.floating) : "-"}</b></span><span>لات بازشده، جلسه: <b class="ltr num">${r.lots_session != null ? fmt(r.lots_session) : "-"}</b></span>
+      <span>لات بازشده با برنامه، ۶۰ روز: <b class="ltr num">${r.lots_total != null ? fmt(r.lots_total) : "-"}</b></span><span>فرستاده / ناموفق / ردشده: <b class="ltr num">${r.sent} / ${r.failed} / ${r.skipped}</b></span></div>
+    ${r.left_open ? '<p style="color:var(--sell);font-weight:700">پوزیشن‌ها بسته نشدند؛ همین حالا در کنسول معامله دستی ببندید.</p>' : ""}
+    ${r.error_fa || r.last_error ? `<p style="color:var(--sell);margin:8px 0 0">${esc(r.error_fa || "آخرین خطا: " + r.last_error)}</p>` : ""}
+    ${rows ? `<div class="tablewrap" style="margin-top:8px"><table class="grid"><tr><th>نوع</th><th>حجم</th><th>قیمت</th><th>SL</th><th>TP</th><th>سود/زیان</th></tr>${rows}</table></div>` : '<p class="muted" style="margin:8px 0 0">پوزیشن یا سفارش بازی نیست.</p>'}</div>`;
+}
+// work mode (roadmap E4/E5): signal only / may trade
 function accText(a) { return a ? `<span class="tag ${a.trade_mode === "real" ? "act" : "move"}">${CON_TYPE[a.trade_mode] || CON_TYPE.unknown}</span> ${esc(a.company || "")} · <span dir="ltr">${esc(a.server || "")} ${esc(a.login_masked || "")}</span>` : ""; }
 function renderTrade(t) {
   const on = t.mode === "may_trade";
@@ -1033,7 +1052,10 @@ function renderTrade(t) {
 }
 async function loadTrade() { try { renderTrade(await api("/api/trade")); } catch (e) { toast(e.message, "err"); } }
 async function tradeOff() {
-  try { renderTrade(await post("/api/trade/off")); toast("اجازه معامله خاموش شد؛ فقط سیگنال.", "ok"); renderStatus(await api("/api/status")); }
+  toast("در حال بستن سفارش‌ها و پوزیشن‌های برنامه…");
+  try { renderTrade(await post("/api/trade/off")); const st = await api("/api/status"); renderStatus(st);
+    const bad = st.trade_live && st.trade_live.left_open;
+    toast(bad ? "پوزیشن‌ها بسته نشدند؛ همین حالا در کنسول معامله دستی ببندید." : "اجازه معامله خاموش شد؛ فقط سیگنال.", bad ? "err" : "ok"); }
   catch (e) { toast("خاموش نشد:\n" + e.message, "err"); }
 }
 async function tradeOn() {
@@ -1108,7 +1130,7 @@ function askTrade(body, c) {
     <label class="choice"><input type="radio" name="trd" value="no" checked> <b>نه، فقط سیگنال</b></label>
     <label class="choice"><input type="radio" name="trd" value="yes"> <b>بله، اجازه معامله دارد</b></label>
     <label><input type="checkbox" id="trdSave"> برای سشن‌های بعدی هم ذخیره شود</label>
-    <p class="muted" style="font-size:12px">بخش ارسال سفارش هنوز ساخته نشده است؛ فعلا فقط اجازه ثبت می‌شود.</p>`
+    <p class="muted" style="font-size:12px">با «بله» برنامه خودش سفارش می‌گذارد و می‌بندد. کنسول معامله باید باز و دکمه Algo Trading آن روشن باشد. سفارش باقی‌مانده از اجرای قبلی برنامه بسته می‌شود.</p>`
     : `<p><b>این سشن نمی‌تواند وارد معامله شود.</b></p><p>${esc(c.reason_fa)}</p><p>${accText(c.account)}</p><p>فقط با سیگنال شروع شود؟</p>`;
   openModal("اجازه معامله این سشن", html, async () => {
     body.trade = c.available ? document.querySelector('input[name="trd"]:checked').value : "no";
@@ -1160,8 +1182,10 @@ function askDayAccount(body, c) {
 }
 $("runBtn").addEventListener("click", async () => {
   const rb = $("runBtn"); const running = !!(S.status && S.status.running);
+  if (running && S.status.trade_session && !confirm("با توقف جلسه، همه سفارش‌ها و پوزیشن‌های واقعی برنامه بسته می‌شوند. متوقف شود؟")) return;
   rb.disabled = true; rb.dataset.busy = "1"; rb.textContent = running ? "در حال توقف…" : "در حال شروع…";
-  try { if (running) { renderStatus(await post("/api/session/stop")); toast("جلسه متوقف شد.", "ok"); } else await startSession(); }
+  try { if (running) { const st = await post("/api/session/stop"); renderStatus(st);
+    const bad = st.trade_live && st.trade_live.left_open; toast(bad ? "پوزیشن‌ها بسته نشدند؛ همین حالا در کنسول معامله دستی ببندید." : "جلسه متوقف شد.", bad ? "err" : "ok"); } else await startSession(); }
   catch (e) { toast((running ? "" : "شروع نشد:\n") + e.message, "err"); }
   finally { rb.disabled = false; delete rb.dataset.busy; if (S.status) renderStatus(S.status); }
 });

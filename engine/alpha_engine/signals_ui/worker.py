@@ -63,6 +63,7 @@ from ..systems.live import (
 from ..systems.registry import default_registry
 from ..systems.runner import SystemRunError, load_inputs
 from ..tools.live_system import _parse_hm, build_live_runner, connect_live_feed, load_replay_frames
+from ..trade_bridge import TradeBridge, TradeError
 from . import store
 
 logger = get_logger(__name__)
@@ -221,7 +222,8 @@ class SessionManager:
     def __init__(self, settings: Settings, *, system: TradingSystem | None = None,
                  notifier_factory: Callable[[], Notifier | None] | None = None,
                  adapter_factory: Callable[[], Any] | None = None, replay_speed: float = 0.0,
-                 echo: Any = None, no_toast: bool = False) -> None:
+                 echo: Any = None, no_toast: bool = False,
+                 bridge_factory: Callable[..., TradeBridge] = TradeBridge) -> None:
         sys_obj = system or default_registry.get(DEFAULT_SYSTEM)
         if not isinstance(sys_obj, TradingSystem):
             raise TypeError(f"{DEFAULT_SYSTEM} is not an order-based trading system")
@@ -243,6 +245,8 @@ class SessionManager:
         self._day_guard: dict[str, Any] = {}  # shared daily account limit of the current session ({} = off)
         self._mt5: dict[str, Any] = {"state": "not_used"}
         self._trade: dict[str, Any] | None = None  # trade permission of the current session (None = signal only)
+        self._bridge_factory = bridge_factory
+        self._bridge: TradeBridge | None = None  # real orders of the current (or last) permitted session
         self._handler: _ErrorHandler | None = None
 
     @property
@@ -268,8 +272,9 @@ class SessionManager:
         asks which account this session is for; ``new`` = another account (own group, from zero); a group id = the
         same account as that group (refused when its limit is already used).
         ``trade_gate`` (live only, roadmap E4) is called last, when nothing else is left to ask: it returns
-        ``(permission, question)``; a question starts nothing and is returned as ``trade_choice``. The permission is
-        only recorded for this session: nothing in the app sends orders."""
+        ``(permission, question)``; a question starts nothing and is returned as ``trade_choice``. With a permission
+        the executor is started (E5) and the volumes are sized on the SMALLER of the balance setting and the real
+        equity; a session whose executor does not start is refused, never silently run without trading."""
         with self._lock:
             if resume not in ("fresh", "continue", "ask"):
                 raise StartRefused([f"حالت شروع نامعتبر: {resume}"])
@@ -302,6 +307,14 @@ class SessionManager:
             notifier = UiNotifier(self.log, self._notifier_factory(),
                                   prefs=lambda: store.read_ui_settings(self.data_dir, self.system.name))
             now = pd.Timestamp.now(tz="UTC")
+            built: dict[str, Any] = {}  # arguments of the last build (built again with the real equity when trading)
+
+            def build(**kw: Any) -> tuple[LiveSystemRunner, Any]:
+                built.clear()
+                built.update(preset=preset, symbol=sym, inputs=loaded, settings=self.settings, notifier=notifier,
+                             overrides=overrides, now=now, **kw)
+                return build_live_runner(self.system, **built)
+
             journal_day = replay_day or now.date()
             pct = float(day_loss_pct) if day_loss_pct and float(day_loss_pct) > 0 else 0.0
             own_balance = self._own_balance(preset, overrides)
@@ -312,10 +325,8 @@ class SessionManager:
                 if choice is not None:
                     return {**self.status(), "day_account_choice": choice}
             try:
-                runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
-                                                 settings=self.settings, notifier=notifier, replay_day=replay_day,
-                                                 from_offset=from_offset, start_mode="now", overrides=overrides,
-                                                 now=now, **self._day_kwargs(day_guard))
+                runner, spec = build(replay_day=replay_day, from_offset=from_offset, start_mode="now",
+                                     **self._day_kwargs(day_guard))
                 cand = None
                 if replay_day is None and resume != "fresh":
                     blocks_in = runner.inputs.get("blocks")
@@ -345,20 +356,14 @@ class SessionManager:
                     else:
                         day_guard = {"group": cand.get("day_group") or cand["session_id"]}
                     run_from = pd.Timestamp(cand["run_start_utc"] or cand["started_at_utc"])
-                    runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
-                                                     settings=self.settings, notifier=notifier, start_mode="continue",
-                                                     overrides=overrides, now=now, run_from=run_from,
-                                                     continues=tuple(cand["continues"]),
-                                                     **self._day_kwargs(day_guard))
+                    runner, spec = build(start_mode="continue", run_from=run_from, continues=tuple(cand["continues"]),
+                                         **self._day_kwargs(day_guard))
                 elif replay_day is None:
                     day_guard, choice = self._day_account(pct, own_balance, journal_day, False, day_account)
                     if choice is not None:
                         return {**self.status(), "day_account_choice": choice}
                     if day_guard:  # the runner was built without the limit/group: build it again with them
-                        runner, spec = build_live_runner(self.system, preset=preset, symbol=sym, inputs=loaded,
-                                                         settings=self.settings, notifier=notifier,
-                                                         start_mode="now", overrides=overrides, now=now,
-                                                         **self._day_kwargs(day_guard))
+                        runner, spec = build(start_mode="now", **self._day_kwargs(day_guard))
             except LiveRefused as exc:
                 raise StartRefused(exc.messages_fa) from None
             permission: dict[str, Any] | None = None
@@ -366,8 +371,34 @@ class SessionManager:
                 permission, question = trade_gate()
                 if question is not None:
                     return {**self.status(), "trade_choice": question}
+            bridge: TradeBridge | None = None
+            if permission is not None:
+                bridge = self._bridge_factory(
+                    permission, symbol=sym, contract_size=runner.costs.contract_size,
+                    max_risk_pct=float(runner.params.get("max_open_risk_pct") or 0.0),
+                    report=lambda title, body, alarm: self._trade_report(notifier, title, body, alarm))
+                try:
+                    balance = round(min(bridge.connect(), own_balance), 2)
+                    if resume != "continue" and balance != own_balance:
+                        overrides = {**(overrides or {}), "initial_balance": balance}
+                        if day_guard.get("limit_usd") is not None and not day_guard.get("group"):
+                            day_guard = self._day_limit(pct, balance, 0.0, None, None)
+                        kw = {k: v for k, v in built.items() if k in ("start_mode",)}
+                        runner, spec = build(**kw, **self._day_kwargs(day_guard))
+                    bridge.attach(runner.journal.session_id, runner.journal.dir)
+                except TradeError as exc:
+                    raise StartRefused(["معامله خودکار شروع نشد: " + exc.message_fa,
+                                        "مشکل را رفع کنید، یا جلسه را فقط با سیگنال شروع کنید."]) from None
+                except LiveRefused as exc:
+                    bridge.finish("جلسه شروع نشد.")
+                    raise StartRefused(exc.messages_fa) from None
+                except BaseException:
+                    bridge.finish("جلسه شروع نشد.")
+                    raise
+                runner.trader = bridge
             notifier.session_id = runner.journal.session_id
             self._trade = permission
+            self._bridge = bridge
             self._stop.clear()
             self._wake.clear()
             self._refresh.clear()
@@ -504,6 +535,7 @@ class SessionManager:
                 logger.debug("session failure", exc_info=True)
             self._end("error", f"جلسه با خطا متوقف شد: {msg}", error=msg)
         finally:
+            self._finish_trade("جلسه تمام شد.")
             self._detach_handler()
             if not self._info.get("ended_reason"):
                 self._end("stopped", "جلسه متوقف شد.")
@@ -544,7 +576,15 @@ class SessionManager:
                           error=f"MT5 state={status.state}")
                 return
             print(f"Live suggestions {self.system.name} / {runner.preset} on {runner.symbol} for "
-                  f"{runner.day.isoformat()} started (signal-only: no order is ever sent).", file=out)
+                  f"{runner.day.isoformat()} started "
+                  f"({'signal-only: no order is sent' if runner.trader is None else 'REAL ORDERS ON'}).", file=out)
+            if self._bridge is not None:
+                def fresh_bid() -> float | None:
+                    """Data-broker bid at this moment (the snapshot's is older by the time the bars took to load)."""
+                    tick = feed.market.adapter.tick(runner.symbol)
+                    return (tick.bid or None) if tick is not None else None
+
+                self._bridge.attach(runner.journal.session_id, runner.journal.dir, fresh_bid)
             try:
                 run_live(runner, feed, clock=lambda: pd.Timestamp.now(tz="UTC"), sleep=self._sleep, out=out,
                          state=self._loop_state, should_stop=self._stop.is_set, poll_now=self._take_refresh)
@@ -616,12 +656,34 @@ class SessionManager:
         return self._trade if self.running() else None
 
     def revoke_trade(self) -> bool:
-        """The running session continues as signal only; True when it had a permission."""
+        """Instant stop: our limits are withdrawn, our positions closed, and the running session continues as signal
+        only; True when it had a permission."""
         had, self._trade = self.trade_permission is not None, None
+        self._finish_trade("توقف فوری معامله.")
+        if self._runner is not None:
+            self._runner.trader = None
         if had:
             self.log.add("session", "اجازه معامله این جلسه لغو شد؛ جلسه فقط با سیگنال ادامه دارد.", "",
                          session_id=self._info.get("session_id"))
         return had
+
+    def _finish_trade(self, reason_fa: str) -> None:
+        bridge = self._bridge
+        if bridge is None:
+            return
+        try:
+            bridge.finish(reason_fa)
+        except Exception:  # the executor closes everything itself once our end of the pipe is gone
+            logger.error("signals ui: ending the real orders failed; check the trade console")
+            if is_dev_mode():
+                logger.debug("trade finish failure", exc_info=True)
+
+    def _trade_report(self, notifier: UiNotifier, title: str, body: str, alarm: bool) -> None:
+        """Journal row of a real order; a problem is also announced (toast / sound, per the settings)."""
+        if alarm:
+            notifier.notify(title, body, kind="trade", toast=(title, body))
+        else:
+            self.log.add("trade", title, body, session_id=notifier.session_id)
 
     # ------------------------------------------------------------------------------------- stop
     def stop(self, timeout: float = 15.0) -> dict[str, Any]:
@@ -630,6 +692,8 @@ class SessionManager:
             return self.status()
         self._stop.set()
         self._wake.set()
+        if self._bridge is not None and not self._bridge.finished and timeout >= 15.0:
+            timeout = 90.0  # positions are being closed: answer only when the result is known
         thread.join(timeout)
         return self.status()
 
@@ -650,7 +714,7 @@ class SessionManager:
         if running and mt5.get("state") == "connected" and st.down_since is not None:
             mt5["state"] = "disconnected"
         out: dict[str, Any] = {
-            "running": running, "system": self.system.name, "signal_only": True,
+            "running": running, "system": self.system.name, "signal_only": not (running and self._trade),
             "live_presets": list(self.system.live_presets),
             "preset_titles_fa": {p: self.system.variant_titles_fa.get(p, p) for p in self.system.live_presets},
             "preset_names_fa": {p: getattr(self.system, "preset_names_fa", {}).get(p, p)
@@ -670,6 +734,7 @@ class SessionManager:
             # like ``mt5``: never the server name here
             "trade_session": ({k: self._trade["account"].get(k) for k in ("company", "login_masked", "trade_mode")}
                               if running and self._trade else None),
+            "trade_live": self._bridge.view() if self._bridge is not None else None,
         }
         if runner is not None:
             try:

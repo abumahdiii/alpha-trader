@@ -1,4 +1,7 @@
-"""Safety net for the signal-only rule (``.claude/rules/03_trading_safety.md`` section 1).
+"""Safety net for the trading rules (``.claude/rules/03_trading_safety.md``): order calls live in ONE module.
+
+Since the revisions 1.1 / 1.2 of that rule the order executor (``alpha_engine/trade_executor.py``) may use them, with
+its fake terminal in the tests; every other file stays free of them.
 
 Scans every ``.py`` file under ``engine/`` (excluding ``.venv``, ``__pycache__``, this file and the plugin
 validator, which owns the shared scanner and therefore spells the names) and fails if a banned MetaTrader 5
@@ -30,7 +33,9 @@ THIS_FILE = Path(__file__).resolve()
 # The plugin validator owns the shared scanner (BANNED_NAMES, find_violations), so it is the ONE engine module
 # that legitimately spells the banned names: the only exclusion besides this test file.
 VALIDATOR_FILE = Path(plugin_validator.__file__).resolve()
-EXCLUDED_FILES = (THIS_FILE, VALIDATOR_FILE)
+EXECUTOR_FILE = (ENGINE_DIR / "alpha_engine" / "trade_executor.py").resolve()
+FAKE_TERMINAL_FILE = (ENGINE_DIR / "tests" / "fixtures" / "fake_trade_mt5.py").resolve()
+EXCLUDED_FILES = (THIS_FILE, VALIDATOR_FILE, EXECUTOR_FILE, FAKE_TERMINAL_FILE)
 EXCLUDED_DIR_NAMES = frozenset({".venv", "venv", "__pycache__", ".pytest_cache"})
 
 
@@ -70,6 +75,8 @@ def test_engine_contains_no_order_api_names() -> None:
         assert ENGINE_DIR.joinpath("alpha_engine", *rel) in scanned, rel
     for test in ("test_systems_live.py", "test_systems_optimize.py", "test_systems_block_generator.py"):
         assert ENGINE_DIR / "tests" / test in scanned
+    for rel in ("trade_bridge.py", "trade_permission.py", "consoles.py", "mt5_adapter.py", "signals_ui/worker.py"):
+        assert ENGINE_DIR / "alpha_engine" / rel in scanned  # only the executor itself may send orders
     assert THIS_FILE not in scanned and VALIDATOR_FILE not in scanned
     assert not any(".venv" in p.relative_to(ENGINE_DIR).parts for p in scanned)
 
@@ -82,10 +89,19 @@ def test_engine_contains_no_order_api_names() -> None:
     assert not violations, "Banned MT5 order/position API names found (signal-only rule):\n" + report
 
 
-def test_only_the_validator_is_excluded_and_it_really_owns_the_banned_list() -> None:
+def test_the_executor_is_only_imported_by_its_own_process() -> None:
+    """``__main__`` (child process dispatch) is the only engine module that imports the executor."""
+    users = [p.relative_to(ENGINE_DIR).as_posix() for p in iter_python_files(ENGINE_DIR / "alpha_engine")
+             if any("trade_executor" in line and line.strip().startswith(("from", "import"))
+                    for line in p.read_text(encoding="utf-8").splitlines())]
+    assert users == ["alpha_engine/__main__.py"]
+
+
+def test_exclusions_are_fixed_and_the_validator_really_owns_the_banned_list() -> None:
     """The exclusion is justified only because the validator defines the list itself."""
     assert VALIDATOR_FILE == (ENGINE_DIR / "alpha_engine" / "plugins" / "validator.py").resolve()
-    assert set(EXCLUDED_FILES) == {THIS_FILE, VALIDATOR_FILE}
+    assert set(EXCLUDED_FILES) == {THIS_FILE, VALIDATOR_FILE, EXECUTOR_FILE, FAKE_TERMINAL_FILE}
+    assert "order_send" in {name for _, _, name in find_violations(EXECUTOR_FILE)}
     names = {name for _, _, name in find_violations(VALIDATOR_FILE)}
     assert names == set(BANNED_NAMES)  # every banned name is spelled there (and nothing else is flagged)
     assert len(BANNED_NAMES) == 12

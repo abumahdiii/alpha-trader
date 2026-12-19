@@ -571,6 +571,9 @@ class LiveSystemRunner:
         self.last_bid: float | None = None
         self.last_ask: float | None = None
         self.last_tick_utc: pd.Timestamp | None = None
+        # real orders of a permitted live session (roadmap E5): an object with ``on_batch`` (trade_bridge.TradeBridge);
+        # None = signal only. Never called in the warm-up or a replay.
+        self.trader: Any | None = None
 
     # -------------------------------------------------------------------------------- lifecycle
     @property
@@ -596,7 +599,7 @@ class LiveSystemRunner:
                 "params": self.params, "params_hash": self.params_hash, "overrides": self.overrides,
                 "inputs": {k: {"source": v.source, "sha256": v.sha256, "files": list(v.files)}
                            for k, v in self.inputs.items()},
-                "costs": self.costs.to_dict(), "signal_only": True, "start_mode": self.start_mode,
+                "costs": self.costs.to_dict(), "signal_only": self.trader is None, "start_mode": self.start_mode,
                 "run_start_utc": iso_z(self.run.start), "continues": list(self.continues),
                 "day_start_balance": self.day_start_balance, "day_carry_pnl": round(self.day_carry_pnl, 2),
                 "day_limit_usd": round(self.day_limit_usd, 2), "day_group": self.day_group}
@@ -634,12 +637,14 @@ class LiveSystemRunner:
         for p in positions:
             lines.append(f"پوزیشن مجازی باز: {p.tag} {p.side.capitalize()} از {_fmt_price(p.entry_price, self.digits)} "
                          f"SL {_fmt_price(p.sl, self.digits)} TP {_fmt_price(p.tp, self.digits)}")
-        lines.append("فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.")
+        lines.append("فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود." if self.trader is None else
+                     "معامله خودکار روشن است؛ سیگنال‌ها در حساب معامله هم اجرا می‌شوند.")
         alert = Alert("start", f"{self._prefix}شروع پیشنهاددهی لایو {self.symbol}", "\n".join(lines), self.phase_live,
                       toast=(f"{self._prefix}سیگنال‌دهی شروع شد", ""),
                       en=f"START {self.system.name}/{self.preset} {self.symbol} {self.day.isoformat()} from "
                          f"{self.run.start:%H:%M} UTC: {len(pending)} working order(s), {len(positions)} open "
-                         f"position(s); balance {self.session.balance:,.2f}, signal-only")
+                         f"position(s); balance {self.session.balance:,.2f}, "
+                         f"{'signal-only' if self.trader is None else 'REAL ORDERS ON'}")
         self._emit_alert(alert, journal_row={"event": "start", "time_utc": iso_z(self.started_at)})
         return [alert]
 
@@ -784,6 +789,8 @@ class LiveSystemRunner:
             seq += 1
         self._event_idx = len(self.session.events)
         items.sort(key=lambda x: (x[0], x[1], x[2]))
+        if self.trader is not None and phase == "live":
+            self._trade(items, snapshot)  # before the alerts: an order must not wait for a toast
         out: list[Alert] = []
         for _, _, _, item in items:
             alert = (self._on_placed(item[1], item[2], phase, snapshot) if item[0] == "placed"
@@ -792,6 +799,24 @@ class LiveSystemRunner:
                 out.append(alert)
         out.extend(self._check_stops(phase))
         return out
+
+    def _trade(self, items: Sequence[tuple[pd.Timestamp, int, int, Any]], snapshot: Snapshot) -> None:
+        """Hand the new orders and events to the trade bridge; it never breaks the signal loop."""
+        assert self.trader is not None
+        fill = snapshot.frames.get(self.system.fill_timeframe)
+
+        def ref_price(at: pd.Timestamp) -> float | None:
+            """Close of the last fill bar before ``at``: the price the decision was made on."""
+            if fill is None or not len(fill):
+                return None
+            before = fill.loc[fill["time"] < at, "close"]
+            return float(before.iloc[-1]) if len(before) else None
+
+        try:
+            self.trader.on_batch([i[3] for i in items], levels=lambda o, bid: self._levels(o, bid)[:2], ref_price=ref_price,
+                                 quote=(snapshot.bid, snapshot.tick_utc))
+        except Exception:
+            logger.exception("live: trade bridge failed")
 
     def _orders_by_id(self) -> dict[str, PlaceOrder]:
         return {o.order_id: o for o, _ in self.session.placed_log}

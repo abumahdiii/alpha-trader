@@ -161,32 +161,37 @@ def find(path: str, consoles: Iterable[Console]) -> Console | None:
 
 # ----------------------------------------------------------------------------------------------- probe
 
-def read_account(path: str, adapter: Any) -> dict[str, Any]:
-    """Attach with ``adapter`` (read-only) and describe the logged-in account; always disconnects."""
+def describe_account(path: str, acc: Any, term: Any) -> dict[str, Any]:
+    """Account type of the console at ``path`` from the package's raw ``account_info`` / ``terminal_info`` results."""
     from .config import mask_login
     from .mt5_adapter import TRADE_MODES
 
+    if acc is None or term is None:
+        return {"ok": False, "error_fa": "اطلاعات حساب از کنسول خوانده نشد."}
+    # the package may attach to another terminal: never show its account under this console's name
+    folder = getattr(term, "path", None)
+    if folder and path_key(folder) != path_key(Path(path).parent):
+        return {"ok": False, "error_fa": "کنسول دیگری پاسخ داد؛ نوع حساب این کنسول معلوم نشد."}
+    return {"ok": True, "company": str(getattr(acc, "company", "") or ""),
+            "server": str(getattr(acc, "server", "") or ""), "login_masked": mask_login(getattr(acc, "login", None)),
+            # binds a permission to login + server (trade_permission.py); kept on this PC, not shown on the page
+            "account_key": hashlib.sha256(f"{getattr(acc, 'server', '')}|{getattr(acc, 'login', '')}".encode()).hexdigest(),
+            "trade_mode": TRADE_MODES.get(getattr(acc, "trade_mode", None), "unknown"),
+            "margin_mode": MARGIN_MODES.get(getattr(acc, "margin_mode", None), "unknown"),
+            "connected": bool(getattr(term, "connected", False)),
+            "algo_trading": bool(getattr(term, "trade_allowed", False)),
+            "account_trade_allowed": bool(getattr(acc, "trade_allowed", False)
+                                          and getattr(acc, "trade_expert", False))}
+
+
+def read_account(path: str, adapter: Any) -> dict[str, Any]:
+    """Attach with ``adapter`` (read-only) and describe the logged-in account; always disconnects."""
     try:
         status = adapter.connect()
         if status.state != "connected":
             return {"ok": False, "error_fa": "اتصال به این کنسول برقرار نشد یا حسابی در آن لاگین نیست."}
-        acc, term = adapter._call("account_info"), adapter._call("terminal_info")  # allow-listed, read-only
-        if acc is None or term is None:
-            return {"ok": False, "error_fa": "اطلاعات حساب از کنسول خوانده نشد."}
-        # the package may attach to another terminal: never show its account under this console's name
-        folder = getattr(term, "path", None)
-        if folder and path_key(folder) != path_key(Path(path).parent):
-            return {"ok": False, "error_fa": "کنسول دیگری پاسخ داد؛ نوع حساب این کنسول معلوم نشد."}
-        return {"ok": True, "company": str(getattr(acc, "company", "") or ""),
-                "server": str(getattr(acc, "server", "") or ""), "login_masked": mask_login(getattr(acc, "login", None)),
-                # binds a permission to login + server (trade_permission.py); kept on this PC, not shown on the page
-                "account_key": hashlib.sha256(f"{getattr(acc, 'server', '')}|{getattr(acc, 'login', '')}".encode()).hexdigest(),
-                "trade_mode": TRADE_MODES.get(getattr(acc, "trade_mode", None), "unknown"),
-                "margin_mode": MARGIN_MODES.get(getattr(acc, "margin_mode", None), "unknown"),
-                "connected": bool(getattr(term, "connected", False)),
-                "algo_trading": bool(getattr(term, "trade_allowed", False)),
-                "account_trade_allowed": bool(getattr(acc, "trade_allowed", False)
-                                              and getattr(acc, "trade_expert", False))}
+        # allow-listed, read-only
+        return describe_account(path, adapter._call("account_info"), adapter._call("terminal_info"))
     finally:
         try:
             adapter.shutdown()
@@ -242,4 +247,4 @@ def probe(console: Console, *, run: Callable[..., Any] = subprocess.run) -> dict
 
 
 __all__ = ["Console", "PROBE_FLAG", "discover", "find", "installed_terminal_paths", "path_key", "probe", "probe_child",
-           "read_account", "running_terminal_paths"]
+           "describe_account", "read_account", "running_terminal_paths"]

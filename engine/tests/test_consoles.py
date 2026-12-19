@@ -188,4 +188,4 @@ def test_probe_endpoint_only_accepts_discovered_consoles(ui) -> None:
 
 def test_page_has_the_consoles_panel(ui) -> None:
     html = ui.client.get("/").text
-    assert 'id="conList"' in html and "بررسی حساب" in html and "برنامه هیچ سفارشی نمی‌فرستد" in html and 'id="tradeMode"' in html
+    assert 'id="conList"' in html and "بررسی حساب" in html and "فقط بروکر xChief" in html and 'id="tradeMode"' in html
