@@ -47,6 +47,20 @@ class BlockState:
 
 
 @dataclass
+class ExitPart:
+    """One part of a split order (v14 SL steps): parts of the same entry share ``root`` (the original order id)."""
+
+    root: str
+    level: float | None  # its TP in R (None = runner / trailed part)
+    sl_after_r: float  # SL of the remaining parts once this part's TP was hit, in R from the entry
+    tp_reason: str
+    position_id: int | None = None
+    entry: float = 0.0
+    sl: float | None = None
+    sign: int = 1
+
+
+@dataclass
 class PriceBlocksState:
     params: dict[str, Any]
     variant: str
@@ -64,6 +78,7 @@ class PriceBlocksState:
     halted_days: list[dt.date] = field(default_factory=list)
     day_signals: dict[dt.date, int] = field(default_factory=dict)  # v10 max_signals_per_day
     quick_ids: set[str] = field(default_factory=set)  # v11/v12 order ids of the quick parts (mixed style)
+    exit_parts: dict[str, ExitPart] = field(default_factory=dict)  # v14: order id -> part (only with SL steps)
     skipped: dict[str, int] = field(default_factory=dict)  # reason -> count (orders not placed by a rule)
     contract_size: float = 100.0
     digits: int = 2
@@ -84,4 +99,4 @@ class PriceBlocksState:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
 
 
-__all__ = ["BlockState", "BreakDir", "PriceBlocksState", "PriceSide"]
+__all__ = ["BlockState", "BreakDir", "ExitPart", "PriceBlocksState", "PriceSide"]

@@ -169,7 +169,24 @@ class ClosePosition:
     reason: str = EXIT_INVALIDATED
 
 
-Action = PlaceOrder | CancelOrder | ClosePosition
+@dataclass(frozen=True)
+class ModifyPosition:
+    """Move the stop-loss of an open (simulated) position to ``sl`` (absolute price).
+
+    The SL only ever tightens: a level that is not better than the current one is ignored, and so is a position that
+    is already closed. Requested while a fill bar is processed (from ``on_event``), it is applied after ALL exits and
+    fills of that bar, so it acts from the NEXT fill bar, like :class:`RTrail`; a bar that then opens at/through the
+    new SL exits at its open. A stop hit after the move exits with reason ``TRAIL``.
+
+    ``reached_r`` / ``level``: the R step and price that caused the move (reported in :class:`Modified`)."""
+
+    position_id: int
+    sl: float
+    reached_r: float = 0.0
+    level: float | None = None
+
+
+Action = PlaceOrder | CancelOrder | ClosePosition | ModifyPosition
 
 
 # ---------------------------------------------------------------------------------------------- events
@@ -221,7 +238,7 @@ class Expired:
 
 @dataclass(frozen=True)
 class Modified:
-    """The core moved the SL and/or TP of an open position (R-step trail, :class:`RTrail`).
+    """The core moved the SL and/or TP of an open position (:class:`RTrail` or :class:`ModifyPosition`).
 
     ``time`` = open time of the bar whose path reached ``reached_r``; the new levels act from the next bar.
     ``level`` = the price at ``reached_r`` (entry + sign * reached_r * R)."""
@@ -365,5 +382,5 @@ class ExecutionCosts:
 __all__ = [
     "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CANCEL_WINDOW_END", "EXIT_WINDOW_END", "CancelOrder", "Cancelled", "ClosePosition",
     "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "EXIT_TRAIL", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
-    "Modified", "OrderView", "PlaceOrder", "PositionView", "RTrail", "Side", "TradeRecord", "side_sign",
+    "Modified", "ModifyPosition", "OrderView", "PlaceOrder", "PositionView", "RTrail", "Side", "TradeRecord", "side_sign",
 ]
