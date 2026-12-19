@@ -65,7 +65,7 @@ def test_session_allows_worked_examples() -> None:
 
 
 def test_session_filter_default_is_all_and_version_4() -> None:
-    assert SYSTEM.version == 12
+    assert SYSTEM.version == 13
     for name in SYSTEM.variants:
         params, errors = SYSTEM.resolve_params(name)
         assert not errors and params["session_filter"] == "all", name
@@ -310,7 +310,7 @@ def test_cli_end_to_end(tmp_path, make_settings, monkeypatch, workers: str) -> N
     assert [r["combo_id"] for r in rows] == [c.combo_id for c in TINY.combos()]
     assert {"W49_net", "W49.2_net", "min_week_net", "sharp", "eligible"} <= set(rows[0])
     sel = json.loads((out_dir / "selection.json").read_text(encoding="utf-8"))
-    assert sel["system"] == "price_blocks" and sel["system_version"] == 12 and sel["grid"] == "tiny"
+    assert sel["system"] == "price_blocks" and sel["system_version"] == 13 and sel["grid"] == "tiny"
     assert sel["criteria"]["min_total_trades"] == 2 and sel["criteria"]["max_dd_pct_lt"] == 8.0
     assert len(sel["inputs"]["blocks"]["sha256"]) == 64
     assert set(sel["data_fingerprints"]) == {"W49", "W49.2"}

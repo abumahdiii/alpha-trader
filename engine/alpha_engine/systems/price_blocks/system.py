@@ -117,6 +117,11 @@ CANCEL_FIRST_LEG = "first_leg_done"  # extra ladder legs withdrawn: the signal's
 # Session filter (v3): window of the decision-bar CLOSE time of day (UTC, minutes, half-open [lo, hi)).
 SESSION_FILTERS = ("all", "asia", "no_ny", "london_ny")
 # london_ny (Shahin v0.1, 2026-12-18): new orders only in 07:00-10:00 and 13:00-16:30 UTC (10:30-13:30 / 16:30-20:00 Tehran)
+EXIT_PLANS: dict[str, tuple[float, ...]] = {"off": (), "1": (1.0,), "1.5": (1.5,), "2": (2.0,), "3": (3.0,),
+                                           "1_2": (1.0, 2.0), "1_3": (1.0, 3.0), "1.5_3": (1.5, 3.0),
+                                           "1_2_3": (1.0, 2.0, 3.0), "1_2_4": (1.0, 2.0, 4.0),
+                                           "1_2_3_4": (1.0, 2.0, 3.0, 4.0)}
+EXIT_PLAN_CHOICES = tuple(EXIT_PLANS)
 SESSION_LONDON_NY = ((7 * 60, 10 * 60), (13 * 60, 16 * 60 + 30))
 SESSION_ASIA = (0, 7 * 60)  # new orders ONLY when the close is in 00:00 <= t < 07:00
 SESSION_NY = (12 * 60, 21 * 60)  # no_ny: NO new orders when the close is in 12:00 <= t < 21:00
@@ -279,6 +284,17 @@ SCHEMA = ParamSchema([
               label_fa="سبک ترکیبی: بخش سریع هم حد ضرر پله‌ای دارد"),
     ParamSpec(name="split_free_block", type="bool", default=False,
               label_fa="سبک ترکیبی: بلوک با باز بودن فقط بخش سریع آزاد است"),
+    # v13 multi-part exits (2026-12-19, ideas_backlog I7/I8): every order is split into parts that each close at their
+    # own R level with the SAME entry and SL; overrides ``split_enabled`` when on
+    ParamSpec(name="exit_plan", type="choice", default="off", choices=EXIT_PLAN_CHOICES,
+              label_fa="خروج چندبخشی: پله‌های حد سود (R)",
+              description_fa="off = خاموش؛ مثلا 1_2_3 = یک بخش در 1R، یکی در 2R و یکی در 3R"),
+    ParamSpec(name="exit_weights", type="choice", default="equal", choices=("equal", "front", "back"),
+              label_fa="خروج چندبخشی: سهم بخش‌ها",
+              description_fa="equal = مساوی؛ front = بیشتر برای پله‌های اول؛ back = بیشتر برای پله‌های آخر"),
+    ParamSpec(name="exit_runner", type="bool", default=False, label_fa="خروج چندبخشی: یک بخش اضافه بدون حد سود"),
+    ParamSpec(name="exit_fixed_sl", type="bool", default=False,
+              label_fa="خروج چندبخشی: حد ضرر ثابت (بدون حد ضرر پله‌ای)"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
@@ -435,7 +451,7 @@ PRESET_HINTS_FA: dict[str, str] = {
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 12
+    version: ClassVar[int] = 13
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -850,7 +866,9 @@ class PriceBlocksSystem(TradingSystem):
                 if order is None or order == "reject":
                     continue
                 actions.append(order)
-        if p.get("split_enabled"):
+        if p.get("exit_plan", "off") != "off" or p.get("exit_runner"):
+            actions = actions[:n_before] + _exit_parts(state, actions[n_before:])
+        elif p.get("split_enabled"):
             actions = actions[:n_before] + _split_orders(state, actions[n_before:])
         if cap > 0:
             state.day_signals[day_key] = used + _new_signals(actions[n_before:])
@@ -1353,6 +1371,53 @@ def _split_orders(state: PriceBlocksState, actions: list[Action]) -> list[Action
         main = dataclasses.replace(a, volume=rest, meta={**dict(a.meta), "split": "trail"})
         state.by_id[a.ref].ladder_orders.append(twin.order_id)
         out.extend((main, twin))
+    return out
+
+
+def _part_units(total_units: int, weights: list[float]) -> list[int]:
+    """Whole 0.01-lot units per part (largest remainder); parts that get 0 units are dropped by the caller."""
+    w = sum(weights)
+    raw = [total_units * x / w for x in weights]
+    units = [int(math.floor(r + 1e-9)) for r in raw]
+    for i in sorted(range(len(raw)), key=lambda i: -(raw[i] - units[i]))[:total_units - sum(units)]:
+        units[i] += 1
+    return units
+
+
+def _exit_parts(state: PriceBlocksState, actions: list[Action]) -> list[Action]:
+    """Multi-part exits (v13): each new order becomes parts with the same entry/SL; part i closes at ``levels[i]`` R,
+    an optional runner part has no TP. The ORIGINAL order id stays on the last part (runner, else the highest level),
+    so the block's tracking is unchanged; the other parts are extra legs of the same signal (``ladder_orders``).
+    ``exit_fixed_sl`` drops the R-step trail on every part. Too small a volume drops parts (fewest units first)."""
+    p = state.params
+    levels = list(EXIT_PLANS.get(str(p.get("exit_plan", "off")), ()))
+    runner = bool(p.get("exit_runner"))
+    n = len(levels) + (1 if runner else 0)
+    mode = str(p.get("exit_weights", "equal"))
+    weights = [1.0] * n if mode == "equal" else [float(n - i) if mode == "front" else float(i + 1) for i in range(n)]
+    fixed = bool(p.get("exit_fixed_sl"))
+    out: list[Action] = []
+    for a in actions:
+        if not isinstance(a, PlaceOrder) or a.ref not in state.by_id or n == 0:
+            out.append(a)
+            continue
+        units = _part_units(int(round(a.volume / 0.01)), weights)
+        parts = [(lv, u) for lv, u in zip(levels + ([None] if runner else []), units) if u > 0]
+        if len(parts) < n:
+            state.skip("exit_parts_min_volume")
+        runner_trail = None if fixed else a.trail
+        tp_trail = None if runner_trail is None else dataclasses.replace(runner_trail, tp_extend=False)  # TP stays
+        *extra, (last_lv, last_u) = parts
+        meta_last = {**dict(a.meta), "split": "runner" if last_lv is None else f"tp{last_lv:g}"}
+        out.append(dataclasses.replace(a, volume=round(last_u * 0.01, 2), tp=None, tp_distance=None,
+                                       tp_r_multiple=last_lv, trail=runner_trail if last_lv is None else tp_trail,
+                                       meta=meta_last))
+        for lv, u in extra:
+            twin = dataclasses.replace(a, order_id=state.next_order_id(a.tag, a.ref), volume=round(u * 0.01, 2),
+                                       tp=None, tp_distance=None, tp_r_multiple=lv, trail=tp_trail, trail_group=None,
+                                       meta={**dict(a.meta), "split": f"tp{lv:g}"})
+            state.by_id[a.ref].ladder_orders.append(twin.order_id)
+            out.append(twin)
     return out
 
 
