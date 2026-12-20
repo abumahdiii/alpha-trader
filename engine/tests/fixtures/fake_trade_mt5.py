@@ -30,6 +30,7 @@ class FakeTradeMt5:
         self.answers: list[Any] = []
         self.fail_reads = False
         self._ticket = 1000
+        self.now = 1_800_000_000.0  # UTC; the server clock is 2 hours ahead
 
     # ------------------------------------------------------------------------------------- reading
     def account_info(self) -> Any:
@@ -48,7 +49,7 @@ class FakeTradeMt5:
         return (self.symbol,) if self.symbol.name.startswith(pattern.rstrip("*")) else ()
 
     def symbol_info_tick(self, _name: str) -> Any:
-        return NS(bid=self.bid, ask=round(self.bid + self.spread, 2))
+        return NS(bid=self.bid, ask=round(self.bid + self.spread, 2), time=int(self.now) + 7200)
 
     def positions_get(self) -> Any:
         return None if self.fail_reads else tuple(self.positions.values())
@@ -64,10 +65,12 @@ class FakeTradeMt5:
         wrong = self.symbol.filling_mode == 1 and request["type_filling"] != self.ORDER_FILLING_FOK
         return NS(retcode=10030 if wrong else 0, comment="")
 
-    def _deal(self, ticket: int, entry: int, volume: float, profit: float, magic: int) -> None:
+    def _deal(self, ticket: int, entry: int, volume: float, profit: float, magic: int, *, side: int = 0,
+              price: float = 0.0, comment: str = "", reason: int = 3) -> None:
         self._ticket += 1
         self.deals.append(NS(ticket=self._ticket, position_id=ticket, entry=entry, volume=volume, profit=profit, swap=0.0,
-                             commission=0.0, fee=0.0, magic=magic))
+                             commission=0.0, fee=0.0, magic=magic, type=side, price=price, comment=comment,
+                             reason=reason, time=int(self.now) + 7200))
 
     def add_position(self, *, side: int = 0, volume: float = 0.01, price: float = 4000.0, sl: float = 3990.0,
                      tp: float = 0.0, magic: int = 180002, comment: str = "old", ticket: int | None = None) -> Any:
@@ -77,14 +80,15 @@ class FakeTradeMt5:
         pos = NS(ticket=ticket, type=side, volume=volume, price_open=price, price_current=price, sl=sl, tp=tp,
                  magic=magic, comment=comment, symbol=self.symbol.name, profit=0.0, swap=0.0)
         self.positions[ticket] = pos
-        self._deal(ticket, 0, volume, 0.0, magic)
+        self._deal(ticket, 0, volume, 0.0, magic, side=side, price=price, comment=comment)
         return pos
 
-    def server_close(self, ticket: int, price: float) -> None:
+    def server_close(self, ticket: int, price: float, reason: int = 4) -> None:
         """The broker closes a position at its SL/TP; the closing deal has no magic number."""
         pos = self.positions.pop(ticket)
         sign = 1 if pos.type == 0 else -1
-        self._deal(ticket, 1, pos.volume, (price - pos.price_open) * sign * 100 * pos.volume, 0)
+        self._deal(ticket, 1, pos.volume, (price - pos.price_open) * sign * 100 * pos.volume, 0,
+                   side=1 - pos.type, price=price, comment="[sl]", reason=reason)
 
     def fill_limit(self, ticket: int) -> None:
         o = self.orders.pop(ticket)  # hedging: the position keeps the ticket of its order
@@ -114,7 +118,7 @@ class FakeTradeMt5:
             self.orders[ok.order] = NS(ticket=ok.order, type=r["type"], volume_current=r["volume"], price_open=r["price"],
                                        sl=r["sl"], tp=r["tp"], magic=r["magic"], comment=r["comment"], symbol=r["symbol"])
         elif r.get("position"):
-            self.server_close(r["position"], r["price"])
+            self.server_close(r["position"], r["price"], 3)
         else:
             ok.order = self.add_position(side=r["type"], volume=r["volume"], price=r["price"], sl=r["sl"], tp=r["tp"],
                                          magic=r["magic"], comment=r["comment"]).ticket

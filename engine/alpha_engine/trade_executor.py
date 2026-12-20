@@ -54,6 +54,9 @@ EPS = 1e-9
 DONE, PLACED, DONE_PARTIAL, NO_CHANGES, INVALID_FILL = 10009, 10008, 10010, 10025, 10030
 NOT_EXECUTED = frozenset({10004, 10020, 10021})  # requote, price changed, no quotes: nothing happened, may be retried
 
+# why the broker says a position was closed (DEAL_REASON_*): client / mobile / web, expert, SL, TP, stop out
+DEAL_REASONS = {0: "manual", 1: "manual", 2: "manual", 3: "robot", 4: "sl", 5: "tp", 6: "stop_out"}
+
 
 class Refused(Exception):
     """The request was not carried out. ``retry``: the same request may succeed a little later."""
@@ -68,12 +71,14 @@ class Executor:
 
     def __init__(self, mt5: Any, path: str, *, sleep: Callable[[float], None] = time.sleep,
                  monotonic: Callable[[], float] = time.monotonic,
-                 reconnect: Callable[[], bool] = lambda: False) -> None:
+                 reconnect: Callable[[], bool] = lambda: False, now: Callable[[], float] = time.time) -> None:
         self.mt5 = mt5
         self.path = path
         self._sleep = sleep
         self._monotonic = monotonic
         self._reconnect = reconnect
+        self._now = now
+        self._offset: int | None = None
         self._sent: deque[float] = deque()
         self.account_key = ""
         self.trade_mode = ""
@@ -444,9 +449,62 @@ class Executor:
     def status(self, _m: dict[str, Any]) -> dict[str, Any]:
         return self.summary()
 
+    def _server_offset(self) -> int:
+        """Server clock - UTC in seconds, from a fresh quote (kept for the process; a stale quote gives nothing)."""
+        if self._offset is None:
+            stamp = float(getattr(self.mt5.symbol_info_tick(self.symbol), "time", 0) or 0)
+            diff = stamp - self._now()
+            offset = round(diff / 1800) * 1800
+            if abs(diff - offset) <= 120 and abs(offset) <= 14 * 3600:
+                self._offset = offset
+        if self._offset is None:
+            raise Refused("clock", "ساعت سرور بروکر هنوز معلوم نیست.", retry=True)
+        return self._offset
+
+    def trades(self, m: dict[str, Any]) -> dict[str, Any]:
+        """Read only: entry, exit and net P&L (all costs) of the wanted positions, from the broker's deal history.
+        ``wanted``: token -> ticket of the order, or None when its answer got lost."""
+        self._account()
+        now = datetime.now(timezone.utc)
+        deals = self.mt5.history_deals_get(now - timedelta(days=60), now + timedelta(days=3))
+        if deals is None:
+            raise Refused("read", "تاریخچه معاملات کنسول خوانده نشد.", retry=True)
+        tickets = {int(t): token for token, t in m["wanted"].items() if t}
+        tokens: dict[int, str] = {}
+        for d in deals:
+            if int(d.magic) == MAGIC and int(d.entry) == 0:
+                token = str(d.comment) if str(d.comment) in m["wanted"] else tickets.get(int(d.position_id))
+                if token:
+                    tokens[int(d.position_id)] = token
+        try:
+            offset: int | None = self._server_offset()
+        except Refused:
+            offset = None
+
+        def utc(d: Any) -> str | None:
+            return None if offset is None else datetime.fromtimestamp(int(d.time) - offset, timezone.utc).isoformat()
+
+        def price(rows: list[Any]) -> float | None:
+            volume = sum(float(d.volume) for d in rows)
+            return round(sum(float(d.price) * float(d.volume) for d in rows) / volume, 5) if volume else None
+
+        out = []
+        for position, token in tokens.items():
+            mine = sorted((d for d in deals if int(d.position_id) == position), key=lambda d: int(d.ticket))
+            ins, outs = [d for d in mine if int(d.entry) == 0], [d for d in mine if int(d.entry) != 0]
+            volume = sum(float(d.volume) for d in ins)
+            closed = sum(float(d.volume) for d in outs) >= volume - 1e-6
+            out.append({"token": token, "ticket": position, "side": "buy" if int(ins[0].type) == 0 else "sell",
+                        "volume": round(volume, 8), "entry": price(ins), "exit": price(outs), "closed": closed,
+                        "pnl": round(sum(float(d.profit) + float(d.swap) + float(d.commission)
+                                         + float(getattr(d, "fee", 0.0)) for d in mine), 2) if outs else None,
+                        "reason": DEAL_REASONS.get(int(outs[-1].reason)) if outs else None,
+                        "opened_utc": utc(ins[0]), "closed_utc": utc(outs[-1]) if closed else None})
+        return {"trades": out}
+
     def handle(self, m: dict[str, Any]) -> dict[str, Any]:
         op = m.get("op")
-        if op not in ("hello", "open", "modify", "flat", "flatten", "status"):
+        if op not in ("hello", "open", "modify", "flat", "flatten", "status", "trades"):
             return {"id": m.get("id"), "ok": False, "error": "op", "error_fa": "درخواست نامعتبر.", "retry": False}
         try:
             return {"id": m.get("id"), "ok": True, **getattr(self, op)(m)}

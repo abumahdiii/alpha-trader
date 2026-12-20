@@ -19,6 +19,11 @@ Risk and reward at 0.01 lot (gross, before costs): ``|ref - SL| x contract_size 
 price the SL/TP were computed from (the bid at the alert). Example: Buy MARKET, bid 3801.60, SL 3797.50,
 TP 3807.75, contract 100 oz -> risk 4.10 x 100 x 0.01 = 4.10 USD, reward 6.15 x 100 x 0.01 = 6.15 USD.
 
+Real orders of the program (roadmap E6, :mod:`alpha_engine.real_journal`): a suggestion the program handled itself gets
+``real`` (state, entry, exit, net P&L from the broker's history). Without a report of the user it also fills the user's
+columns (``track_source`` = ``robot``): open -> ``taken``, closed -> ``closed`` with the real numbers, not sent or never
+filled -> ``skipped``. A report of the user always wins. The shared daily loss limit thus counts the real results.
+
 Summary math (per day and per ISO week), worked example -- one day, three suggestions:
 A exits at TP net +9.66, B at SL net -6.34, C is cancelled; the user took A (actual +8.50) and B (actual -7.00)
 and skipped C. Then: suggestions 3, taken 2, skipped 1, virtual wins 1, losses 1 (a closed trade with net <= 0
@@ -43,6 +48,7 @@ from typing import Any
 import pandas as pd
 
 from ..logging_setup import get_logger, is_dev_mode
+from ..real_journal import read_real, totals
 from ..systems.base import TradingSystem
 from ..systems.price_blocks.text_blocks import looks_like_blocks_text, parse_blocks_text, text_blocks_filename
 
@@ -97,7 +103,8 @@ EXPORT_COLUMNS = ("date", "mode", "session_id", "order_id", "phase", "placed_utc
                   "risk_usd_001", "reward_usd_001", "virtual_status", "fill_utc", "fill_price", "exit_utc",
                   "exit_price", "exit_reason", "virtual_pnl", "cancel_reason", "track_status", "actual_entry",
                   "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "actual_volume", "note", "track_updated_utc",
-                  "cur_sl", "cur_tp", "moves", "last_move_utc", "last_move_r")
+                  "cur_sl", "cur_tp", "moves", "last_move_utc", "last_move_r",
+                  "track_source", "real_state", "real_reason", "real_entry_slip", "real_exit_slip")
 DEFAULT_CONTRACT_SIZE = 100.0
 MAX_NOTE = 500
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._\-]+")
@@ -472,6 +479,28 @@ def read_tracking(data_dir: Path, system: str) -> dict[tuple[str, str, str], dic
             for r in _read_csv(tracking_path(data_dir, system))}
 
 
+def _real_sessions(folder: Path) -> dict[str, dict[str, Any]]:
+    """Real orders of a live day, by session id (sessions that only gave signals have no file)."""
+    found = {p.stem[len("real-"):]: read_real(p) for p in sorted(folder.glob("real-*.jsonl"))}
+    return {sid: real for sid, real in found.items() if real is not None}
+
+
+def _apply_real(item: dict[str, Any], real: Mapping[str, Any]) -> None:
+    """Show what the program really did; fill the user's columns unless the user reported something."""
+    item["real"] = {k: v for k, v in real.items() if k not in ("token", "ticket", "order_id")}
+    item.update(real_state=real["state"], real_reason=real["reason"], real_entry_slip=real["entry_slip"],
+                real_exit_slip=real["exit_slip"])
+    status = {"open": "taken", "closed": "closed", "not_sent": "skipped", "unfilled": "skipped"}.get(real["state"])
+    if item["track_status"] or status is None:
+        return
+    item.update(track_status=status, track_source="robot")
+    if status != "skipped":
+        item.update(actual_entry=real["entry"], actual_sl=real["sl"], actual_tp=real["tp"], actual_exit=real["exit"],
+                    actual_volume=real["volume"])
+    if status == "closed":
+        item["actual_pnl_usd"] = real["pnl"]
+
+
 def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool = False,
                     tracking: Mapping[tuple[str, str, str], Mapping[str, str]] | None = None) -> list[dict[str, Any]]:
     """The day's suggestions (newest first) + virtual outcome + the user's tracking fields."""
@@ -485,6 +514,7 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
         if ev.get("order_id"):
             events.setdefault((ev.get("session_id", ""), ev["order_id"]), []).append(ev)
     contracts = _contract_sizes(folder)
+    reals = {} if replay else _real_sessions(folder)
     tracking = tracking if tracking is not None else read_tracking(data_dir, system)
     out: list[dict[str, Any]] = []
     for row in suggestions:
@@ -501,9 +531,15 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
             "risk_usd_001": risk, "reward_usd_001": reward, **_outcome(events.get((sid, oid), [])),
             "track_status": track.get("status") or None,
             "track_updated_utc": track.get("updated_utc") or None, "note": track.get("note") or "",
+            "track_source": "user" if track.get("status") else None, "real": None, "real_state": None,
+            "real_reason": None, "real_entry_slip": None, "real_exit_slip": None,
         }
         for col in TRACK_NUMBERS:
             item[col] = _num(track.get(col))
+        for s in (sid, *inherited.get((sid, oid), ())):  # a continued row: what the earlier session really did
+            if oid in reals.get(s, {}).get("orders", {}):
+                _apply_real(item, reals[s]["orders"][oid])
+                break
         for col in ("entry_price", "market_bid", "market_ask", "ref_price", "sl", "tp", "volume"):
             item[col] = _num(row.get(col))
         out.append(item)
@@ -795,12 +831,13 @@ def journal_days(data_dir: Path, system: str, *, limit: int = 120) -> list[str]:
 
 def day_view(data_dir: Path, system: str, day: dt.date, *, running_session: str | None = None) -> dict[str, Any]:
     """One live day for the merged journal page: the sessions that ran (start/end, preset, how it ended, counts, P&L),
-    the day's suggestions with outcome and tracking, and the raw events. ``source`` = ``signal`` (a later
-    "direct trades" source will use ``direct``)."""
+    the day's suggestions with outcome and tracking, and the raw events. ``source`` of an event = ``signal``, or
+    ``direct`` for the program's own real orders; ``real`` of a session = those in numbers (None = signal only)."""
     folder = _journal_dir(data_dir, system, day, False)
     events = _read_csv(folder / "events.csv")
     suggestions = day_suggestions(data_dir, system, day)
     infos = _session_infos(folder)
+    reals = _real_sessions(folder)
     sessions = []
     for sid in sorted(set(infos) | {e.get("session_id", "") for e in events} - {""}):
         info = infos.get(sid, {})
@@ -836,12 +873,15 @@ def day_view(data_dir: Path, system: str, day: dt.date, *, running_session: str 
             "taken": sum(1 for s in rows if s.get("track_status") in ("taken", "closed")),
             "actual_pnl": round(sum(actual), 2) if actual else None,
             "initial_balance": (info.get("params") or {}).get("initial_balance"),
+            "real": {"account": reals[sid]["account"], "finished": reals[sid]["finished"],
+                     **totals(reals[sid]["orders"].values())} if sid in reals else None,
         })
     sessions.sort(key=lambda s: s.get("started_utc") or "")
     for s in suggestions:
         s.setdefault("source", "signal")
     return {"date": day.isoformat(), "sessions": sessions, "suggestions": suggestions,
-            "events": [{**e, "source": "signal"} for e in events]}
+            "events": [{**e, "source": "signal"} for e in events]
+            + [{**e, "session_id": sid, "source": "direct"} for sid, real in reals.items() for e in real["events"]]}
 
 
 # ----------------------------------------------------------------------------------------------- tracking
@@ -964,6 +1004,18 @@ def collect(data_dir: Path, system: str, start: dt.date, end: dt.date) -> list[d
     return rows
 
 
+def real_summary(data_dir: Path, system: str, start: dt.date, end: dt.date) -> list[dict[str, Any]]:
+    """Real orders of ``[start, end]`` per account (a demo test is never added to the contest account)."""
+    accounts: dict[tuple[str, ...], dict[str, Any]] = {}
+    for d in live_days(data_dir, system, start, end):
+        for real in _real_sessions(live_dir(data_dir, system) / d.isoformat()).values():
+            key = tuple(str(real["account"].get(k) or "") for k in ("company", "login_masked", "trade_mode"))
+            bucket = accounts.setdefault(key, {"account": real["account"], "sessions": 0, "orders": []})
+            bucket["sessions"] += 1
+            bucket["orders"] += real["orders"].values()
+    return [{"account": b["account"], "sessions": b["sessions"], **totals(b["orders"])} for b in accounts.values()]
+
+
 def summary(data_dir: Path, system: str, start: dt.date, end: dt.date) -> dict[str, Any]:
     if end < start:
         raise StoreError(["تاریخ پایان پیش از تاریخ شروع است."])
@@ -979,7 +1031,7 @@ def summary(data_dir: Path, system: str, start: dt.date, end: dt.date) -> dict[s
         _add(total, s)
     return {"from": start.isoformat(), "to": end.isoformat(),
             "days": [_finish(days[k]) for k in sorted(days)], "weeks": [_finish(weeks[k]) for k in sorted(weeks)],
-            "total": _finish(total)}
+            "total": _finish(total), "real": real_summary(data_dir, system, start, end)}
 
 
 def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> bytes:
@@ -990,5 +1042,5 @@ def export_csv(data_dir: Path, system: str, start: dt.date, end: dt.date) -> byt
 
 __all__ = ["DISPLAY_TZS", "EXPORT_COLUMNS", "StoreError", "TEHRAN_OFFSET", "TRACK_COLUMNS", "TRACK_STATUSES", "blocks_dir",
            "collect", "continue_candidate", "day_carry", "day_groups", "day_suggestions", "describe_blocks", "export_csv", "list_blocks", "live_days", "open_orders", "parse_day",
-           "read_tracking", "read_ui_settings", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "session_group", "suggestion_detail",
+           "read_tracking", "read_ui_settings", "real_summary", "resolve_blocks_file", "safe_blocks_name", "save_blocks", "session_group", "suggestion_detail",
            "summary", "tehran", "tracking_path", "ui_settings_path", "upsert_tracking", "write_ui_settings"]
