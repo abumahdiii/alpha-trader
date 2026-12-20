@@ -14,7 +14,8 @@ Endpoints (JSON unless noted):
 * ``GET /api/consoles`` (MT5 terminals on this PC, no connection) / ``POST /api/consoles/probe`` (account type of a
   running one, read-only, in a child process; :mod:`alpha_engine.consoles`);
 * ``GET /api/trade``, ``POST /api/trade/enable`` / ``off`` / ``forget`` -- the work mode (signal only / may trade) and the
-  saved session permission (:mod:`alpha_engine.trade_permission`). Permission bookkeeping only: no orders exist;
+  saved session permission (:mod:`alpha_engine.trade_permission`). ``off`` is the instant stop: it also closes what the
+  running session has open in the trade account (:mod:`alpha_engine.trade_bridge`);
 * ``GET /api/events?after=<seq>`` -- new alerts and console lines;
 * ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
@@ -191,6 +192,7 @@ class StatusResponse(BaseModel):
     choice_needed: dict[str, Any] | None = None  # start refused until the user picks continue/fresh
     trade_choice: dict[str, Any] | None = None  # start waits for "may this session trade?" ({available, account, ...})
     trade_session: dict[str, Any] | None = None  # account the running session may trade on (None = signal only)
+    trade_live: dict[str, Any] | None = None  # real orders of the current/last permitted session (TradeBridge.view)
     day_account_choice: dict[str, Any] | None = None  # start waits for "which account?" ({pct, groups: [...]})
     daily_stop_days: list[str] = []
     virtual_pnl_today: float = 0.0

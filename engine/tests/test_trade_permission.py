@@ -6,7 +6,7 @@ import io
 import json
 import threading
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pandas as pd
 import pytest
@@ -17,6 +17,7 @@ from alpha_engine.consoles import Console
 from alpha_engine.signals_ui import store
 from alpha_engine.signals_ui.app import create_app
 from alpha_engine.signals_ui.worker import SessionManager
+from alpha_engine.trade_bridge import TradeError
 from alpha_engine.trade_permission import PermissionRefused, TradePermission, scope_error
 from fixtures.system_bars import blocks_csv
 
@@ -67,10 +68,11 @@ def test_default_and_damaged_files_mean_signal_only(perm, tmp_path) -> None:
         assert perm.view()["mode"] == "signal_only" and perm.session_gate("ask") == (None, None)
 
 
-@pytest.mark.parametrize("change", [{"trade_mode": "real"}, {"trade_mode": "contest"}, {"trade_mode": "unknown"},
+@pytest.mark.parametrize("change", [{"trade_mode": "unknown"}, {"server": ""}, {"server": "Other-xChief"},
                                     {"company": "Sarmaye Gozare Bartar", "server": "SarmayeGozareBartar-Real"}])
-def test_only_an_xchief_demo_account_is_in_scope(perm, world, change) -> None:
-    assert scope_error(DEMO) is None
+def test_only_xchief_accounts_are_in_scope(perm, world, change) -> None:
+    for mode in ("demo", "real", "contest"):  # safety rule section 1.2 (user 2026-12-19)
+        assert scope_error({**DEMO, "trade_mode": mode}) is None
     world.account.update(change)
     with pytest.raises(PermissionRefused):
         _enable(perm, confirmed_type=world.account["trade_mode"], last4="5678")
@@ -90,8 +92,7 @@ def test_enable_needs_the_account_the_user_confirmed(perm, world) -> None:
     assert view["mode"] == "may_trade" and view["account"]["login_masked"] == "****5678" and "k1" not in json.dumps(view)
 
 
-def test_a_real_account_also_needs_its_last_four_digits(perm, world, monkeypatch) -> None:
-    monkeypatch.setattr(tp, "scope_error", lambda account: None)  # as after a revision of the safety rule
+def test_a_real_account_also_needs_its_last_four_digits(perm, world) -> None:
     world.account["trade_mode"] = "real"
     for last4 in ("", "678", "1234", "*567"):
         with pytest.raises(PermissionRefused):
@@ -163,13 +164,42 @@ class WaitingAdapter:
         pass
 
 
+class FakeBridge:
+    """Stands in for the real orders of a session."""
+
+    made: ClassVar[list[FakeBridge]] = []
+    equity: ClassVar[float] = 500.0
+    error: ClassVar[str | None] = None
+
+    def __init__(self, permission: dict[str, Any], **kw: Any) -> None:
+        self.permission, self.kw, self.finished = permission, kw, False
+        FakeBridge.made.append(self)
+
+    def connect(self) -> float:
+        if FakeBridge.error:
+            raise TradeError(FakeBridge.error)
+        return FakeBridge.equity
+
+    def attach(self, *a: Any) -> None:
+        pass
+
+    def finish(self, reason: str) -> bool:
+        self.finished = True
+        return True
+
+    def view(self) -> dict[str, Any]:
+        return {"finished": self.finished}
+
+
 @pytest.fixture
 def ui(tmp_path, make_settings, world):
     data = tmp_path / "data"
     settings = make_settings("", environ={"ALPHA_TRADER_DATA_DIR": str(data)})
     release = threading.Event()
     adapter = type("A", (WaitingAdapter,), {"release": release})
-    mgr = SessionManager(settings, notifier_factory=lambda: None, echo=io.StringIO(), adapter_factory=adapter)
+    mgr = SessionManager(settings, notifier_factory=lambda: None, echo=io.StringIO(), adapter_factory=adapter,
+                         bridge_factory=FakeBridge)
+    FakeBridge.made.clear()
     client = TestClient(create_app(settings, mgr, discover_consoles=world.discover, probe_console=world.probe))
     today = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
     blocks = store.system_dir(data, "price_blocks") / "blocks"
@@ -219,8 +249,12 @@ def test_session_asks_once_then_runs_with_the_answer(ui) -> None:
     assert st["running"] and st["trade_session"] is None
     ui.stop()
     st = ui.start(trade="yes", trade_remember=True)
-    assert st["running"] and st["trade_session"]["login_masked"] == "****5678" and st["signal_only"] is True
+    assert st["running"] and st["trade_session"]["login_masked"] == "****5678" and st["signal_only"] is False
+    bridge = FakeBridge.made[-1]
+    assert len(FakeBridge.made) == 1 and bridge.permission["account_key"] == "k1" and bridge.kw["max_risk_pct"] > 0
+    assert ui.mgr._runner.trader is bridge and ui.mgr._runner.params["initial_balance"] == 500.0  # real equity is less
     ui.stop()
+    assert bridge.finished  # nothing stays open after the session
     assert ui.client.get("/api/status").json()["trade_session"] is None  # ended with the session
     assert ui.start(trade="ask")["trade_session"] is not None  # saved: no question
     ui.stop()
@@ -237,8 +271,24 @@ def test_instant_stop_and_console_change_end_the_running_permission(ui) -> None:
         assert action().status_code == 200
         st = ui.client.get("/api/status").json()
         assert st["running"] is True and st["trade_session"] is None  # goes on as signal only
+        assert FakeBridge.made[-1].finished and ui.mgr._runner.trader is None and st["signal_only"] is True
         assert ui.client.get("/api/trade").json()["mode"] == "signal_only"
         ui.stop()
+
+
+def test_a_session_whose_executor_fails_is_refused(ui, monkeypatch) -> None:
+    _turn_on(ui)
+    monkeypatch.setattr(FakeBridge, "error", "دکمه Algo Trading خاموش است.")
+    r = ui.client.post("/api/session/start", json={"preset": "XAU-Blocks-Live1", "blocks_file": "b.csv", "trade": "yes"})
+    assert r.status_code == 400 and "Algo Trading" in r.text
+    assert ui.client.get("/api/status").json()["running"] is False
+
+
+def test_a_bigger_real_account_keeps_the_balance_of_the_settings(ui, monkeypatch) -> None:
+    _turn_on(ui)
+    monkeypatch.setattr(FakeBridge, "equity", 10_000.0)
+    assert ui.start(trade="yes", initial_balance=100)["running"]
+    assert ui.mgr._runner.params["initial_balance"] == 100.0
 
 
 def test_foreign_pages_cannot_switch_trading_on(ui) -> None:

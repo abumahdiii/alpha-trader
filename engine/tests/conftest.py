@@ -91,6 +91,17 @@ def _isolate_global_state() -> Iterator[None]:
     reset_logging()
 
 
+@pytest.fixture(autouse=True)
+def _no_order_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may start the real order executor: it would attach to a running trade console of this PC."""
+    from alpha_engine import trade_bridge
+
+    def blocked(*_: object, **__: object) -> None:
+        raise RuntimeError("the order executor process was started in a test")
+
+    monkeypatch.setattr(trade_bridge, "worker_argv", blocked)
+
+
 @pytest.fixture
 def make_settings(tmp_path: Path) -> Callable[..., Settings]:
     """Factory: ``make_settings("KEY=value\\n...", environ={...})`` -> Settings from a tmp fake .env.
