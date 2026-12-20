@@ -14,7 +14,10 @@ the executor process (:mod:`alpha_engine.trade_executor`) what to do. This modul
 * :meth:`finish` (session end, instant stop) withdraws all limits and closes all positions of the program. If this
   process dies, the executor does the same by itself.
 
-Everything sent and answered is written to ``live/<day>/real-<session>.jsonl`` (no login, no server name).
+Everything sent and answered is written to ``live/<day>/real-<session>.jsonl`` (no full login, no server name), together
+with the result of every real position, read from the broker's deal history (roadmap E6, read back by
+:mod:`alpha_engine.real_journal`). What the broker closed while this program was gone is added at the next start on the
+same account.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +37,7 @@ from typing import Any
 import pandas as pd
 
 from .logging_setup import get_logger, is_dev_mode
+from .real_journal import ACCOUNT_KEYS, REASONS_FA, UNCLEAR, read_real, real_path
 from .systems.orders import Cancelled, Exited, Expired, Modified, PlaceOrder, side_sign
 
 logger = get_logger(__name__)
@@ -152,6 +157,8 @@ class TradeBridge:
         self._base_deal = 0
         self._orders: dict[str, dict[str, Any]] = {}  # order id -> token, ticket, shift, side, state
         self._todo: dict[str, dict[str, Any]] = {}  # order id -> the move/close that still has to succeed
+        self._wanted: dict[str, tuple[str, int | None]] = {}  # sent: token -> (order id, ticket), until it is closed
+        self._trades: dict[str, dict[str, Any]] = {}  # order id -> last written result row
         self._alarms: set[str] = set()
         self._status: dict[str, Any] = {}
         self._counts = {"sent": 0, "failed": 0, "skipped": 0}
@@ -187,10 +194,41 @@ class TradeBridge:
             return float(answer["equity"])
 
     def attach(self, session_id: str, journal_dir: Path, fresh_bid: Callable[[], float | None] | None = None) -> None:
-        self._session = session_id
-        self._journal = journal_dir / f"real-{session_id}.jsonl"
         if fresh_bid is not None:
             self._fresh_bid = fresh_bid
+        journal = real_path(journal_dir, session_id)
+        if journal == self._journal:
+            return
+        self._session, self._journal = session_id, journal
+        with self._lock:
+            self._write({"session": self._account()})
+            try:
+                self._recover(journal_dir)
+            except Exception:  # only old journal rows are at stake: never a reason not to trade
+                logger.exception("trade bridge: recovery of earlier results failed")
+
+    def _account(self) -> dict[str, Any]:
+        return {k: self._permission["account"].get(k) for k in ACCOUNT_KEYS}
+
+    def _recover(self, journal_dir: Path) -> None:
+        """Results of earlier sessions of this account that ended without us (crash, power cut): :meth:`connect` has
+        closed the leftovers by now, so the broker's history is final."""
+        files = [p for p in journal_dir.parent.glob("????-??-??/real-*.jsonl") if p != self._journal]
+        for path in sorted(files, key=lambda p: (p.parent.name, p.name))[-10:]:
+            old = read_real(path)
+            if old is None or old["finished"] or old["account"] != self._account():
+                continue
+            wanted = {r["token"]: (oid, r["ticket"]) for oid, r in old["orders"].items()
+                      if r["token"] and r["state"] in ("open", "pending", "unknown")}
+            rows = self._results(wanted) if wanted else []
+            if rows is None:
+                continue
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write("\n")  # the crash may have cut the last line
+            for row in rows:
+                self._write({"trade": row}, path)
+            if all(row["closed"] for row in rows):
+                self._write({"finished": True, "recovered": True}, path)
 
     def finish(self, reason_fa: str) -> bool:
         """Withdraw all limits, close all positions, end the executor. True = nothing is left open."""
@@ -205,6 +243,14 @@ class TradeBridge:
                     break
             clean = bool(answer.get("ok")) and not answer.get("failed")
             self._refresh()
+            for attempt in range(4):  # the closing deals may reach the history a moment later
+                if attempt:
+                    time.sleep(0.5)
+                self._sync()
+                if not clean or all(t["closed"] for t in self._trades.values()):
+                    break
+            # an open row left here is completed by the next start on this account
+            self._write({"finished": clean and all(t["closed"] for t in self._trades.values())})
             self.finished, self.left_open = True, not clean
             self._todo.clear()
             self._link.close(5.0, clean=clean)
@@ -227,17 +273,18 @@ class TradeBridge:
                 return {**answer, "retry": True}
         answer = self._link.request(payload, timeout)
         public = {k: v for k, v in payload.items() if k != "account_key"}
-        self._write({"request": public, "answer": answer} if payload["op"] != "status" else None)
+        self._write({"request": public, "answer": answer} if payload["op"] not in ("status", "trades") else None)
         if is_dev_mode():
             logger.debug("trade bridge: %s -> %s", public, answer)
         return answer
 
-    def _write(self, row: dict[str, Any] | None) -> None:
-        if row is None or self._journal is None:
+    def _write(self, row: dict[str, Any] | None, path: Path | None = None) -> None:
+        path = path or self._journal
+        if row is None or path is None:
             return
         try:
-            self._journal.parent.mkdir(parents=True, exist_ok=True)
-            with self._journal.open("a", encoding="utf-8") as fh:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **row},
                                     ensure_ascii=False) + "\n")
         except OSError:
@@ -273,6 +320,7 @@ class TradeBridge:
                     self._say("خطا در اجرای سیگنال", type(exc).__name__, True)
             self._retry()
             self._refresh()
+            self._sync()
 
     def _skip(self, order: PlaceOrder, why_fa: str, *, alarm: bool = False, failed: bool = False) -> None:
         self._counts["failed" if failed else "skipped"] += 1
@@ -308,12 +356,14 @@ class TradeBridge:
                                 "side": order.side, "volume": order.volume, "price": order.price, "sl": sl, "tp": tp,
                                 "data_bid": bid, "contract_size": self._contract_size})
         if not answer.get("ok"):
-            if answer.get("error") in ("timeout", "dead", "unknown", "internal"):
+            if answer.get("error") in UNCLEAR:
+                self._wanted[token] = (order.order_id, None)
                 # it may or may not be in the account: the position of this signal is not managed blindly, remove it
                 self._todo[order.order_id] = {"op": "flat"}
             else:
                 self._orders.pop(order.order_id)
             return self._skip(order, str(answer.get("error_fa")), alarm=True, failed=True)
+        self._wanted[token] = (order.order_id, answer["ticket"])
         rec.update(ticket=answer["ticket"], shift=answer["shift"], state=answer["state"])
         self._counts["sent"] += 1
         what = "سفارش Limit گذاشته شد" if answer["state"] == "placed" else "پوزیشن باز شد"
@@ -367,6 +417,33 @@ class TradeBridge:
         if "status" not in self._alarms:
             self._alarms.add("status")
             self._say("وضعیت حساب معامله خوانده نشد", str(answer.get("error_fa")), True)
+
+    def _results(self, wanted: dict[str, tuple[str, int | None]]) -> list[dict[str, Any]] | None:
+        answer = self._request({"op": "trades", "wanted": {token: ticket for token, (_, ticket) in wanted.items()}})
+        if not answer.get("ok"):
+            return None  # asked again at the next poll
+        return [{"order_id": wanted[t["token"]][0], **t} for t in answer["trades"]]
+
+    def _sync(self) -> None:
+        """Journal the results; a failure here must never stop the trading or the closing around it."""
+        try:
+            self._write_results()
+        except Exception:
+            logger.exception("trade bridge: reading the real results failed")
+
+    def _write_results(self) -> None:
+        """Write what the broker's history says about our positions, whenever it changed."""
+        if not self._wanted:
+            return
+        for row in self._results(self._wanted) or ():
+            if self._trades.get(row["order_id"]) == row:
+                continue
+            self._trades[row["order_id"]] = row
+            self._write({"trade": row})
+            if row["closed"]:
+                self._wanted.pop(row["token"])
+                self._say(f"نتیجه واقعی: {row['side'].capitalize()} {row['pnl']:+.2f} $",
+                          f"{REASONS_FA.get(row['reason'] or '', 'بسته شد')}، ورود {row['entry']:g}، خروج {row['exit']:g}", False)
 
     def view(self) -> dict[str, Any]:
         """For the page (last known state; never waits for the executor)."""

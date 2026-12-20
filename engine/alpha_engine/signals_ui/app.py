@@ -251,6 +251,7 @@ class SummaryResponse(BaseModel):
     days: list[dict[str, Any]]
     weeks: list[dict[str, Any]]
     total: dict[str, Any]
+    real: list[dict[str, Any]] = []  # the program's own orders, per account
 
     model_config = {"populate_by_name": True}
 

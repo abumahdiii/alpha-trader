@@ -265,7 +265,7 @@
             <div class="tablewrap" id="trTable"></div>
             <details class="raw" id="jRaw"><summary>رویدادهای روز (ژورنال کامل)</summary>
               <div class="row" style="margin:8px 0"><select id="jFilter"><option value="all">همه</option><option value="signals">پیشنهاد و لغو</option>
-                <option value="trades">ورود و خروج مجازی</option><option value="errors">توقف</option><option value="system">شروع و خلاصه</option></select></div>
+                <option value="trades">ورود و خروج</option><option value="errors">توقف</option><option value="system">شروع و خلاصه</option></select></div>
               <div class="tablewrap" id="jTable"></div></details>
           </div>
         </div>
@@ -454,6 +454,8 @@ const S = { status: null, rows: [], events: [], lastSeq: 0, first: true, notify:
 const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", closed: "بسته", eod: "پایان روز", window_end: "پایان بازه",
                   cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل", trail: "حد ضرر پله‌ای" };
 const TRACK = { taken: "وارد شدم (باز)", skipped: "استفاده نکردم", closed: "بسته شد", pending: "-" };
+const REAL_ST = { open: "پوزیشن باز", pending: "Limit در انتظار", closed: "بسته شد", unfilled: "پر نشد", not_sent: "معامله نشد", unknown: "نامعلوم" };
+const REAL_WHY = { sl: "حد ضرر", tp: "حد سود", robot: "ربات بست", manual: "دستی بسته شد", stop_out: "کمبود مارجین" };
 const TZ_FA = { "Asia/Tehran": "تهران", "Europe/London": "لندن", "UTC": "UTC", "America/New_York": "نیویورک", local: "ساعت ویندوز" };
 const KINDS = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", stop: "توقف", start: "شروع",
                 summary: "خلاصه", session: "جلسه", trade: "معامله واقعی", error: "خطا", log: "سیستم" };
@@ -576,7 +578,17 @@ async function loadRows() {
   renderActive(); renderTermTrades();
 }
 function posFor(s) { const m = (S.status && S.status.market) || {}; return (m.positions || []).find((p) => p.order_id === s.order_id); }
+// the program trades this signal itself: nothing to do for the user (unless it was left open after the session)
+function byRobot(s) {
+  if (!s.real || s.track_source === "user") return false;
+  return s.real.state !== "open" || !!(S.status && S.status.trade_session && S.status.session_id === s.session_id);
+}
+function trackCell(s) {
+  if (s.real && s.track_source !== "user") return `<span title="${esc(s.real.why_fa || REAL_WHY[s.real.reason] || "")}">ربات: ${esc(REAL_ST[s.real.state] || s.real.state)}</span>`;
+  return s.track_status ? esc(TRACK[s.track_status]) : "";
+}
 function needsAction(s) {
+  if (byRobot(s)) return false;
   // the user is in (taken) but the virtual trade is over -> close the real one
   if (s.track_status === "taken" && ["tp", "sl", "closed", "eod", "window_end", "invalidated", "trail"].includes(s.virtual_status)) return true;
   const p = posFor(s); return !!(p && (p.action === "sl_hit" || p.action === "tp_hit"));
@@ -588,7 +600,7 @@ function isStale(s) {
   return !(S.status && S.status.running && S.status.mode === "live" && S.status.session_id === s.session_id);
 }
 function moveNeeded(s) {
-  if (isStale(s)) return false;
+  if (isStale(s) || byRobot(s)) return false;
   if (s.virtual_status !== "open" || !s.moves || s.cur_sl == null || s.track_status === "skipped") return false;
   const mySl = s.actual_sl != null ? s.actual_sl : s.sl;
   if (mySl == null || Math.abs(mySl - s.cur_sl) > 0.001) return true;
@@ -611,11 +623,12 @@ function statusLine(s, p) {
   return Math.abs(gain) < 0.01 ? "SL روی نقطه ورود (بدون ریسک)" : gain > 0 ? `SL در سود (+${fmt(gain)}$ قیمت)` : "SL جلو رفته";
 }
 function isActive(s) {
-  if (s.track_status === "skipped" || s.track_status === "closed") return false;
+  if (s.track_status === "closed" || (s.track_status === "skipped" && s.track_source !== "robot")) return false;
   if (["pending", "open"].includes(s.virtual_status)) return true;
   return needsAction(s);
 }
 function actionText(s) {
+  if (byRobot(s)) return s.real.state === "not_sent" ? `ربات معامله نکرد: ${s.real.why_fa || ""}` : "";
   const p = posFor(s); if (p && p.action_fa && p.action !== "near_sl") return p.action_fa;
   if (s.track_status === "taken" && s.virtual_status !== "open" && s.virtual_status !== "pending") {
     const why = s.virtual_status === "invalidated" ? "سناریو باطل شد" : (VSTATUS[s.virtual_status] || s.virtual_status);
@@ -645,7 +658,7 @@ function sigRow(s) {
     <td class="ltr num">${fmt(p ? p.risk_usd : s.risk_usd_001)}$</td><td class="ltr num">${fmt(s.volume)}</td>
     <td>${p ? money(p.floating_usd) : `<span class="faint">-</span>`}</td>
     <td>${status}${note ? `<span class="note-i">${esc(note)}</span>` : move ? `<span class="note-i">${moveText(s)}</span>` : line ? `<span class="note-s">${esc(line)}</span>` : ""}</td>
-    <td>${s.track_status ? `<span class="tag taken">${esc(TRACK[s.track_status])}</span>` : `<span class="faint">ثبت‌نشده</span>`}</td>
+    <td>${trackCell(s) ? `<span class="tag ${s.real && s.real.state === "not_sent" ? "" : "taken"}">${trackCell(s)}</span>` : `<span class="faint">ثبت‌نشده</span>`}</td>
     <td>${move ? `<button class="sm primary" data-act="ack" ${ids} title="حد ضرر/سود را در MT5 جابه‌جا کردم">انجام شد</button>` : ""}<button class="sm ${need ? "primary" : ""}" data-act="report" ${ids}>ثبت گزارش</button>
         <button class="sm ghost" data-act="detail" ${ids}>جزئیات</button></td></tr>`;
 }
@@ -682,7 +695,7 @@ function tradesTable(rows, full) {
       <td class="ltr num">${fmt(s.cur_sl != null ? s.cur_sl : s.sl)}</td><td class="ltr num">${fmt(s.cur_tp != null ? s.cur_tp : s.tp)}</td>
       <td><span class="st ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span>${isStale(s) ? ` <span class="tag stale">جلسه متوقف شد</span>` : ""}</td>
       <td class="ltr num">${s.exit_price != null ? fmt(s.exit_price) : "-"}</td>
-      <td>${money(s.virtual_pnl)}</td><td>${s.track_status ? esc(TRACK[s.track_status]) : `<span class="faint">-</span>`}</td>
+      <td>${money(s.virtual_pnl)}</td><td>${trackCell(s) || `<span class="faint">-</span>`}</td>
       <td>${money(s.actual_pnl_usd)}</td>
       <td>${s.mode !== "replay" ? `<button class="sm ghost" data-act="report" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}">ثبت گزارش</button>` : ""}<button class="sm ghost" data-act="detail" data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}">جزئیات</button></td></tr>`;
   }).join("");
@@ -713,6 +726,7 @@ function renderDay() {
       <div class="m">${when(s.started_utc)} تا ${s.ended_utc ? when(s.ended_utc) : "…"} (${esc(tzLabel())}) · ${s.start_mode === "continue" ? "ادامه جلسه قبلی" : "شروع تازه"}${s.initial_balance ? ` · موجودی ${fmt(s.initial_balance, 0)}` : ""}</div>
       <div class="m">${s.signals} سیگنال · ${s.exits} خروج مجازی · ${s.taken} معامله شما</div>
       <div class="m">مجازی ${money(s.virtual_pnl)} · واقعی ${money(s.actual_pnl)}</div>
+      ${s.real ? `<div class="m">${accText(s.real.account)}</div><div class="m">ربات: ${s.real.trades} معامله بسته${s.real.open ? ` · ${s.real.open} باز` : ""} · ${fmt(s.real.lots)} لات · ${money(s.real.pnl)}${s.real.not_sent ? ` · ${s.real.not_sent} معامله‌نشده` : ""}</div>` : ""}
       <span class="end ${END_FA_CLASS[s.end_kind] || ""}">${esc(s.end_fa)}</span></div>`).join("")
     : `<div class="empty"><b>در این روز سشن لایوی اجرا نشده است.</b>بک‌تست‌ها در منوی «بک‌تست» هستند.</div>`;
   const all = sid ? d.suggestions.filter((x) => x.session_id === sid) : d.suggestions;
@@ -850,6 +864,23 @@ const PARAM_FA = { entry_mode: "نوع ورود", confirm_distance: "فاصله 
   near_distance: "فاصله نزدیک شدن ($)", min_risk: "حداقل ریسک ($)", max_risk: "حداکثر ریسک ($)", daily_loss_limit: "محافظ روزانه",
   max_consecutive_losses: "توقف بعد از ضرر پشت‌سرهم", max_daily_losses: "توقف بعد از ضرر در روز", invalidation_exit: "خروج با باطل شدن سناریو",
   max_open_risk_pct: "سقف ریسک باز (٪)", initial_balance: "موجودی ($)", lot: "حجم پایه" };
+// what the program really did with one signal; slippage in USD of price, positive = worse than planned
+function slip(v) { return v == null ? "-" : `<span class="ltr num ${v > 0 ? "neg" : v < 0 ? "pos" : ""}">${fmt(v)}$</span>`; }
+function realKv(r, kv) {
+  return kv("وضعیت", esc(REAL_ST[r.state] || r.state) + (r.reason ? ` <span class="faint">(${esc(REAL_WHY[r.reason] || r.reason)})</span>` : "")) +
+    (r.why_fa ? kv("علت", esc(r.why_fa)) : "") + (r.volume != null ? kv("حجم", `<span class="ltr num">${fmt(r.volume)}</span>`) : "") +
+    (r.entry != null ? kv("ورود", `<span class="ltr num">${fmt(r.entry)}</span>${r.opened_utc ? " · " + when(r.opened_utc) : ""}`) : "") +
+    (r.exit != null ? kv("خروج", `<span class="ltr num">${fmt(r.exit)}</span>${r.closed_utc ? " · " + when(r.closed_utc) : ""}`) : "") +
+    (r.sl ? kv("حد ضرر / سود نزد بروکر", `<span class="ltr num">${fmt(r.sl)} / ${fmt(r.tp)}</span>`) : "") +
+    (r.pnl != null ? kv("سود/زیان خالص (با هزینه‌ها)", money(r.pnl)) : "") +
+    (r.entry_slip != null ? kv("لغزش ورود", slip(r.entry_slip)) : "") + (r.exit_slip != null ? kv("لغزش حد ضرر", slip(r.exit_slip)) : "");
+}
+function realTable(rows) {
+  return `<table class="grid"><tr><th>حساب</th><th>سشن</th><th>معامله بسته</th><th>باز</th><th>برد / باخت</th><th>لات</th><th>خالص</th><th>معامله‌نشده</th><th>لغزش ورود</th><th>لغزش حد ضرر</th></tr>${rows.map((r) =>
+    `<tr><td>${accText(r.account)}</td><td>${r.sessions}</td><td>${r.trades}</td><td>${r.open}</td><td class="ltr num">${r.wins} / ${r.losses}</td><td class="ltr num">${fmt(r.lots)}</td><td>${money(r.pnl)}</td>
+     <td>${r.not_sent}${r.unclear ? ` <span class="faint">+${r.unclear} نامعلوم</span>` : ""}</td><td>${slip(r.entry_slip)}</td><td>${slip(r.exit_slip)}</td></tr>`).join("")}</table>
+    <p class="muted" style="font-size:12px;margin:6px 0 0">لغزش: میانگین اختلاف قیمت اجرا با قیمت خواسته‌شده؛ مثبت یعنی بدتر.</p>`;
+}
 async function openDetail(s, mode) {
   let d; try { d = await api(`/api/suggestion?date=${encodeURIComponent(s.date)}&session_id=${encodeURIComponent(s.session_id)}&order_id=${encodeURIComponent(s.order_id)}&mode=${mode || s.mode || "live"}`); }
   catch (e) { toast(e.message, "err"); return; }
@@ -886,10 +917,11 @@ async function openDetail(s, mode) {
       ${kv("ورود مجازی", x.fill_price != null ? `<span class="ltr num">${fmt(x.fill_price)} · ${hmZ(x.fill_utc)}</span>` : "-")}
       ${kv("خروج مجازی", x.exit_price != null ? `<span class="ltr num">${fmt(x.exit_price)} · ${hmZ(x.exit_utc)}</span>` : "-")}
       ${kv("سود/زیان مجازی", money(x.virtual_pnl))}${r != null ? kv("R", `<span class="ltr num">${r.toFixed(2)}</span>`) : ""}
-      ${kv("گزارش من", x.track_status ? esc(TRACK[x.track_status]) : "ثبت‌نشده")}
+      ${kv("گزارش من", x.track_source === "robot" ? "ثبت خودکار ربات" : x.track_status ? esc(TRACK[x.track_status]) : "ثبت‌نشده")}
       ${x.actual_entry != null ? kv("ورود / خروج واقعی", `<span class="ltr num">${fmt(x.actual_entry)} → ${fmt(x.actual_exit)}</span>`) : ""}
       ${x.actual_volume != null ? kv("حجم واقعی", `<span class="ltr num">${fmt(x.actual_volume)}</span>`) : ""}
       ${kv("سود/زیان واقعی", money(x.actual_pnl_usd))}${x.note ? kv("یادداشت", esc(x.note)) : ""}</div></div>
+    ${x.real ? `<div class="dsec"><h4>معامله واقعی ربات</h4><div class="kv">${realKv(x.real, kv)}</div></div>` : ""}
     <div class="dsec"><h4>قواعد نسخه — ${esc(presetName(ses.preset || x.preset || ""))} <span class="faint ltr" style="font-weight:normal">${esc(ses.preset || x.preset || "")}</span></h4>
       ${ses.preset_title_fa ? `<div class="muted" style="font-size:12.5px;margin-bottom:6px">${esc(ses.preset_title_fa)}</div>` : ""}<div class="kv">${params}</div></div>
     <div class="dsec"><h4>تاریخچه این سیگنال <span class="faint" style="font-weight:normal">(جدیدترین بالا)</span></h4>${evs ? `<table class="grid"><tr><th style="width:110px">زمان</th><th style="width:80px">رویداد</th><th>پیام</th></tr>${evs}</table>` : `<div class="faint">رویدادی نیست.</div>`}</div>`;
@@ -918,7 +950,7 @@ function sumTable(rows, label) {
 }
 async function loadSummary() {
   try { const r = await api(`/api/summary?from=${encodeURIComponent($("sumFrom").value)}&to=${encodeURIComponent($("sumTo").value)}`);
-    $("sumTotal").innerHTML = sumTable([r.total], "بازه"); $("sumDays").innerHTML = sumTable(r.days, "روز"); $("sumWeeks").innerHTML = sumTable(r.weeks, "هفته"); }
+    $("sumTotal").innerHTML = sumTable([r.total], "بازه") + (r.real.length ? `<h3 class="sec">معاملات واقعی ربات، به تفکیک حساب</h3>${realTable(r.real)}` : ""); $("sumDays").innerHTML = sumTable(r.days, "روز"); $("sumWeeks").innerHTML = sumTable(r.weeks, "هفته"); }
   catch (e) { toast(e.message, "err"); }
 }
 $("sumBtn").addEventListener("click", loadSummary);
