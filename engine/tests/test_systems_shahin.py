@@ -41,9 +41,14 @@ def test_filters_off_by_default_and_on_in_the_preset() -> None:
     d = SCHEMA.defaults()
     assert d["sweep_filter"] is False and d["regime_filter"] is False and d["max_signals_per_day"] == 0
     assert d["session_filter"] == "all"
-    preset = PriceBlocksSystem.variants[LIVE_PRESET_SHAHIN]
-    assert preset["sweep_filter"] is True and preset["max_signals_per_day"] == 2
-    assert preset["entry_ladder"] == "edge2" and not preset["daily_loss_limit"]
+    old = PriceBlocksSystem.variants["XAU-Blocks-Shahin-0.1"]  # v0.1 kept as a comparison variant
+    assert old["sweep_filter"] is True and old["max_signals_per_day"] == 2
+    assert old["entry_ladder"] == "edge2" and not old["daily_loss_limit"]
+    assert "XAU-Blocks-Shahin-0.1" not in PriceBlocksSystem.live_presets
+    preset = PriceBlocksSystem.variants[LIVE_PRESET_SHAHIN]  # v0.2 (2026-12-22): mixed style + round filter
+    assert preset["split_enabled"] is True and preset["split_quick_rr"] == 1.5 and not preset.get("sweep_filter")
+    assert preset["round_filter"] is True and preset["round_step"] == 10.0 and preset["round_min_dist"] == 2.0
+    assert not preset["daily_loss_limit"] and not preset.get("max_signals_per_day")
     assert LIVE_PRESET_SHAHIN in PriceBlocksSystem.live_presets
     assert PriceBlocksSystem.preset_names_fa[LIVE_PRESET_SHAHIN] == "شاهین"
 
@@ -99,3 +104,39 @@ def test_london_ny_window() -> None:
     assert session_allows("london_ny", t("07:00")) and session_allows("london_ny", t("09:45"))
     assert not session_allows("london_ny", t("10:00")) and not session_allows("london_ny", t("12:45"))
     assert session_allows("london_ny", t("13:00")) and not session_allows("london_ny", t("16:30"))
+
+
+# ------------------------------------------------------------------------------------- round filter (v15)
+
+def test_round_filter_worked_example() -> None:
+    from alpha_engine.systems.price_blocks.system import _near_round
+
+    class B:
+        def __init__(self, upper, lower):
+            self.upper, self.lower = upper, lower
+
+    p = {"round_filter": True, "round_step": 10.0, "round_min_dist": 2.0}
+    assert _near_round(p, B(3511.0, 3510.0), up=True)  # buy edge 3511: 1.00 from 3510 -> refused
+    assert not _near_round(p, B(3513.0, 3512.0), up=True)  # 3.00 from 3510 -> allowed
+    assert _near_round(p, B(3513.0, 3512.0), up=False) is False  # sell edge 3512: 2.00 -> allowed (not < 2)
+    assert _near_round(p, B(3530.0, 3529.0), up=False)  # sell edge 3529: 1.00 from 3530 -> refused
+    assert not _near_round({**p, "round_filter": False}, B(3511.0, 3510.0), up=True)
+    assert SCHEMA.defaults()["round_filter"] is False
+
+
+def test_round_filter_refuses_round_blocks_in_a_run() -> None:
+    from alpha_engine.systems.runner import run_system_backtest
+    from fixtures.system_bars import DAY, grid_blocks, random_walk_frames
+
+    frames = random_walk_frames(seed=7, start=f"{DAY} 00:00", minutes=24 * 60)
+    on_round = grid_blocks(day=DAY)  # edges 3750/3751, 3760/3761, ... : all within $2 of a $10 level
+    off_round = grid_blocks(day=DAY, low=3755.0)  # edges 3755/3756, 3765/3766, ...
+    kw = dict(variant="XAU-Blocks-Mix", frames=frames)
+    sys_ = PriceBlocksSystem()
+    end = pd.Timestamp(DAY, tz="UTC") + pd.Timedelta(days=1)
+    base = run_system_backtest(sys_, "XAUUSD.x", DAY, end, inputs={"blocks": on_round}, **kw)
+    cut = run_system_backtest(sys_, "XAUUSD.x", DAY, end, inputs={"blocks": on_round}, params={"round_filter": True}, **kw)
+    kept = run_system_backtest(sys_, "XAUUSD.x", DAY, end, inputs={"blocks": off_round}, params={"round_filter": True}, **kw)
+    plain = run_system_backtest(sys_, "XAUUSD.x", DAY, end, inputs={"blocks": off_round}, **kw)
+    assert base.trades and not cut.trades
+    assert [t.entry_time for t in kept.trades] == [t.entry_time for t in plain.trades] and plain.trades

@@ -101,8 +101,10 @@ def test_no_lookahead_future_bars_do_not_change_past_trades(frames, all_results)
                                       variant=base.variant, frames=mutated)
         before = [t for t in base.trades if t.exit_time < cut]
         before2 = [t for t in changed.trades if t.exit_time < cut]
-        sweep = SYSTEM.resolve_params(base.variant)[0].get("sweep_filter")  # Shahin: no sweep in this fixture day
-        assert (before or sweep) and before == before2, base.variant
+        resolved = SYSTEM.resolve_params(base.variant)[0]
+        # Shahin 0.1: no sweep in this fixture day; Shahin 0.2: every fixture block edge sits on a $10 level
+        filtered = resolved.get("sweep_filter") or resolved.get("round_filter")
+        assert (before or filtered) and before == before2, base.variant
 
 
 def test_live_style_stepping_equals_batch(frames, all_results) -> None:
@@ -212,7 +214,7 @@ def test_registry_lists_both_systems() -> None:
                                      "V2-S2only", "V2-E", "V2-U", "XAU-Blocks-Live1",
                                      "XAU-Blocks-Live2", "Live1-X", "Live2-R2", "Live3-T", "Live3-T-noTP",
                                      "Live3-E2", "Live3-E2-noTP", "Live3-E3", "Live3-P", "XAU-Blocks-Live3-R",
-                                     "XAU-Blocks-Live3-E2", "XAU-Blocks-Live3-S2", "Live3-E2-g0.5m", "Live3-E2-g0.5f", "Live3-E2-g1m", "Live3-E2-g1f", "Live3-E2-g1.5m", "Live3-E2-g1.5f", "XAU-Blocks-Live3-NC", "NC-a2", "NC-a4", "NC-a5", "NC-s50", "XAU-Blocks-Shahin", "XAU-Blocks-Mix"}
+                                     "XAU-Blocks-Live3-E2", "XAU-Blocks-Live3-S2", "Live3-E2-g0.5m", "Live3-E2-g0.5f", "Live3-E2-g1m", "Live3-E2-g1f", "Live3-E2-g1.5m", "Live3-E2-g1.5f", "XAU-Blocks-Live3-NC", "NC-a2", "NC-a4", "NC-a5", "NC-s50", "XAU-Blocks-Shahin", "XAU-Blocks-Mix", "XAU-Blocks-Shahin-0.1"}
     assert desc["live_presets"] == ["XAU-Blocks-Live1", "XAU-Blocks-Live2", "XAU-Blocks-Live3-R", "XAU-Blocks-Live3-E2",
                                                  "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC", "XAU-Blocks-Shahin", "XAU-Blocks-Mix"]
     legacy = registry.get("stddev_channel")

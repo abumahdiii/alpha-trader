@@ -131,6 +131,7 @@ NAMED: dict[str, Candidate] = {c.cid: c for c in (
               {"exit_plan": "1.5_3", "exit_fixed_sl": True}),
     Candidate("mix", "ترکیبی", "XAU-Blocks-Mix"),
     Candidate("shahin", "شاهین", "XAU-Blocks-Shahin"),
+    Candidate("shahin_0.1", "شاهین ۰.۱", "XAU-Blocks-Shahin-0.1"),
     Candidate("sabur", "صبور", "XAU-Blocks-Live3-S2"),
     Candidate("risky", "پرریسک", "XAU-Blocks-Live3-R"),
     Candidate("pro", "حرفه‌ای", "XAU-Blocks-Live3-E2"),
