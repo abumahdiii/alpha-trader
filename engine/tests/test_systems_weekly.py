@@ -90,13 +90,16 @@ def test_find_block_files(tmp_path) -> None:
 def test_candidates_resolve_with_the_system() -> None:
     system = PriceBlocksSystem()
     grid = W.grid_candidates()
-    assert len(grid) == 144 and len({c.cid for c in grid}) == 144
+    assert len(grid) == 288 and len({c.cid for c in grid}) == 288
     for cand in [*W.NAMED.values(), *grid]:
         _, errors = system.resolve_params(cand.variant, cand.params())
         assert not errors, (cand.cid, errors)
     c = W.candidate("grid:step2|trail|sweep|cap0|nostop")
     assert c.variant == "XAU-Blocks-Live3-S2" and c.overrides["sweep_filter"] is True
     assert c.name_fa.startswith("صبور")
+    assert c.overrides["round_filter"] is False  # a first-round id without the round axis = noround
+    r = W.candidate("grid:market|mix|nosweep|cap0|nostop|round2")
+    assert r.overrides["round_filter"] is True and r.overrides["round_min_dist"] == 2.0 and "عدد رند" in r.name_fa
     assert W.is_known("mix") and not W.is_known("grid:x|y") and not W.is_known("nope")
 
 

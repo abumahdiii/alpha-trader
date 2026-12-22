@@ -332,6 +332,8 @@ LIVE_PRESET_SHAHIN = "XAU-Blocks-Shahin"
 LIVE_PRESET_MIX = "XAU-Blocks-Mix"
 # Shahin v0.1 (2026-12-18) kept as a comparison variant (not live) after v0.2 replaced the live preset
 SHAHIN_V01 = "XAU-Blocks-Shahin-0.1"
+# Mix before the round-number filter (2026-12-18 to 2026-12-22), kept as a comparison variant (not live)
+MIX_V1 = "XAU-Blocks-Mix-1"
 LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S,
                                  LIVE_PRESET_3NC, LIVE_PRESET_SHAHIN, LIVE_PRESET_MIX)
 
@@ -403,10 +405,15 @@ VARIANTS: dict[str, dict[str, Any]] = {
     LIVE_PRESET_SHAHIN: {**_LIVE3, "use_tp": False, "trail_tp_extend": False, "split_enabled": True,
                          "split_quick_share": 0.5, "split_quick_rr": 1.5,
                          "round_filter": True, "round_step": 10.0, "round_min_dist": 2.0},
+    # Mix v2 (user 2026-12-22): + the round-number filter, which took W47-W52 Mon from +213 / DD 308 to +918 / DD 126.
+    # Same settings as Shahin v0.2 for now; Shahin moves on by its own weekly change. The old Mix stays as MIX_V1.
     LIVE_PRESET_MIX: {**_LIVE3, "use_tp": False, "trail_tp_extend": False, "split_enabled": True,
-                      "split_quick_share": 0.5, "split_quick_rr": 1.5},
+                      "split_quick_share": 0.5, "split_quick_rr": 1.5,
+                      "round_filter": True, "round_step": 10.0, "round_min_dist": 2.0},
     SHAHIN_V01: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
                  "sweep_filter": True, "max_signals_per_day": 2},
+    MIX_V1: {**_LIVE3, "use_tp": False, "trail_tp_extend": False, "split_enabled": True,
+             "split_quick_share": 0.5, "split_quick_rr": 1.5},
 }
 
 VARIANT_TITLES_FA = {
@@ -444,7 +451,9 @@ VARIANT_TITLES_FA = {
                      "— لایو ۳ بدون تایید",
     **{f"NC-a{a:g}": f"بدون تایید، فاصله گذاشتن {a:g}$" for a in (2.0, 4.0, 5.0)},
     "NC-s50": "بدون تایید، سهم ۵۰/۵۰",
-    LIVE_PRESET_MIX: "سبک ترکیبی: پرریسک با نیمی از حجم با حد سود ثابت 1.5R و نیم دیگر با حد ضرر پله‌ای بدون حد سود",
+    LIVE_PRESET_MIX: "سبک ترکیبی: پرریسک با نیمی از حجم با حد سود ثابت 1.5R و نیم دیگر با حد ضرر پله‌ای بدون حد سود "
+                     "+ فیلتر عدد رند (لبه ورود دست‌کم ۲ دلار دور از مضرب ۱۰)",
+    MIX_V1: "ترکیبی نسخه ۱: بدون فیلتر عدد رند",
     LIVE_PRESET_SHAHIN: "شاهین ۰.۲: سبک ترکیبی + فیلتر عدد رند (لبه ورود دست‌کم ۲ دلار دور از مضرب ۱۰)",
     SHAHIN_V01: "شاهین ۰.۱: دوپله‌ای حرفه‌ای + فقط بعد از جاروی رنج آسیا و برگشت + حداکثر ۲ سیگنال در روز",
 }
@@ -475,7 +484,8 @@ PRESET_HINTS_FA: dict[str, str] = {
                         "۲ دلار با عدد رند ۱۰ دلاری فاصله دارد سیگنال نمی‌دهد؛ پشت عدد رند حد ضررها جمع‌اند و شکست آن "
                         "معمولا ادامه می‌یابد. هر هفته به‌روز می‌شود.",
     LIVE_PRESET_MIX: "مثل پرریسک، ولی هر سیگنال دو پوزیشن هم‌حجم دارد: یکی با حد سود 1.5R (سود سریع در نوسان) و "
-                     "یکی با حد ضرر پله‌ای بدون حد سود (حرکت‌های بزرگ). افت حساب کمتر از پرریسک؛ حجم کل حداقل ۰٫۰۲ لات.",
+                     "یکی با حد ضرر پله‌ای بدون حد سود (حرکت‌های بزرگ). روی بلوکی که لبه ورودش کمتر از ۲ دلار با عدد رند "
+                     "۱۰ دلاری فاصله دارد سیگنال نمی‌دهد. افت حساب کمتر از پرریسک؛ حجم کل حداقل ۰٫۰۲ لات.",
 }
 
 

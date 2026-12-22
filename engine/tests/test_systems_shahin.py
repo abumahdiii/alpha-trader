@@ -131,7 +131,7 @@ def test_round_filter_refuses_round_blocks_in_a_run() -> None:
     frames = random_walk_frames(seed=7, start=f"{DAY} 00:00", minutes=24 * 60)
     on_round = grid_blocks(day=DAY)  # edges 3750/3751, 3760/3761, ... : all within $2 of a $10 level
     off_round = grid_blocks(day=DAY, low=3755.0)  # edges 3755/3756, 3765/3766, ...
-    kw = dict(variant="XAU-Blocks-Mix", frames=frames)
+    kw = dict(variant="XAU-Blocks-Mix-1", frames=frames)  # the Mix before the round filter
     sys_ = PriceBlocksSystem()
     end = pd.Timestamp(DAY, tz="UTC") + pd.Timedelta(days=1)
     base = run_system_backtest(sys_, "XAUUSD.x", DAY, end, inputs={"blocks": on_round}, **kw)

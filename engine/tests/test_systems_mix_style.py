@@ -27,6 +27,11 @@ def test_off_by_default_and_on_in_the_preset() -> None:
     preset = SYSTEM.variants[LIVE_PRESET_MIX]
     assert preset["split_enabled"] is True and preset["split_quick_rr"] == 1.5 and preset["trail"] is True
     assert LIVE_PRESET_MIX in SYSTEM.live_presets and SYSTEM.preset_names_fa[LIVE_PRESET_MIX] == "ترکیبی"
+    # v2 (2026-12-22): + the round-number filter; the Mix before it stays as the comparison variant Mix-1
+    assert preset["round_filter"] is True and preset["round_step"] == 10.0 and preset["round_min_dist"] == 2.0
+    old = SYSTEM.variants["XAU-Blocks-Mix-1"]
+    assert not old.get("round_filter") and old["split_enabled"] is True and old["split_quick_rr"] == 1.5
+    assert "XAU-Blocks-Mix-1" not in SYSTEM.live_presets
 
 
 def test_every_signal_gets_a_quick_twin_with_the_same_entry_and_sl() -> None:

@@ -427,9 +427,13 @@ class Silent:
 def _runner(folder: Path, preset: str, start: pd.Timestamp, **kw: Any) -> LiveSystemRunner:
     system = PriceBlocksSystem()
     path = folder / "b.csv"
-    path.write_bytes(grid_blocks())
+    path.write_bytes(grid_blocks(**(OFF_ROUND if preset == "XAU-Blocks-Mix" else {})))
     return LiveSystemRunner(system, preset=preset, symbol="XAUUSD.x", inputs=load_inputs(system, {"blocks": path}),
                             day=start.date(), started_at=start, journal=Journal(folder / "j", "s1"), notifier=Silent(), **kw)
+
+
+# The fixture grid blocks sit on $10 levels; Mix (round-number filter since v2) gets the same grid $5 higher
+OFF_ROUND = {"low": 3755.0}
 
 
 @pytest.mark.parametrize("preset", ["XAU-Blocks-Mix", "XAU-Blocks-Live3-E2", "XAU-Blocks-Live3-S2", "XAU-Blocks-Live3-NC"])
