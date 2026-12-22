@@ -271,6 +271,16 @@ SCHEMA = ParamSchema([
                              "فروش برعکس با سقف آسیا"),
     ParamSpec(name="max_signals_per_day", type="int", default=0, min=0, max=100,
               label_fa="حداکثر سیگنال در روز (۰ = بدون سقف)"),
+    # --- v15 (Shahin v0.2, 2026-12-22): round-number filter, off by default. Osler (2003, NY Fed SR 125/150): take-
+    # profit orders cluster AT round numbers, stop-loss orders just BEYOND them, so a break through a round number
+    # tends to run. W47-W51: entries whose edge was < $2 from a $10 level lost in 4-5 of 5 weeks on every preset.
+    ParamSpec(name="round_filter", type="bool", default=False, label_fa="فیلتر عدد رند",
+              description_fa="سیگنال جدید داده نمی‌شود وقتی لبه ورود بلوک کمتر از «فاصله» با مضرب «گام» (مثلا ۱۰ دلار) "
+                             "فاصله دارد؛ پشت عدد رند حد ضررها جمع‌اند و شکست آن معمولا ادامه می‌یابد"),
+    ParamSpec(name="round_step", type="float", default=10.0, min=0.5, max=1000.0,
+              label_fa="فیلتر عدد رند: گام (دلار)"),
+    ParamSpec(name="round_min_dist", type="float", default=2.0, min=0.0, max=500.0,
+              label_fa="فیلتر عدد رند: حداقل فاصله لبه از عدد رند (دلار)"),
     # --- v11 mixed style (user 2026-12-18, ideas_backlog I6): split every order into a quick part with a fixed TP
     # (``split_quick_rr`` R) and the rest with the strategy's own management (R-step trail, no TP)
     ParamSpec(name="split_enabled", type="bool", default=False, label_fa="سبک ترکیبی (تقسیم حجم)",
@@ -320,6 +330,8 @@ LIVE_PRESET_3NC = "XAU-Blocks-Live3-NC"
 LIVE_PRESET_SHAHIN = "XAU-Blocks-Shahin"
 # Mixed style (user 2026-12-18, ideas_backlog I6): Live3-R with half of every order closed at a fixed 1.5R TP
 LIVE_PRESET_MIX = "XAU-Blocks-Mix"
+# Shahin v0.1 (2026-12-18) kept as a comparison variant (not live) after v0.2 replaced the live preset
+SHAHIN_V01 = "XAU-Blocks-Shahin-0.1"
 LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S,
                                  LIVE_PRESET_3NC, LIVE_PRESET_SHAHIN, LIVE_PRESET_MIX)
 
@@ -385,10 +397,16 @@ VARIANTS: dict[str, dict[str, Any]] = {
        for a in (2.0, 4.0, 5.0)},
     "NC-s50": {**_LIVE3G, "entry_mode": "pending", "use_tp": False, "trail_tp_extend": False,
                "pending_near_share": 0.5},
-    LIVE_PRESET_SHAHIN: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
-                         "sweep_filter": True, "max_signals_per_day": 2},
+    # Shahin v0.2 (2026-12-22, three rounds on W47-W52, .claude/wiki/knowledge/shahin-strategy.md): the mixed style
+    # (one confirmed market entry, half at a 1.5R TP, half on the R-step trail) + the round-number filter ($10 levels,
+    # edge at least $2 away). v0.1's sweep + 2-signal cap left too few signals and stays as SHAHIN_V01 below.
+    LIVE_PRESET_SHAHIN: {**_LIVE3, "use_tp": False, "trail_tp_extend": False, "split_enabled": True,
+                         "split_quick_share": 0.5, "split_quick_rr": 1.5,
+                         "round_filter": True, "round_step": 10.0, "round_min_dist": 2.0},
     LIVE_PRESET_MIX: {**_LIVE3, "use_tp": False, "trail_tp_extend": False, "split_enabled": True,
                       "split_quick_share": 0.5, "split_quick_rr": 1.5},
+    SHAHIN_V01: {**_LIVE3, "entry_ladder": "edge2", "use_tp": False, "trail_tp_extend": False,
+                 "sweep_filter": True, "max_signals_per_day": 2},
 }
 
 VARIANT_TITLES_FA = {
@@ -427,7 +445,8 @@ VARIANT_TITLES_FA = {
     **{f"NC-a{a:g}": f"بدون تایید، فاصله گذاشتن {a:g}$" for a in (2.0, 4.0, 5.0)},
     "NC-s50": "بدون تایید، سهم ۵۰/۵۰",
     LIVE_PRESET_MIX: "سبک ترکیبی: پرریسک با نیمی از حجم با حد سود ثابت 1.5R و نیم دیگر با حد ضرر پله‌ای بدون حد سود",
-    LIVE_PRESET_SHAHIN: "شاهین ۰.۱: دوپله‌ای حرفه‌ای + فقط بعد از جاروی رنج آسیا و برگشت + حداکثر ۲ سیگنال در روز",
+    LIVE_PRESET_SHAHIN: "شاهین ۰.۲: سبک ترکیبی + فیلتر عدد رند (لبه ورود دست‌کم ۲ دلار دور از مضرب ۱۰)",
+    SHAHIN_V01: "شاهین ۰.۱: دوپله‌ای حرفه‌ای + فقط بعد از جاروی رنج آسیا و برگشت + حداکثر ۲ سیگنال در روز",
 }
 
 # Short Persian names of the live presets for the signals page (user 2026-12-11: nickname style); the technical id
@@ -452,8 +471,9 @@ PRESET_HINTS_FA: dict[str, str] = {
                     "در روزهای خوب سود بالا، ولی افت حساب هم می‌تواند زیاد باشد. فاصله و نسبت در تنظیمات قابل تغییرند.",
     LIVE_PRESET_3NC: "دو Limit از قبل روی لبه نزدیک و لبه دور، بدون تایید؛ حد ضرر متحرک. تاخیر ورود روی آن اثری ندارد؛ "
                      "وقتی ورود Market شما کند است.",
-    LIVE_PRESET_SHAHIN: "مثل حرفه‌ای، ولی خرید فقط بعد از شکستن کف رنج آسیا (۰۳:۳۰ تا ۱۰:۳۰ تهران) و برگشت بالای آن، "
-                        "فروش برعکس؛ حداکثر ۲ سیگنال در روز. قبل از ۱۰:۳۰ تهران سیگنال نمی‌دهد. هر هفته به‌روز می‌شود.",
+    LIVE_PRESET_SHAHIN: "مثل ترکیبی (نیمی با حد سود 1.5R، نیمی با حد ضرر پله‌ای)، ولی روی بلوکی که لبه ورودش کمتر از "
+                        "۲ دلار با عدد رند ۱۰ دلاری فاصله دارد سیگنال نمی‌دهد؛ پشت عدد رند حد ضررها جمع‌اند و شکست آن "
+                        "معمولا ادامه می‌یابد. هر هفته به‌روز می‌شود.",
     LIVE_PRESET_MIX: "مثل پرریسک، ولی هر سیگنال دو پوزیشن هم‌حجم دارد: یکی با حد سود 1.5R (سود سریع در نوسان) و "
                      "یکی با حد ضرر پله‌ای بدون حد سود (حرکت‌های بزرگ). افت حساب کمتر از پرریسک؛ حجم کل حداقل ۰٫۰۲ لات.",
 }
@@ -461,7 +481,7 @@ PRESET_HINTS_FA: dict[str, str] = {
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 14
+    version: ClassVar[int] = 15
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -816,6 +836,9 @@ class PriceBlocksSystem(TradingSystem):
                 if not regime_ok or (cap > 0 and used + _new_signals(actions[n_before:]) >= cap) or not sweep.get(bs.broken_dir == "up", True):
                     state.skip("shahin_filter")
                     continue
+                if _near_round(p, b, bs.broken_dir == "up"):
+                    state.skip("round_filter")
+                    continue
                 if confirm:
                     up = bs.broken_dir == "up"
                     if b.block_id in broke_now or not _confirmed(b, up, ctx.bar, confirm_distance):
@@ -852,6 +875,9 @@ class PriceBlocksSystem(TradingSystem):
                     continue
                 if not regime_ok or (cap > 0 and used + _new_signals(actions[n_before:]) >= cap) or not sweep.get(direction == "up", True):
                     state.skip("shahin_filter")
+                    continue
+                if _near_round(p, b, direction == "up"):
+                    state.skip("round_filter")
                     continue
                 if confirm:
                     if not _confirmed(b, direction == "up", ctx.bar, confirm_distance):
@@ -1552,6 +1578,22 @@ def _take_profit(state: PriceBlocksState, balance: float, default_distance: floa
 def _meta(state: PriceBlocksState, b: PriceBlock, entry_mode: str) -> dict[str, Any]:
     return {"importance": b.importance, "merged": b.merged, "source_ids": "+".join(b.source_ids),
             "block_upper": b.upper, "block_lower": b.lower, "variant": state.variant, "entry_mode": entry_mode}
+
+
+def _near_round(p: Mapping[str, Any], b: PriceBlock, up: bool) -> bool:
+    """Round-number filter (v15): True = refuse. The entry edge of a buy is the block's upper edge (S1 buys from
+    above, S2 buys the pullback to the broken upper edge), of a sell the lower edge. Example: step 10, min distance
+    2 -> a buy at upper 3511.00 (1.00 from 3510) is refused, at 3513.00 (3.00 from 3510) allowed."""
+    if not p.get("round_filter"):
+        return False
+    step = float(p["round_step"])
+    edge = b.upper if up else b.lower
+    dist = abs(edge - round(edge / step) * step)
+    refuse = dist < float(p["round_min_dist"]) - EPS
+    if is_dev_mode():
+        logger.debug("round filter %s edge=%.2f dist=%.2f -> %s", "buy" if up else "sell", edge, dist,
+                     "refuse" if refuse else "allow")
+    return refuse
 
 
 def _against(bs: BlockState, trend: BreakDir) -> bool:
