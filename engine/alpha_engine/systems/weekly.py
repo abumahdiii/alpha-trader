@@ -99,14 +99,22 @@ STOP: dict[str, tuple[dict[str, Any], str]] = {
     "nostop": ({}, "بی‌توقف"),
     "stop23": ({"daily_loss_limit": True, "max_consecutive_losses": 2, "max_daily_losses": 3}, "توقف ۲/۳"),
 }
-GRID_AXES = (ENTRY, EXIT, SWEEP, CAP, STOP)
+# v15 round-number filter (2026-12-22, shahin-strategy.md §8): the edge at least $2 from a $10 level
+ROUND: dict[str, tuple[dict[str, Any], str]] = {
+    "noround": ({"round_filter": False}, "بی‌عدد رند"),
+    "round2": ({"round_filter": True, "round_step": 10.0, "round_min_dist": 2.0}, "عدد رند ۲$"),
+}
+GRID_AXES = (ENTRY, EXIT, SWEEP, CAP, STOP, ROUND)
 
 
 def grid_candidate(cid: str) -> Candidate:
-    """``grid:<entry>|<exit>|<sweep>|<cap>|<stop>`` -> :class:`Candidate` (raises ``KeyError`` if unknown)."""
+    """``grid:<entry>|<exit>|<sweep>|<cap>|<stop>|<round>`` -> :class:`Candidate` (raises ``KeyError`` if unknown).
+    An id of the first round without the last axis means ``noround``."""
     if not cid.startswith("grid:"):
         raise KeyError(cid)
     parts = cid[5:].split("|")
+    if len(parts) == len(GRID_AXES) - 1:
+        parts.append("noround")
     if len(parts) != len(GRID_AXES):
         raise KeyError(cid)
     variant, entry_fa = ENTRY[parts[0]]
@@ -130,6 +138,7 @@ NAMED: dict[str, Candidate] = {c.cid: c for c in (
     Candidate("risky_exit_1.5_3fix", "پرریسک + خروج 1.5/3 ثابت", "XAU-Blocks-Live3-R",
               {"exit_plan": "1.5_3", "exit_fixed_sl": True}),
     Candidate("mix", "ترکیبی", "XAU-Blocks-Mix"),
+    Candidate("mix_1", "ترکیبی ۱ (بدون عدد رند)", "XAU-Blocks-Mix-1"),
     Candidate("shahin", "شاهین", "XAU-Blocks-Shahin"),
     Candidate("shahin_0.1", "شاهین ۰.۱", "XAU-Blocks-Shahin-0.1"),
     Candidate("sabur", "صبور", "XAU-Blocks-Live3-S2"),
