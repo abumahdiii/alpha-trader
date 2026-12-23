@@ -5,7 +5,8 @@ Safety (``.claude/rules/03_trading_safety.md`` section 1):
 * Only these package functions are ever called: ``initialize``, ``login`` (never used directly: the
   password path goes through ``initialize(login=..., password=..., server=...)``), ``shutdown``,
   ``last_error``, ``version``, ``terminal_info``, ``account_info``, ``symbol_info``, ``symbol_select``
-  (makes a symbol visible in Market Watch so its data can be read), ``symbol_info_tick``,
+  (makes a symbol visible in Market Watch so its data can be read), ``symbol_info_tick``, ``symbols_get``
+  (the broker's name of a symbol, e.g. ``XAUUSD`` for ``XAUUSD.x``),
   ``copy_rates_range``, ``copy_rates_from_pos``. :data:`ALLOWED_MT5_FUNCTIONS` enforces this at runtime:
   :meth:`Mt5Adapter._call` refuses anything else.
 * ``MetaTrader5`` is imported lazily (first :meth:`connect`), and can be injected (tests use a fake).
@@ -48,7 +49,7 @@ MT5_LOCK = threading.Lock()  # one lock for the whole process: the MetaTrader5 p
 
 ALLOWED_MT5_FUNCTIONS = frozenset({
     "initialize", "login", "shutdown", "last_error", "version", "terminal_info", "account_info",
-    "symbol_info", "symbol_select", "symbol_info_tick", "copy_rates_range", "copy_rates_from_pos",
+    "symbol_info", "symbol_select", "symbol_info_tick", "symbols_get", "copy_rates_range", "copy_rates_from_pos",
 })
 
 TRADE_MODES = {0: "demo", 1: "contest", 2: "real"}  # ACCOUNT_TRADE_MODE_DEMO/CONTEST/REAL
@@ -396,6 +397,23 @@ class Mt5Adapter:
                          spec.name, spec.digits, spec.point, spec.trade_contract_size, spec.trade_tick_value,
                          spec.trade_tick_size, spec.volume_min, spec.volume_step, spec.volume_max)
         return spec
+
+    def find_symbol(self, name: str) -> str | None:
+        """This broker's name of the app's symbol ``name`` (``XAUUSD.x`` -> ``XAUUSD`` / ``XAUUSDm``), None when it
+        has none or several candidates (:func:`alpha_engine.data.servers.find_broker_symbol`). Read-only."""
+        from .data.servers import find_broker_symbol
+
+        self.require_connected()
+
+        def similar(prefix: str) -> list[str]:
+            rows = self._call("symbols_get", f"{validate_symbol_name(prefix)}*") or ()
+            return [str(getattr(r, "name", "")) for r in rows if getattr(r, "name", "")]
+
+        found = find_broker_symbol(validate_symbol_name(name),
+                                   lambda n: self._call("symbol_info", n) is not None, similar)
+        if is_dev_mode():
+            logger.debug("symbol name %s on this broker -> %s", name, found)
+        return found
 
     def last_tick_time(self, symbol: str) -> int | None:
         """Server-clock epoch of the last tick, or None."""

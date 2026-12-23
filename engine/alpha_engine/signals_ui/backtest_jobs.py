@@ -26,6 +26,7 @@ import pandas as pd
 
 from ..config import Settings
 from ..data.cache import OhlcvCache
+from ..data.servers import LEGACY_SERVER, ServerDataError, pick_backtest_server
 from ..data.symbols import validate_symbol_name
 from ..logging_setup import get_logger, is_dev_mode
 from ..systems.base import TradingSystem
@@ -76,7 +77,9 @@ class BacktestManager:
     # ------------------------------------------------------------------------------------------ public
     def start(self, *, from_date: str, to_date: str | None, presets: Sequence[str], start_local: str | None = None,
               end_local: str | None = None, blocks_pref: str = "channel", blocks_file: str | None = None,
-              symbol: str | None = None) -> dict[str, Any]:
+              symbol: str | None = None, server: str | None = None) -> dict[str, Any]:
+        """``server``: whose cached prices are replayed (None = an xChief server with data, else the legacy SGB cache;
+        :func:`~alpha_engine.data.servers.pick_backtest_server`). Every run records it in ``meta.json``."""
         with self._lock:
             if self.running():
                 raise bt.BacktestError(["یک بک‌تست در حال اجراست؛ صبر کنید تا تمام شود یا آن را لغو کنید."], 409)
@@ -111,6 +114,10 @@ class BacktestManager:
                     store.resolve_blocks_file(self.data_dir, self.system.name, blocks_file)
                 except store.StoreError as exc:
                     raise bt.BacktestError(exc.messages_fa) from None
+            try:
+                data_server, data_symbol = pick_backtest_server(self.data_dir, sym, self.system.timeframes, server)
+            except ServerDataError as exc:
+                raise bt.BacktestError(exc.messages_fa) from None
             saved = store.read_ui_settings(self.data_dir, self.system.name)
             tz = str(saved.get("display_tz") or "Asia/Tehran")
             bt.zone(tz)  # validates
@@ -125,15 +132,17 @@ class BacktestManager:
                          now.strftime("%Y-%m-%dT%H:%M:%SZ"), "finished_utc": None, "tz": tz,
                          "request": {"from_date": d0.isoformat(), "to_date": d1.isoformat(), "presets": presets,
                                      "start_local": start_local, "end_local": end_local,
-                                     "blocks_pref": blocks_pref, "blocks_file": blocks_file, "symbol": sym}}
+                                     "blocks_pref": blocks_pref, "blocks_file": blocks_file, "symbol": sym,
+                                     "server": data_server, "data_symbol": data_symbol}}
             self._cancel.clear()
             self._thread = threading.Thread(target=self._run_job, name="backtest-job",
                                             args=(queue, saved, tz, sym, start_local, end_local, blocks_pref,
-                                                  blocks_file, job_id), daemon=True)
+                                                  blocks_file, job_id, data_server, data_symbol), daemon=True)
             self._thread.start()
             if is_dev_mode():
-                logger.debug("backtest job %s: %d day(s) x %d preset(s), window %s..%s %s, blocks %s", job_id,
-                             len(days), len(presets), start_local, end_local, tz, blocks_pref)
+                logger.debug("backtest job %s: %d day(s) x %d preset(s), window %s..%s %s, blocks %s, data %s/%s",
+                             job_id, len(days), len(presets), start_local, end_local, tz, blocks_pref, data_server,
+                             data_symbol)
             return self.status()
 
     def cancel(self) -> dict[str, Any]:
@@ -153,7 +162,7 @@ class BacktestManager:
     # ------------------------------------------------------------------------------------------ internals
     def _run_job(self, queue: list[tuple[dt.date, str]], saved: dict[str, Any], tz: str, symbol: str,
                  start_local: str | None, end_local: str | None, blocks_pref: str, blocks_file: str | None,
-                 job_id: str) -> None:
+                 job_id: str, data_server: str | None = None, data_symbol: str | None = None) -> None:
         assert self._job is not None
         try:
             for day, preset in queue:
@@ -163,7 +172,7 @@ class BacktestManager:
                 self._job.update(current={"day": day.isoformat(), "preset": preset}, bar=0, bars=0)
                 run_id = self.run_one(day, preset, saved=saved, tz=tz, symbol=symbol, start_local=start_local,
                                       end_local=end_local, blocks_pref=blocks_pref, blocks_file=blocks_file,
-                                      job_id=job_id)
+                                      job_id=job_id, server=data_server, data_symbol=data_symbol)
                 self._job["run_ids"].append(run_id)
                 self._job["done"] += 1
             else:
@@ -187,8 +196,11 @@ class BacktestManager:
     def run_one(self, day: dt.date, preset: str, *, saved: dict[str, Any], tz: str, symbol: str,
                 start_local: str | None, end_local: str | None, blocks_pref: str = "channel",
                 blocks_file: str | None = None, job_id: str | None = None,
-                now: pd.Timestamp | None = None) -> str:
-        """Run and save one (day, preset); returns its run id (status done / failed / cancelled)."""
+                now: pd.Timestamp | None = None, server: str | None = None, data_symbol: str | None = None) -> str:
+        """Run and save one (day, preset); returns its run id (status done / failed / cancelled). ``server`` /
+        ``data_symbol``: the cache read (None = the legacy SGB cache and ``symbol`` itself)."""
+        cache = OhlcvCache(self.data_dir, server=server)
+        data_symbol = data_symbol or symbol
         now = now if now is not None else pd.Timestamp.now(tz="UTC")
         root = bt.backtests_dir(self.data_dir, self.system.name)
         taken = {p.name for p in root.iterdir()} if root.is_dir() else set()
@@ -203,9 +215,11 @@ class BacktestManager:
             "preset_name_fa": self.system.preset_names_fa.get(preset), "symbol": symbol, "day": day.isoformat(),
             "tz": tz, "start_local": start_local, "end_local": end_local, "signal_only": True,
             "settings_snapshot": {k: saved.get(k) for k in store.UI_SETTINGS_DEFAULTS if k not in ("preset", "blocks_file",
-                                                                                               "trade_console")},
+                                                                                               "console")},
             "overrides": overrides, "settings_key": _settings_key({**overrides, "day_loss_pct": day_loss_pct}),
             "day_loss_pct": day_loss_pct or None, "blocks_pref": blocks_pref,
+            # whose prices were replayed (section 1.3: caches per server); the legacy cache is the SGB server's
+            "data_server": cache.server or LEGACY_SERVER, "data_symbol": data_symbol,
         }
         bt.write_json(folder / "meta.json", meta)
         notifier = QuietNotifier()
@@ -216,14 +230,14 @@ class BacktestManager:
                 raise bt.BacktestError([f"فایل بلوک روز {day.isoformat()} پیدا نشد."])
             path = store.resolve_blocks_file(self.data_dir, self.system.name, name)
             inputs = load_inputs(self.system, {"blocks": path})
-            frames = load_replay_frames(OhlcvCache(self.data_dir), self.system, symbol, day)
+            frames = load_replay_frames(cache, self.system, data_symbol, day)
             # default window = the day's first .. last cached M1 bar (the trading hours of that day)
             m1 = frames[self.system.fill_timeframe]
             default = day_bounds(day)
             if not m1.empty:
                 default = (bt.utc_ts(m1["time"].iloc[0]), bt.utc_ts(m1["time"].iloc[-1]) + pd.Timedelta(minutes=1))
             start_utc, end_utc = bt.local_window(day, start_local, end_local, tz, default=default)
-            spec_entry = OhlcvCache(self.data_dir).read_spec(symbol)
+            spec_entry = cache.read_spec(data_symbol)
             journal = Journal(folder, SESSION_ID, fresh=True)
             balance = float(overrides.get("initial_balance") or 1000.0)
             runner = LiveSystemRunner(self.system, preset=preset, symbol=symbol, inputs=inputs, day=day,

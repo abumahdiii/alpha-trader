@@ -22,6 +22,7 @@ from .config import Settings
 from .data.cache import CacheMeta, OhlcvCache, merge_frames
 from .data.gaps import GapReport, find_gaps
 from .data.schema import Timeframe, empty_frame, iso_z, to_epoch_seconds
+from .data.servers import offset_override as server_offset_override
 from .data.symbols import SymbolSpec, validate_symbol_name
 from .data.timezone import LiveOffset, OffsetError, OffsetFit, OffsetModel, fit_offset_model
 from .logging_setup import get_logger, is_dev_mode
@@ -96,11 +97,16 @@ class MarketDataService:
     cache: OhlcvCache
     clock: Any = utc_now
     update_min_interval: float = 15.0
+    # broker server of the cache (None = the legacy SGB cache) and that server's name of the offset-fit symbol
+    server: str | None = None
+    fit_symbol_name: str | None = None
     _last_update: dict[tuple[str, Timeframe], float] = field(default_factory=dict)
 
     @classmethod
-    def create(cls, settings: Settings, adapter: Mt5Adapter | None, **kwargs: Any) -> MarketDataService:
-        return cls(settings=settings, adapter=adapter, cache=OhlcvCache(settings.data_dir), **kwargs)
+    def create(cls, settings: Settings, adapter: Mt5Adapter | None, *, server: str | None = None,
+               **kwargs: Any) -> MarketDataService:
+        return cls(settings=settings, adapter=adapter, cache=OhlcvCache(settings.data_dir, server=server),
+                   server=server, **kwargs)
 
     # --- helpers ----------------------------------------------------------------------------------
 
@@ -123,7 +129,14 @@ class MarketDataService:
 
     @property
     def fit_symbol(self) -> str:
+        if self.fit_symbol_name:
+            return self.fit_symbol_name
         return FIT_SYMBOL if FIT_SYMBOL in self.symbols else self.symbols[0]
+
+    @property
+    def offset_override(self) -> float | None:
+        """Fixed UTC offset of this cache's server (``MT5_SERVER_UTC_OFFSET`` belongs to the legacy server only)."""
+        return server_offset_override(self.settings.data_dir, self.server, self.settings.mt5_server_utc_offset)
 
     # --- broker offset ----------------------------------------------------------------------------
 
@@ -144,7 +157,7 @@ class MarketDataService:
         epochs = raw.frame["time"].to_numpy(dtype="int64")
         # the bar that may still be forming has no complete week close; the fit ignores the last week anyway
         fit = fit_offset_model(epochs, Timeframe.H1.seconds, live=live,
-                               override_hours=self.settings.mt5_server_utc_offset, now_utc=now)
+                               override_hours=self.offset_override, now_utc=now)
         self.cache.write_offset_fit(fit)
         if is_dev_mode():
             logger.debug("offset model stored: %s (source=%s, match=%.2f over %d weeks)",
@@ -158,7 +171,7 @@ class MarketDataService:
         return self.cache.read_offset_fit()
 
     def effective_model(self) -> OffsetModel:
-        override = self.settings.mt5_server_utc_offset
+        override = self.offset_override
         if override is not None:
             return OffsetModel.fixed(override)
         fit = self.cache.read_offset_fit()

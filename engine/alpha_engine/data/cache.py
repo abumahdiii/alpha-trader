@@ -1,6 +1,7 @@
 """Local OHLCV cache (decision D6).
 
-Layout under ``<data_dir>/cache/``::
+Layout under ``<data_dir>/cache/`` (the legacy SGB cache; every other server: ``cache/servers/<slug>/``, see
+:mod:`alpha_engine.data.servers`)::
 
     ohlcv/<SYMBOL>_<TF>.parquet      canonical UTC frame + key-value metadata (b"alpha_trader" -> JSON)
     ohlcv/<SYMBOL>_<TF>.parquet.lock single-writer lockfile (exists only while a writer holds it)
@@ -36,6 +37,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ..logging_setup import get_logger, is_dev_mode
 from .schema import SCHEMA_VERSION, Timeframe, empty_frame, iso_z, normalize_frame, sort_dedupe, validate_frame
+from .servers import cache_root
 from .symbols import SymbolSpec, validate_symbol_name
 from .timezone import OffsetFit
 
@@ -298,9 +300,14 @@ def merge_frames(old: pd.DataFrame | None, new: pd.DataFrame | None) -> pd.DataF
 # --- the cache -----------------------------------------------------------------------------------
 
 class OhlcvCache:
-    def __init__(self, data_dir: Path | str, *, lock_timeout: float = 30.0, stale_after: float = 600.0) -> None:
+    """``server`` None / the SGB server = the legacy ``<data>/cache`` (unchanged); any other server has its own
+    folder with its own offset fit (:mod:`alpha_engine.data.servers`)."""
+
+    def __init__(self, data_dir: Path | str, *, server: str | None = None, lock_timeout: float = 30.0,
+                 stale_after: float = 600.0) -> None:
         self.data_dir = Path(data_dir)
-        self.root = self.data_dir / "cache"
+        self.server = server
+        self.root = cache_root(self.data_dir, server)
         self.ohlcv_dir = self.root / "ohlcv"
         self.symbols_dir = self.root / "symbols"
         self.lock_timeout = lock_timeout

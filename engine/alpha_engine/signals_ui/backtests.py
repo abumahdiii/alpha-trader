@@ -144,19 +144,24 @@ def day_blocks(data_dir: Path, system: str, day: dt.date) -> list[str]:
     return sorted(p.name for p in folder.glob("*.csv") if d in p.name and "_explain" not in p.name)
 
 
-def day_info(data_dir: Path, system: Any, symbol: str, day: dt.date, tz: str) -> dict[str, Any]:
-    """Cache coverage of one trading day (first/last M1 bar, UTC + local) and its block files."""
+def day_info(data_dir: Path, system: Any, symbol: str, day: dt.date, tz: str,
+             server: str | None = None) -> dict[str, Any]:
+    """Cache coverage of one trading day (first/last M1 bar, UTC + local) and its block files, in the cache a
+    backtest would read (``server`` None = xChief if cached, else the legacy SGB cache)."""
     from ..data.cache import OhlcvCache
+    from ..data.servers import pick_backtest_server
     from ..systems.runner import load_frames
 
     day_start = pd.Timestamp(day.isoformat(), tz="UTC")
     day_end = day_start + pd.Timedelta(days=1)
-    out: dict[str, Any] = {"date": day.isoformat(), "symbol": symbol, "tz": tz, "cached": False,
+    out: dict[str, Any] = {"date": day.isoformat(), "symbol": symbol, "tz": tz, "cached": False, "server": server,
                            "blocks": day_blocks(data_dir, system.name, day),
                            "blocks_pick": {p: pick_blocks(data_dir, system.name, day, p) for p in BLOCK_PREFS}}
     try:
-        frames = load_frames(OhlcvCache(data_dir), symbol, system.timeframes, day_start, day_end)
-    except Exception:  # noqa: BLE001 - a missing / unreadable cache is just "not cached"
+        chosen, data_symbol = pick_backtest_server(data_dir, symbol, system.timeframes, server)
+        out["server"] = chosen
+        frames = load_frames(OhlcvCache(data_dir, server=chosen), data_symbol, system.timeframes, day_start, day_end)
+    except Exception:  # noqa: BLE001 - no server with data / a missing or unreadable cache is just "not cached"
         if is_dev_mode():
             logger.debug("backtest day info %s: cache unreadable", day, exc_info=True)
         return out
