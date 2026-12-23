@@ -103,6 +103,14 @@ def _no_order_process(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(trade_bridge, "worker_argv", blocked)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The signals app never sees (so never opens or reads) the MT5 terminals of this PC; tests pass their own."""
+    from alpha_engine.signals_ui import app as signals_app
+
+    monkeypatch.setattr(signals_app, "discover_default", lambda: [])
+
+
 @pytest.fixture
 def make_settings(tmp_path: Path) -> Callable[..., Settings]:
     """Factory: ``make_settings("KEY=value\\n...", environ={...})`` -> Settings from a tmp fake .env.

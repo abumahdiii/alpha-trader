@@ -5,7 +5,7 @@ Everything lives under ``<data>/systems/<system>/``:
 * ``blocks/<name>.csv`` -- uploaded block files (validated with the system's own input loader before saving);
 * ``live/<YYYY-MM-DD>/suggestions.csv`` + ``events.csv`` -- written by :class:`~alpha_engine.systems.live.Journal`
   (read-only here); replays are in ``live/replay-<YYYY-MM-DD>/``;
-* ``live/ui_settings.json`` -- the settings page (preset, block file, account balance, open-risk budget);
+* ``live/ui_settings.json`` -- the settings page (preset, block file, account balance, open-risk budget, console);
 * ``live/tracking.csv`` -- what the user did with each suggestion (taken / skipped / closed = "I exited by hand" /
   pending + actual prices),
   upserted by ``(date, session_id, order_id)``; every write goes to a temp file first and then replaces the file,
@@ -41,6 +41,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -86,9 +87,9 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "telegram_signal_enabled": True, "telegram_action_enabled": True,
                                         "telegram_result_enabled": True, "telegram_session_enabled": True,
                                         "telegram_summary_enabled": True, "telegram_trade_enabled": True,
-                                        # MT5 console the user picked for trading (roadmap E3). Only remembered for
-                                        # now: nothing sends orders; "" = none
-                                        "trade_console": ""}
+                                        # the ONE MT5 console of prices, signals and orders (section 1.3, user
+                                        # 2026-12-23); "" = default (xChief if found, else MT5_TERMINAL_PATH)
+                                        "console": ""}
 # session auto-stop rules: (enabled key, value key, min, max, integer?)
 STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_consec_enabled", "stop_consec_count", 1, 100, True),
@@ -148,17 +149,23 @@ def ui_settings_path(data_dir: Path, system: str) -> Path:
     return live_dir(data_dir, system) / "ui_settings.json"
 
 
-def read_ui_settings(data_dir: Path, system: str) -> dict[str, Any]:
+def read_ui_settings(data_dir: Path, system: str, *, strict: bool = False) -> dict[str, Any]:
+    """Saved settings over the defaults. A file that cannot be read gives the defaults, or with ``strict`` (before a
+    write) a :class:`StoreError`, so a briefly locked file is never overwritten with the defaults."""
     import json
 
     out = dict(UI_SETTINGS_DEFAULTS)
     path = ui_settings_path(data_dir, system)
     if path.is_file():
         try:
-            saved = json.loads(path.read_text(encoding="utf-8"))
+            saved = json.loads(_read_retry(path))
             if isinstance(saved, dict):
                 out.update({k: saved[k] for k in UI_SETTINGS_DEFAULTS if k in saved})
+                if "console" not in saved and saved.get("trade_console"):  # before 2026-12-23: the trade console
+                    out["console"] = str(saved["trade_console"])
         except (OSError, ValueError):
+            if strict:
+                raise StoreError(["فایل تنظیمات الان خوانده نشد؛ دوباره ذخیره کنید."]) from None
             if is_dev_mode():
                 logger.debug("signals ui: unreadable settings %s", path, exc_info=True)
     return out
@@ -211,7 +218,7 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
     """Validate and save; returns the stored settings. Balance > 0, budget 0..100 % (0 = no cap)."""
     import json
 
-    current = read_ui_settings(data_dir, system)
+    current = read_ui_settings(data_dir, system, strict=True)
     errors: list[str] = []
     for key in ("initial_balance", "max_open_risk_pct", "risk_pct", "ladder_step", "ladder_sl_step", "ladder_ratio",
                 "pending_arm", "pending_near_pct"):
@@ -224,8 +231,8 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
     for key in ("preset", "blocks_file"):
         if key in values and values[key] is not None:
             current[key] = str(values[key])[:200]
-    if values.get("trade_console") is not None:  # "" clears it; the API checks that the console exists
-        current["trade_console"] = str(values["trade_console"])[:500]
+    if values.get("console") is not None:  # "" = the default console; the API checks that the console exists
+        current["console"] = str(values["console"])[:500]
     for flag in SETTINGS_FLAGS:
         if values.get(flag) is not None:
             current[flag] = bool(values[flag])
@@ -291,6 +298,18 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
         return []
     with path.open(encoding="utf-8-sig", newline="") as fh:
         return [dict(r) for r in csv.DictReader(fh)]
+
+
+def _read_retry(path: Path, attempts: int = 5, delay: float = 0.05) -> str:
+    """Read a small file that another thread may be replacing at this moment (Windows locks it briefly)."""
+    for _ in range(attempts - 1):
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise
+        except OSError:
+            time.sleep(delay)
+    return path.read_text(encoding="utf-8")
 
 
 def _atomic_write(path: Path, data: bytes) -> None:

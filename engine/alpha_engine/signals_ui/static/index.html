@@ -399,10 +399,10 @@
             <div class="panel-h"><h3>کنسول‌های MT5</h3><span class="spacer"></span><button class="ghost" id="conRefresh">تازه‌سازی فهرست</button></div>
             <div class="panel-b">
               <div id="conList"></div>
-              <span class="hint muted" style="font-size:12px">«بررسی حساب» فقط نوع حساب کنسول باز را می‌خواند و چیزی را تغییر نمی‌دهد؛ رمز پرسیده نمی‌شود. کنسول داده از فایل تنظیمات موتور می‌آید.</span>
+              <span class="hint muted" style="font-size:12px">قیمت، سیگنال و معامله همه از همین یک کنسول است. پیش‌فرض: کنسول xChief. «بررسی حساب» فقط نوع حساب را می‌خواند؛ رمز پرسیده نمی‌شود.</span>
               <h4 style="margin:18px 0 4px;font-size:13.5px">حالت کار</h4>
               <div id="tradeMode"></div>
-              <span class="hint muted" style="font-size:12px">با «اجازه معامله»، برنامه سیگنال‌ها را خودش در کنسول معامله اجرا می‌کند (فقط بروکر xChief). حجم از عدد کوچک‌ترِ «موجودی» بالا و ارزش واقعی حساب حساب می‌شود. با توقف جلسه یا بستن برنامه، پوزیشن‌های برنامه بسته می‌شوند.</span>
+              <span class="hint muted" style="font-size:12px">با «اجازه معامله»، برنامه سیگنال‌ها را خودش در همین کنسول اجرا می‌کند؛ انتخاب کنسول و حساب با شماست. حجم از عدد کوچک‌ترِ «موجودی» بالا و ارزش واقعی حساب حساب می‌شود. با توقف جلسه یا بستن برنامه، پوزیشن‌های برنامه بسته می‌شوند.</span>
             </div>
           </div>
           <div class="panel">
@@ -1037,7 +1037,7 @@ for (const [id, key] of NT_FIELDS) $(id).addEventListener("change", async () => 
   catch (e) { toast(e.message, "err"); }
 });
 // MT5 consoles (roadmap E3): list without connecting; the account is read only on a click, for an open console
-const CON = { rows: [], missing: "", info: {} };
+const CON = { rows: [], missing: "", saved: "", info: {} };
 const CON_TYPE = { demo: "دمو", real: "⚠ واقعی", contest: "مسابقه", unknown: "نامعلوم" };
 const CON_MARGIN = { hedge: "Hedge", netting: "Netting", exchange: "Exchange", unknown: "نامعلوم" };
 function conInfo(c) {
@@ -1049,21 +1049,26 @@ function conInfo(c) {
     + ` · Algo Trading ${i.algo_trading ? "روشن" : "خاموش"}${i.connected ? "" : " · قطع از سرور"}`;
 }
 function renderConsoles() {
-  const rows = CON.rows.map((c, k) => `<tr><td><input type="radio" name="conTrade" value="${k}"${c.is_trade ? " checked" : ""} aria-label="کنسول معامله ${esc(c.name)}"></td>
-    <td><b>${esc(c.name)}</b>${c.is_data ? ' <span class="tag">داده بازار</span>' : ""}<div class="muted" dir="ltr" style="font-size:11px">${esc(c.path)}</div></td>
+  const rows = CON.rows.map((c, k) => `<tr><td><input type="radio" name="conTrade" value="${k}"${CON.saved && c.is_console ? " checked" : ""} aria-label="کنسول ${esc(c.name)}"></td>
+    <td><b>${esc(c.name)}</b>${c.is_console ? ' <span class="tag">کنسول برنامه</span>' : ""}<div class="muted" dir="ltr" style="font-size:11px">${esc(c.path)}</div></td>
     <td>${c.running ? "باز" : "بسته"}</td><td>${conInfo(c)}</td>
-    <td>${c.running ? `<button class="ghost" data-probe="${k}">بررسی حساب</button>` : ""}</td></tr>`).join("");
-  $("conList").innerHTML = (CON.missing ? `<p class="hint">کنسول معامله ذخیره‌شده دیگر روی سیستم پیدا نمی‌شود: <span dir="ltr">${esc(CON.missing)}</span></p>` : "")
-    + (rows ? `<div class="tablewrap"><table class="grid"><tr><th>معامله</th><th>کنسول</th><th>وضعیت</th><th>حساب</th><th></th></tr>
-      <tr><td><input type="radio" name="conTrade" value=""${CON.rows.some((c) => c.is_trade) ? "" : " checked"} aria-label="بدون کنسول معامله"></td><td colspan="4">هیچ‌کدام</td></tr>${rows}</table></div>`
+    <td>${c.running ? `<button class="ghost" data-probe="${k}">بررسی حساب</button>` : `<button class="ghost" data-launch="${k}">باز کردن</button>`}</td></tr>`).join("");
+  $("conList").innerHTML = (CON.missing ? `<p class="hint">کنسول ذخیره‌شده دیگر روی سیستم پیدا نمی‌شود: <span dir="ltr">${esc(CON.missing)}</span></p>` : "")
+    + (rows ? `<div class="tablewrap"><table class="grid"><tr><th>انتخاب</th><th>کنسول</th><th>وضعیت</th><th>حساب</th><th></th></tr>
+      <tr><td><input type="radio" name="conTrade" value=""${CON.saved ? "" : " checked"} aria-label="کنسول پیش‌فرض"></td><td colspan="4">پیش‌فرض (xChief)</td></tr>${rows}</table></div>`
       : '<p class="hint">هیچ کنسول MT5 روی این سیستم پیدا نشد.</p>');
 }
 async function loadConsoles() {
-  try { const r = await api("/api/consoles"); CON.rows = r.consoles; CON.missing = r.trade_console_missing ? r.trade_console : ""; renderConsoles(); }
+  try { const r = await api("/api/consoles"); CON.rows = r.consoles; CON.saved = r.console; CON.missing = r.console_missing ? r.console : ""; renderConsoles(); }
   catch (e) { toast(e.message, "err"); }
 }
 $("conRefresh").addEventListener("click", () => { CON.info = {}; loadConsoles(); });
 $("conList").addEventListener("click", async (ev) => {
+  const l = ev.target.closest("button[data-launch]");
+  if (l) { const c = CON.rows[Number(l.dataset.launch)]; if (!confirm(`کنسول «${c.name}» باز شود؟`)) return;
+    toast("در حال باز کردن کنسول و انتظار برای لاگین…");
+    try { await post("/api/consoles/launch", { path: c.path }); toast("کنسول باز و لاگین شد.", "ok"); } catch (e) { toast(e.message, "err"); }
+    loadConsoles(); return; }
   const b = ev.target.closest("button[data-probe]"); if (!b) return;
   const c = CON.rows[Number(b.dataset.probe)]; CON.info[c.path] = { busy: true }; renderConsoles();
   try { CON.info[c.path] = await post("/api/consoles/probe", { path: c.path }); } catch (e) { CON.info[c.path] = { ok: false, error_fa: e.message }; }
@@ -1072,7 +1077,7 @@ $("conList").addEventListener("click", async (ev) => {
 $("conList").addEventListener("change", async (ev) => {
   if (ev.target.name !== "conTrade") return;
   const c = ev.target.value === "" ? null : CON.rows[Number(ev.target.value)];
-  try { S.settings = await post("/api/settings", { trade_console: c ? c.path : "" }); toast(c ? "کنسول معامله ذخیره شد." : "کنسول معامله پاک شد.", "ok"); }
+  try { S.settings = await post("/api/settings", { console: c ? c.path : "" }); toast(c ? "کنسول ذخیره شد." : "کنسول پیش‌فرض انتخاب شد.", "ok"); }
   catch (e) { toast(e.message, "err"); }
   loadConsoles(); loadTrade();
 });
@@ -1121,18 +1126,17 @@ async function tradeOff() {
   catch (e) { toast("خاموش نشد:\n" + e.message, "err"); }
 }
 async function tradeOn() {
-  const c = CON.rows.find((x) => x.is_trade); if (!c) { toast("اول کنسول معامله را انتخاب کنید.", "err"); return; }
-  if (!c.running) { toast("کنسول معامله باز نیست؛ آن را باز و لاگین کنید و «تازه‌سازی فهرست» را بزنید.", "err"); return; }
+  const c = CON.rows.find((x) => x.is_console); if (!c) { toast("اول کنسول را انتخاب کنید.", "err"); return; }
+  if (!c.running) { toast("کنسول باز نیست؛ با «باز کردن» آن را باز کنید.", "err"); return; }
   toast("در حال خواندن حساب…"); let i;
   try { i = await post("/api/consoles/probe", { path: c.path }); } catch (e) { toast(e.message, "err"); return; }
   if (!i.ok) { toast(i.error_fa, "err"); return; }
   const type = CON_TYPE[i.trade_mode] || CON_TYPE.unknown; const demo = i.trade_mode === "demo";
   openModal("اجازه معامله", `<p style="font-size:26px;font-weight:700;margin:0;text-align:center;color:${demo ? "var(--buy)" : "var(--sell)"}">${type}</p>
     <p style="margin:0;text-align:center">${esc(i.company)}<br><span dir="ltr">${esc(i.server)} ${esc(i.login_masked || "")}</span></p>
-    <label class="choice"><input type="checkbox" id="tmOk"> بررسی کردم، این حساب <b>${type}</b> است و اجازه معامله می‌دهم.</label>
-    ${demo ? "" : '<div class="field"><label>۴ رقم آخر شماره حساب</label><input id="tmLast" inputmode="numeric" maxlength="4" autocomplete="off"></div>'}`, async () => {
+    <label class="choice"><input type="checkbox" id="tmOk"> بررسی کردم، این حساب <b>${type}</b> است و اجازه معامله می‌دهم.</label>`, async () => {
     if (!$("tmOk").checked) { toast("اول نوع حساب را تایید کنید.", "err"); return "keep"; }
-    renderTrade(await post("/api/trade/enable", { confirmed: true, trade_mode: i.trade_mode, login_masked: i.login_masked || "", last4: $("tmLast") ? $("tmLast").value : "" }));
+    renderTrade(await post("/api/trade/enable", { confirmed: true, trade_mode: i.trade_mode, login_masked: i.login_masked || "" }));
     toast("اجازه معامله ثبت شد؛ در شروع سشن پرسیده می‌شود.", "ok");
   }, { okText: "اجازه می‌دهم" });
 }
@@ -1181,10 +1185,22 @@ async function startSession() {
   catch (e) { toast("تنظیمات ذخیره نشد:\n" + e.message, "err"); showPage("settings"); return; }
   body.resume = "ask"; body.day_account = "ask"; body.trade = "ask";
   const r = await post("/api/session/start", body);
+  if (r.console_closed) return askConsole(body, r.console_closed);
   if (r.choice_needed) return askResume(body, r.choice_needed);
   if (r.day_account_choice) return askDayAccount(body, r.day_account_choice);
   if (r.trade_choice) return askTrade(body, r.trade_choice);
   started(r, body);
+}
+// the console is closed: open it only with the user's yes (section 1.3, user 2026-12-23), then the usual questions
+function askConsole(body, c) {
+  openModal("کنسول بسته است", `<p>${esc(c.message_fa)}</p><p class="muted" style="font-size:12px">برنامه همان کنسول را باز می‌کند و تا لاگین آن صبر می‌کند.</p>`, async () => {
+    body.open_console = true; toast("در حال باز کردن کنسول و انتظار برای لاگین…");
+    const r = await post("/api/session/start", body);
+    if (r.choice_needed) { askResume(body, r.choice_needed); return "keep"; }
+    if (r.day_account_choice) { askDayAccount(body, r.day_account_choice); return "keep"; }
+    if (r.trade_choice) { askTrade(body, r.trade_choice); return "keep"; }
+    started(r, body);
+  }, { okText: "باز شود" });
 }
 // "may trade" is on and not saved (or the console is not usable): asked last, once per session (user 2026-12-18)
 function askTrade(body, c) {

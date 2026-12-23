@@ -94,11 +94,25 @@ def test_every_check_refuses_before_anything_is_sent(mt5, change, order, code) -
     assert answer["ok"] is False and answer["error"] == code and answer["error_fa"] and mt5.requests == []
 
 
-def test_another_broker_is_refused_even_with_its_own_key(mt5) -> None:
-    mt5.account.server = "SarmayeGozareBartar-Real"
-    answer = Executor(mt5, CONSOLE).handle({"op": "hello", "account_key": _key(mt5), "trade_mode": "demo",
+def test_any_broker_may_trade_but_never_without_a_stop_loss_or_beyond_the_cap(mt5) -> None:
+    # section 1.3 (user 2026-12-23): no broker check; the stop-loss and the risk caps stay
+    mt5.account.server, mt5.account.company, mt5.account.trade_mode = "SarmayeGozareBartar-Real", "SGB", 2
+    ex = Executor(mt5, CONSOLE, sleep=lambda s: None)
+    assert ex.handle({"op": "hello", "account_key": _key(mt5), "trade_mode": "real", "symbol": "XAUUSD",
+                      "max_risk_pct": 20.0})["ok"]
+    assert ex.handle(_order(sl=None))["error"] == "no_sl"
+    assert ex.handle(_order(volume=0.06))["error"] == "risk_cap" and mt5.requests == []
+    assert ex.handle(_order())["ok"] and all(p.sl > 0 for p in mt5.positions.values())
+
+
+def test_an_account_of_unknown_type_or_without_a_risk_cap_is_refused(mt5) -> None:
+    mt5.account.trade_mode = 7  # the terminal reports a type the program does not know
+    answer = Executor(mt5, CONSOLE).handle({"op": "hello", "account_key": _key(mt5), "trade_mode": "unknown",
                                             "symbol": "XAUUSD", "max_risk_pct": 10})
     assert answer["error"] == "scope" and mt5.requests == []
+    answer = Executor(mt5, CONSOLE).handle({"op": "hello", "account_key": _key(mt5), "trade_mode": "unknown",
+                                            "symbol": "XAUUSD", "max_risk_pct": 0})
+    assert answer["error"] == "no_cap"
 
 
 def test_risk_cap_counts_what_is_open_and_the_rate_is_limited(mt5) -> None:

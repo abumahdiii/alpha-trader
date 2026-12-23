@@ -1,14 +1,15 @@
 """The order executor (roadmap E5): the ONE module of the engine that talks to the trading functions of MetaTrader 5.
 
-It runs as a child process (``python -m alpha_engine --trade-worker PATH``) attached to the TRADE console, because the
-``MetaTrader5`` package is one global connection per process and the session process holds the data console. The parent
-(:mod:`alpha_engine.trade_bridge`) sends one JSON request per line on stdin; one JSON answer per request goes to stdout.
+It runs as a child process (``python -m alpha_engine --trade-worker PATH``) attached to the session's console (the ONE
+console of prices, signals and orders, section 1.3), because the ``MetaTrader5`` package is one global connection per
+process and the session process holds its own connection for the prices. The parent (:mod:`alpha_engine.trade_bridge`)
+sends one JSON request per line on stdin; one JSON answer per request goes to stdout.
 
-Safety (``.claude/rules/03_trading_safety.md`` sections 1.1 and 1.2), all checked HERE before every order, whatever the
-parent asked for:
+Safety (``.claude/rules/03_trading_safety.md`` section 1.3: any broker and account the user allowed), all checked HERE
+before every order, whatever the parent asked for:
 
-* the console runs already (it is never started), and its account is the one the user allowed (hash of server + login,
-  same type), of the broker xChief, a hedging account, with algo trading on;
+* the console runs already (this process never starts it), and its account is the one the user allowed (hash of
+  server + login, same type, a known type), a hedging account, with algo trading on;
 * a stop-loss on the right side of the price, the contract size the signal was sized for, a volume inside the symbol's
   limits, the total open risk inside the cap, at most ``MAX_OPEN`` orders + positions and ``MAX_PER_MINUTE`` new ones;
 * nothing is sent twice: each order carries a token (its ``comment``); an answer that got lost is looked up by token,
@@ -16,7 +17,8 @@ parent asked for:
 * only orders and positions with our ``MAGIC`` number are ever touched;
 * when stdin closes (the program crashed or was closed), our limits are withdrawn and our positions are closed.
 
-Prices. The system works on BID prices of the data broker. ``basis`` = trade-broker bid - data-broker bid at the order;
+Prices. The system works on BID prices of the session's feed. ``basis`` = this console's bid - the feed's bid at the order
+(about 0 with one console; kept as a guard against a stale quote);
 a sell leaves at the ask, so its levels get ``basis + spread`` (as does the price of a buy limit). ``shift`` (what was
 added to SL and TP) is returned to the parent, which sends it back with every later move of that position.
 

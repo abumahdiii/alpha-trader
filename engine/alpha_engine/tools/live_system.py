@@ -191,8 +191,13 @@ def connect_live_feed(settings: Settings, system: TradingSystem, symbol: str, da
                       adapter: Any = None) -> tuple[Any, Any, Mt5Feed | None]:
     """Attach to the logged-in MT5 terminal (read-only) and build the live feed.
 
+    The bars go to the cache of the terminal's SERVER (:mod:`alpha_engine.data.servers`: the SGB server keeps the
+    legacy cache, every other server its own folder, offset fit and symbol name). ``symbol`` is the app's name; the
+    feed reads the server's name of it (mapped in ``server.json``, else found in the terminal and remembered).
+
     Returns ``(adapter, status, feed)``; ``feed`` is None when the terminal is not connected (the caller reports
     ``status`` and must still call ``adapter.shutdown()``)."""
+    from ..data import servers
     from ..market_data import MarketDataService
     from ..mt5_adapter import Mt5Adapter, Mt5Error
 
@@ -200,13 +205,31 @@ def connect_live_feed(settings: Settings, system: TradingSystem, symbol: str, da
     status = adapter.connect()
     if status.state != "connected":
         return adapter, status, None
-    market = MarketDataService.create(settings, adapter, clock=adapter.clock)
+    server = getattr(status, "server", None)
+    feed_symbol = symbol
+    if not servers.is_legacy(server):
+        servers.register_server(settings.data_dir, server)
+        feed_symbol = servers.broker_symbol(settings.data_dir, server, symbol)
+        if feed_symbol == symbol:  # nothing mapped yet: ask the terminal (read-only)
+            try:
+                found = adapter.find_symbol(symbol)
+            except Mt5Error as exc:
+                found = None
+                logger.warning("symbol name of %s on %s unknown: %s", symbol, server, exc)
+            if found:
+                servers.remember_symbol(settings.data_dir, server, symbol, found)
+                feed_symbol = found
+    if is_dev_mode():
+        logger.debug("live feed: server %s, cache %s, symbol %s -> %s", server, servers.server_slug(server) or "legacy",
+                     symbol, feed_symbol)
+    market = MarketDataService.create(settings, adapter, server=server, clock=adapter.clock,
+                                      fit_symbol_name=None if servers.is_legacy(server) else feed_symbol)
     try:
-        spec = adapter.symbol_spec(symbol)
+        spec = adapter.symbol_spec(feed_symbol)
         market.cache.write_spec(spec, "mt5")
     except Mt5Error as exc:
-        logger.warning("symbol spec %s unavailable: %s", symbol, exc)
-    return adapter, status, Mt5Feed(market, symbol, system.timeframes, system.decision_timeframe, day,
+        logger.warning("symbol spec %s unavailable: %s", feed_symbol, exc)
+    return adapter, status, Mt5Feed(market, feed_symbol, system.timeframes, system.decision_timeframe, day,
                                     fill_tf=system.fill_timeframe)
 
 

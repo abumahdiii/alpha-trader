@@ -160,23 +160,25 @@ def ui(tmp_path, make_settings):
     return SimpleNamespace(client=client, rows=rows, probed=probed)
 
 
-def test_listing_never_probes_and_marks_the_data_console(ui) -> None:
+def test_listing_never_probes_and_marks_the_one_console(ui) -> None:
     got = ui.client.get("/api/consoles").json()
-    assert [(c["name"], c["running"], c["is_data"], c["is_trade"]) for c in got["consoles"]] == [
-        ("Broker A", True, True, False), ("MT5 B", False, False, False)]
-    assert got["trade_console"] == "" and not ui.probed
+    # nothing saved and no xChief console: the legacy MT5_TERMINAL_PATH is THE console
+    assert [(c["name"], c["running"], c["is_console"]) for c in got["consoles"]] == [
+        ("Broker A", True, True), ("MT5 B", False, False)]
+    assert got["console"] == "" and got["source"] == "env" and got["effective"]["path"] == A and not ui.probed
 
 
-def test_trade_console_is_saved_cleared_and_must_exist(ui) -> None:
-    save = lambda v: ui.client.post("/api/settings", json={"trade_console": v})  # noqa: E731
-    assert save(B).json()["trade_console"] == B
-    assert ui.client.post("/api/settings", json={"initial_balance": 300}).json()["trade_console"] == B  # kept
-    assert ui.client.get("/api/consoles").json()["consoles"][1]["is_trade"] is True
+def test_console_is_saved_cleared_and_must_exist(ui) -> None:
+    save = lambda v: ui.client.post("/api/settings", json={"console": v})  # noqa: E731
+    assert save(B).json()["console"] == B
+    assert ui.client.post("/api/settings", json={"initial_balance": 300}).json()["console"] == B  # kept
+    assert ui.client.get("/api/consoles").json()["consoles"][1]["is_console"] is True
     assert save(r"C:\Windows\System32\cmd.exe").status_code == 400
-    assert ui.client.get("/api/settings").json()["trade_console"] == B
+    assert ui.client.get("/api/settings").json()["console"] == B
     ui.rows.pop()  # uninstalled later: reported, not silently replaced
-    assert ui.client.get("/api/consoles").json()["trade_console_missing"] is True
-    assert save("").json()["trade_console"] == ""
+    got = ui.client.get("/api/consoles").json()
+    assert got["console_missing"] is True and got["effective"] is None
+    assert save("").json()["console"] == ""
 
 
 def test_probe_endpoint_only_accepts_discovered_consoles(ui) -> None:
@@ -188,4 +190,100 @@ def test_probe_endpoint_only_accepts_discovered_consoles(ui) -> None:
 
 def test_page_has_the_consoles_panel(ui) -> None:
     html = ui.client.get("/").text
-    assert 'id="conList"' in html and "بررسی حساب" in html and "فقط بروکر xChief" in html and 'id="tradeMode"' in html
+    assert 'id="conList"' in html and "بررسی حساب" in html and "همین یک کنسول" in html and 'id="tradeMode"' in html
+    assert "tmLast" not in html and "console_closed" in html and "/api/consoles/launch" in html
+
+
+# ------------------------------------------------------------------------------------- the one console
+
+X = r"C:\Program Files\xChief MT5 Terminal\terminal64.exe"
+
+
+def test_pick_console_prefers_the_setting_then_xchief_then_the_env_path() -> None:
+    rows = [Console(A, "Broker A", True), Console(X, "xChief MT5 Terminal", False), Console(B, "MT5 B", False)]
+    assert consoles.pick_console(B, rows, A) == {"console": rows[2], "source": "setting", "missing": False}
+    assert consoles.pick_console(r"D:\gone\terminal64.exe", rows, A)["missing"] is True
+    assert consoles.pick_console("", rows, A) == {"console": rows[1], "source": "xchief", "missing": False}
+    assert consoles.pick_console("", rows[::2], A)["source"] == "env"
+    assert consoles.pick_console("", rows[2:], A) == {"console": None, "source": None, "missing": False}  # A not here
+
+
+def test_console_settings_never_hand_the_env_login_to_another_console(make_settings) -> None:
+    settings = make_settings("", environ={"MT5_TERMINAL_PATH": A, "MT5_LOGIN": "12345678", "MT5_PASSWORD": "pw",
+                                          "MT5_SERVER": "Srv"})
+    assert consoles.console_settings(settings, None) is settings
+    assert consoles.console_settings(settings, A.upper()) is settings  # same console: its own .env login
+    other = consoles.console_settings(settings, X)
+    assert other.mt5_terminal_path == X and other.mt5_login is None and other.mt5_password is None
+    assert other.mt5_server is None and other.data_dir == settings.data_dir
+
+
+def test_describe_account_of_a_terminal_that_is_still_starting() -> None:
+    got = _read(FakeMt5(A, login=0))
+    assert got["ok"] is False and "لاگین" in got["error_fa"]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def sleep(self, s: float) -> None:
+        self.t += s
+
+    def now(self) -> float:
+        return self.t
+
+
+def _launcher(rows: list[Console], *, running: Any, probe: Any, popen: Any, clock: Clock) -> Any:
+    listing = running if callable(running) else (lambda: list(running))
+    return consoles.ConsoleLauncher(discover=lambda: list(rows), probe=probe, running=listing, popen=popen,
+                                    sleep=clock.sleep, monotonic=clock.now, run_timeout=30, login_timeout=60, poll=5)
+
+
+def test_launcher_opens_only_the_discovered_terminal_and_waits_for_the_login() -> None:
+    clock, started, reads = Clock(), [], []
+
+    def popen(argv: list[str], **kw: Any) -> Any:
+        started.append((argv, kw))
+        return SimpleNamespace()
+
+    def running() -> list[str]:  # the process shows up 10 s after the start
+        return [X] if started and clock.t >= 10 else []
+
+    def probe(c: Console) -> dict[str, Any]:
+        reads.append(clock.t)
+        if clock.t < 25:  # running, but not yet connected to its server
+            return {"ok": True, "connected": False, "login_masked": "****5678"}
+        return {"ok": True, "connected": True, "login_masked": "****5678", "account_key": "secret", "server": "S"}
+
+    launcher = _launcher([Console(X, "xChief MT5 Terminal", False)], running=running, probe=probe, popen=popen,
+                         clock=clock)
+    got = launcher.launch(X.lower())
+    assert got["ok"] and got["started"] and got["console"]["path"] == X and "account_key" not in got["account"]
+    (argv, kw), = started
+    assert argv == [X] and "shell" not in kw and kw["cwd"].endswith("xChief MT5 Terminal") and kw["close_fds"]
+    assert reads[0] >= 10 and len(reads) > 1  # read only once the process runs, again until logged in
+
+
+def test_launcher_refuses_unknown_paths_and_reports_timeouts() -> None:
+    clock = Clock()
+
+    def never(*_: Any, **__: Any) -> Any:
+        raise AssertionError("must not start a program")
+
+    rows = [Console(X, "xChief MT5 Terminal", False)]
+    for path in ("", r"C:\Windows\System32\cmd.exe", r"C:\Program Files\xChief MT5 Terminal\other.exe"):
+        assert _launcher(rows, running=[], probe=never, popen=never, clock=clock).launch(path)["ok"] is False
+    assert _launcher([Console(r"C:\x\evil.exe", "x", False)], running=[], probe=never, popen=never,
+                     clock=clock).launch(r"C:\x\evil.exe")["ok"] is False  # only terminal64.exe
+    slow = _launcher(rows, running=[], probe=never, popen=lambda *a, **k: None, clock=clock).launch(X)
+    assert slow["ok"] is False and "باز نشد" in slow["error_fa"]
+    clock.t = 0.0
+    stuck = _launcher(rows, running=[X], probe=lambda c: {"ok": False, "error_fa": "هنوز حسابی لاگین نیست."},
+                      popen=never, clock=clock).launch(X)  # already running: not started again
+    assert stuck["ok"] is False and stuck["started"] is False and "لاگین" in stuck["error_fa"]
+
+    def broken(*_: Any, **__: Any) -> Any:
+        raise OSError("access denied")
+
+    assert "اجرا نشد" in _launcher(rows, running=[], probe=never, popen=broken, clock=clock).launch(X)["error_fa"]
