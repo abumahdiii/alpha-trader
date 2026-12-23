@@ -25,6 +25,7 @@ spread cost is 0.32 and net = 6.64.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -45,6 +46,7 @@ EXIT_END_OF_DATA = "END_OF_DATA"
 EXIT_INVALIDATED = "INVALIDATED"  # the system closed the position at market: its scenario failed
 EXIT_WINDOW_END = "WINDOW_END"  # backtest window end time reached (user 2026-12-18): closed at the last price
 EXIT_TRAIL = "TRAIL"  # the stop-loss was hit after the R-step trail had moved it (see RTrail)
+EXIT_PARTIAL = "PARTIAL"  # part of a position closed by the core's partial-close rule or a ClosePartial action
 
 CANCEL_BY_SYSTEM = "system"
 CANCEL_END_OF_DATA = "end_of_data"
@@ -94,6 +96,95 @@ class RTrail:
 
 
 @dataclass(frozen=True)
+class Management:
+    """Automatic management rules of an open position (P12, user 2026-12-23: "the system does it all by itself").
+
+    Executed by the core (:mod:`alpha_engine.systems.execution`) on the fill-bar path, never on the entry bar (the path
+    before the fill is unknown), always AFTER the bar's SL/TP checks with the current levels -- a bar that touches the
+    stop-loss and a trigger exits at the stop first (conservative). Every rule is off unless its trigger is given.
+    ``R`` = ``|fill - initial SL|``; prices are BID prices; "price" distances are in price units ($ for gold).
+
+    * **Break-even with a locked profit** (``be_trigger_r`` and/or ``be_after_tp``): once the bar path reached
+      ``entry + sign * be_trigger_r * R`` -- or once another position of the same ``PlaceOrder.manage_group`` closed at
+      its take-profit -- the SL moves to ``entry + sign * lock`` (``lock`` = ``be_lock`` price units, or
+      ``be_lock`` x R with ``be_lock_in_r``). ``be_group``: ``entry``/``R`` are the volume-weighted entry and initial SL
+      of the group's OPEN positions and every open member gets the same SL (the whole signal is out at +lock x volume).
+      Once per position. Applied through the :class:`ModifyPosition` path at the end of the bar: acts from the next
+      bar, never moves an SL backwards (a level not better than the current SL is ignored), and a level that is not
+      strictly behind the bar's best price is not set (it would be beyond the market).
+    * **Partial close** (``partial_at_r`` or ``partial_at_price``): once the bar path reached the trigger
+      (``entry + sign * partial_at_r * R`` or ``entry + sign * partial_at_price``), ``partial_share`` of the CURRENT
+      volume (floored to ``lot_step``) is closed at that bar's CLOSE -- the price a live runner sees when the bar has
+      closed and sends the close, so no look-ahead and no better-than-live price. Once per position; skipped when the
+      part or the rest would be below ``min_lot``. Reported as a :class:`PartialClosed` event (its net P&L = the profit
+      locked) and as a :class:`TradeRecord` with reason ``PARTIAL``.
+    * **Price-distance trailing** (``trail_start`` + ``trail_distance``; an ATR trail is the same rule with distances
+      that the system computed from the ATR of the CLOSED decision bars at the signal): once the best favourable price
+      since the entry is at least ``trail_start`` beyond the entry, the SL follows at ``best - sign * trail_distance``;
+      it only moves when that improves it by at least ``trail_min_move`` and acts from the next bar.
+
+    Worked example (buy filled 3800.00, SL 3795.00 -> R 5.00, volume 0.04; be_trigger_r 1, be_lock 0.50; partial_at_r
+    1, share 0.5; trail_start 8, trail_distance 4): a bar with high 3805.20 and close 3804.10 -> 0.02 lot closed at
+    3804.10 (gross +8.20) and SL -> 3800.50 from the next bar; a later high 3809.00 (9 >= 8 beyond entry) -> SL 3805.00.
+    """
+
+    be_trigger_r: float | None = None
+    be_after_tp: bool = False
+    be_lock: float = 0.0
+    be_lock_in_r: bool = False
+    be_group: bool = False
+    partial_at_r: float | None = None
+    partial_at_price: float | None = None
+    partial_share: float = 0.5
+    trail_start: float | None = None
+    trail_distance: float | None = None
+    trail_min_move: float = 0.0
+    lot_step: float = 0.01
+    min_lot: float = 0.01
+
+    def __post_init__(self) -> None:
+        if self.be_trigger_r is not None and not (self.be_trigger_r > 0):
+            raise ValueError("be_trigger_r must be > 0 when given")
+        if self.be_lock < 0:
+            raise ValueError("be_lock must be >= 0")
+        if self.be_lock_in_r and self.be_trigger_r is not None and self.be_lock >= self.be_trigger_r:
+            raise ValueError("be_lock (R) must be below be_trigger_r")
+        if self.partial_at_r is not None and self.partial_at_price is not None:
+            raise ValueError("partial close: give partial_at_r OR partial_at_price")
+        for name in ("partial_at_r", "partial_at_price", "trail_distance"):
+            value = getattr(self, name)
+            if value is not None and not (value > 0):
+                raise ValueError(f"{name} must be > 0 when given")
+        if not (0 < self.partial_share < 1):
+            raise ValueError("partial_share must be in (0, 1)")
+        if (self.trail_start is None) != (self.trail_distance is None):
+            raise ValueError("trail_start and trail_distance go together")
+        if self.trail_start is not None and self.trail_start < 0:
+            raise ValueError("trail_start must be >= 0")
+        if self.trail_min_move < 0 or not (self.lot_step > 0) or not (self.min_lot > 0):
+            raise ValueError("trail_min_move >= 0, lot_step and min_lot > 0")
+
+    @property
+    def break_even(self) -> bool:
+        return self.be_trigger_r is not None or self.be_after_tp
+
+    @property
+    def partial(self) -> bool:
+        return self.partial_at_r is not None or self.partial_at_price is not None
+
+    @property
+    def trailing(self) -> bool:
+        return self.trail_distance is not None
+
+    @property
+    def active(self) -> bool:
+        return self.break_even or self.partial or self.trailing
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
 class PlaceOrder:
     """Ask the execution core to work a (simulated) order.
 
@@ -131,6 +222,10 @@ class PlaceOrder:
     # positions with the same ``trail_group`` (the legs of one signal) are trailed TOGETHER: R and the excursion are
     # measured from their volume-weighted entry and initial SL, so every open leg gets the same new SL/TP
     trail_group: str | None = None
+    # P12 automatic management (break-even with lock, partial close, price/ATR trailing), see :class:`Management`;
+    # ``manage_group`` = the signal the position belongs to (group break-even, break-even after another part's TP)
+    manage: Management | None = None
+    manage_group: str | None = None
 
     def __post_init__(self) -> None:
         if not self.order_id:
@@ -147,6 +242,8 @@ class PlaceOrder:
             raise ValueError("tp_r_multiple needs a stop-loss (sl or sl_distance)")
         if self.trail is not None and self.sl is None and self.sl_distance is None:
             raise ValueError("trail needs a stop-loss (sl or sl_distance)")
+        if self.manage is not None and self.manage.active and self.sl is None and self.sl_distance is None:
+            raise ValueError("manage needs a stop-loss (sl or sl_distance)")
         for name in ("sl_distance", "tp_distance", "tp_r_multiple", "activate_within"):
             value = getattr(self, name)
             if value is not None and not (value > 0):
@@ -186,7 +283,23 @@ class ModifyPosition:
     level: float | None = None
 
 
-Action = PlaceOrder | CancelOrder | ClosePosition | ModifyPosition
+@dataclass(frozen=True)
+class ClosePartial:
+    """Close ``volume`` lots of an open (simulated) position at MARKET: the open of the next fill bar, like
+    :class:`ClosePosition` (the rest keeps its SL/TP). Ignored when the position is closed by then; a volume that would
+    leave less than ``min_lot`` (or is not below the open volume) is ignored too -- use :class:`ClosePosition`."""
+
+    position_id: int
+    volume: float
+    reason: str = EXIT_PARTIAL
+    min_lot: float = 0.01
+
+    def __post_init__(self) -> None:
+        if not (self.volume > 0):
+            raise ValueError("volume must be > 0")
+
+
+Action = PlaceOrder | CancelOrder | ClosePosition | ModifyPosition | ClosePartial
 
 
 # ---------------------------------------------------------------------------------------------- events
@@ -257,7 +370,27 @@ class Modified:
     ref: str
 
 
-Event = Filled | Exited | Cancelled | Expired | Modified
+@dataclass(frozen=True)
+class PartialClosed:
+    """Part of an open position was closed (automatic rule of :class:`Management` or a :class:`ClosePartial`).
+
+    ``net_pnl`` = the profit locked by this part (after its share of spread and commission); ``remaining`` = the
+    volume still open with the same SL/TP."""
+
+    order_id: str
+    position_id: int
+    time: pd.Timestamp  # open time of the bar of the close
+    price: float
+    volume: float
+    remaining: float
+    reason: str
+    side: Side
+    tag: str
+    ref: str
+    net_pnl: float
+
+
+Event = Filled | Exited | Cancelled | Expired | Modified | PartialClosed
 
 
 # -------------------------------------------------------------------------------------- views / records
@@ -380,6 +513,7 @@ class ExecutionCosts:
 
 
 __all__ = [
+    "ClosePartial", "EXIT_PARTIAL", "Management", "PartialClosed",
     "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CANCEL_WINDOW_END", "EXIT_WINDOW_END", "CancelOrder", "Cancelled", "ClosePosition",
     "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "EXIT_TRAIL", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
     "Modified", "ModifyPosition", "OrderView", "PlaceOrder", "PositionView", "RTrail", "Side", "TradeRecord", "side_sign",

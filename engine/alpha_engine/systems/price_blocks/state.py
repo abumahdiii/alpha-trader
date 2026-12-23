@@ -38,6 +38,7 @@ class BlockState:
     group_net: float = 0.0  # net P&L of the closed legs of the current signal
     pyramided: bool = False  # the pyramid add-on of the current signal was issued
     pending_buy: bool | None = None  # pending mode (v8): side of the current two-limit signal
+    split_vols: list[float] = field(default_factory=list)  # v16 ladder_split: volumes of the extra legs being placed
 
     @property
     def busy(self) -> bool:
@@ -83,6 +84,7 @@ class PriceBlocksState:
     contract_size: float = 100.0
     digits: int = 2
     last_balance: float = 1000.0  # closed balance seen at the last sizing (pyramid add-ons size with it)
+    last_atr: float | None = None  # v16 ATR trail: ATR of the closed M15 bars at the last decision
 
     def __post_init__(self) -> None:
         self.by_id = {b.block.block_id: b for b in self.blocks}
