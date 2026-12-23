@@ -68,6 +68,8 @@ hiddenimports += [
     "uvicorn.lifespan.off",
 ]
 hiddenimports += _submodules("websockets")
+hiddenimports += _submodules("httpx")  # the Telegram bot (alpha_engine.telegram_bot); no longer test-only
+hiddenimports += _submodules("httpcore")
 hiddenimports += _submodules("httptools")
 hiddenimports += _submodules("h11")
 hiddenimports += _submodules("anyio")  # starlette's backend, loaded via importlib
@@ -101,7 +103,7 @@ datas += _metadata("fastapi", "starlette", "pydantic", "pydantic_core", "uvicorn
 
 excludes = [
     # test-only / dev-only
-    "pytest", "_pytest", "pluggy", "iniconfig", "tests", "fixtures", "httpx", "httpcore",
+    "pytest", "_pytest", "pluggy", "iniconfig", "tests", "fixtures",
     "PyInstaller",
     # never used by the engine; keeps the bundle small
     "tkinter", "matplotlib", "IPython", "jupyter", "notebook", "scipy", "PyQt5", "PySide6",

@@ -81,6 +81,11 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         # notifications (user 2026-12-18): each one can be switched off entirely
                                         "notify_toast_enabled": True, "notify_browser_enabled": True,
                                         "notify_sound_enabled": True,
+                                        # Telegram messages (P3, 2026-12-23): each kind on/off (the bot itself is
+                                        # on only with TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in .env)
+                                        "telegram_signal_enabled": True, "telegram_action_enabled": True,
+                                        "telegram_result_enabled": True, "telegram_session_enabled": True,
+                                        "telegram_summary_enabled": True, "telegram_trade_enabled": True,
                                         # MT5 console the user picked for trading (roadmap E3). Only remembered for
                                         # now: nothing sends orders; "" = none
                                         "trade_console": ""}
@@ -92,8 +97,10 @@ STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_profit_pct_enabled", "stop_profit_pct", 0.1, 1000.0, False),
     ("day_loss_pct_enabled", "day_loss_pct", 0.1, 100.0, False),
 )
+TELEGRAM_FLAGS = ("telegram_signal_enabled", "telegram_action_enabled", "telegram_result_enabled",
+                  "telegram_session_enabled", "telegram_summary_enabled", "telegram_trade_enabled")
 SETTINGS_FLAGS = ("day_open_risk_enabled", "no_hedge_enabled", "notify_toast_enabled", "notify_browser_enabled",
-                  "notify_sound_enabled")  # plain on/off settings
+                  "notify_sound_enabled", *TELEGRAM_FLAGS)  # plain on/off settings
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc", "actual_volume")
 TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "actual_volume")

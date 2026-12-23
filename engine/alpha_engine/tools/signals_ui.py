@@ -59,6 +59,8 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None,
     app = create_app(settings, manager)
     url = f"http://{HOST}:{args.port}/"
     print(f"Signals UI: {url}  (signal-only: no order is ever sent. Stop: Ctrl+C)", file=out)
+    print("Telegram bot: " + ("on (TELEGRAM_CHAT_ID only)" if getattr(app.state, "telegram", None) is not None
+                              else "off (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set)"), file=out)
     if not args.no_browser:
         threading.Timer(1.2, lambda: open_browser(url)).start()
     try:

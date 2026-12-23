@@ -433,6 +433,22 @@
                 <span class="hint">تغییر این بخش فورا ذخیره و همان لحظه اعمال می‌شود، حتی وسط جلسه. ردیف‌های صفحه همیشه نمایش داده می‌شوند. بک‌تست هیچ‌وقت اعلان نمی‌دهد.</span></div>
             </div>
           </div>
+          <div class="panel">
+            <div class="panel-h"><h3>تلگرام</h3></div>
+            <div class="panel-b">
+              <p class="hint" id="tgState">در حال خواندن…</p>
+              <div class="form-grid">
+                <div class="field"><label><input type="checkbox" id="tgSignal"> سیگنال جدید</label></div>
+                <div class="field"><label><input type="checkbox" id="tgAction"> اقدام: SL</label></div>
+                <div class="field"><label><input type="checkbox" id="tgResult"> نتیجه هر سیگنال</label></div>
+                <div class="field"><label><input type="checkbox" id="tgSession"> شروع و توقف جلسه</label></div>
+                <div class="field"><label><input type="checkbox" id="tgSummary"> خلاصه روز</label></div>
+                <div class="field"><label><input type="checkbox" id="tgTrade"> هشدار معامله واقعی</label></div>
+              </div>
+              <div class="row" style="margin-top:10px"><button class="ghost" id="tgTest">پیام آزمایشی</button>
+                <span class="hint">توکن ربات و شناسه چت فقط در فایل .env هستند. فرمان‌ها: /status، /start، /stop، /panic؛ فایل بلوک .txt را هم می‌شود به ربات فرستاد.</span></div>
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -509,7 +525,7 @@ function showPage(p) {
   if (p === "summary") loadSummary();
   if (p === "journal") loadDay();
   if (p === "backtest") btEnter();
-  if (p === "settings") { loadConsoles(); loadTrade(); }
+  if (p === "settings") { loadConsoles(); loadTrade(); loadTelegram(); }
 }
 for (const b of document.querySelectorAll("#menu button")) b.addEventListener("click", () => showPage(b.dataset.page));
 for (const b of document.querySelectorAll("#termTabs button[data-t]")) b.addEventListener("click", () => {
@@ -1011,7 +1027,9 @@ $("displayTz").addEventListener("change", async () => {
   catch (e) { toast(e.message, "err"); }
 });
 // notification switches (user 2026-12-18): saved at once, applied at the next alert (also mid-session)
-const NT_FIELDS = [["ntToast", "notify_toast_enabled"], ["ntBrowser", "notify_browser_enabled"], ["ntSound", "notify_sound_enabled"]];
+const NT_FIELDS = [["ntToast", "notify_toast_enabled"], ["ntBrowser", "notify_browser_enabled"], ["ntSound", "notify_sound_enabled"],
+  ["tgSignal", "telegram_signal_enabled"], ["tgAction", "telegram_action_enabled"], ["tgResult", "telegram_result_enabled"],
+  ["tgSession", "telegram_session_enabled"], ["tgSummary", "telegram_summary_enabled"], ["tgTrade", "telegram_trade_enabled"]];
 function ntOn(key) { return !S.settings || S.settings[key] !== false; }
 for (const [id, key] of NT_FIELDS) $(id).addEventListener("change", async () => {
   try { S.settings = await post("/api/settings", { [key]: $(id).checked });
@@ -1082,6 +1100,18 @@ function renderTrade(t) {
     ${t.saved ? '<button class="ghost" id="tmForget">لغو اجازه ذخیره‌شده</button>' : ""}
     <span class="hint">${on ? (t.saved ? "اجازه برای سشن‌های بعدی همین حساب ذخیره شده است." : "در شروع هر سشن یک بار پرسیده می‌شود.") : "پیش‌فرض برنامه است."}</span></div>`;
 }
+// Telegram (P3): state only; the token never reaches the page
+function renderTelegram(t) {
+  $("tgState").textContent = !t.configured ? "خاموش: TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID در فایل .env نیستند."
+    : `${t.running ? "روشن" : "متوقف"} · چت ${t.chat_id_masked || "-"}${t.proxy ? " · با پروکسی" : ""} · ارسال‌شده ${t.sent} · در صف ${t.queued}`
+      + (t.failed ? ` · ناموفق ${t.failed}` : "") + (t.last_error ? ` · آخرین خطا: ${t.last_error}` : "");
+  $("tgTest").disabled = !t.configured;
+}
+async function loadTelegram() { try { renderTelegram(await api("/api/telegram")); } catch (e) { toast(e.message, "err"); } }
+$("tgTest").addEventListener("click", async () => {
+  try { renderTelegram(await post("/api/telegram/test")); toast("پیام آزمایشی در صف ارسال است.", "ok"); setTimeout(loadTelegram, 3000); }
+  catch (e) { toast(e.message, "err"); }
+});
 async function loadTrade() { try { renderTrade(await api("/api/trade")); } catch (e) { toast(e.message, "err"); } }
 async function tradeOff() {
   toast("در حال بستن سفارش‌ها و پوزیشن‌های برنامه…");

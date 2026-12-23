@@ -16,6 +16,10 @@ Endpoints (JSON unless noted):
 * ``GET /api/trade``, ``POST /api/trade/enable`` / ``off`` / ``forget`` -- the work mode (signal only / may trade) and the
   saved session permission (:mod:`alpha_engine.trade_permission`). ``off`` is the instant stop: it also closes what the
   running session has open in the trade account (:mod:`alpha_engine.trade_bridge`);
+* ``GET /api/telegram`` (bot state: configured, running, queue, last error; never the token) /
+  ``POST /api/telegram/test`` (queue a test message) -- the Telegram bot (:mod:`alpha_engine.telegram_bot`; on only
+  with ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID`` in ``.env``). Its commands use the same start / stop / instant-stop
+  paths as these endpoints;
 * ``GET /api/events?after=<seq>`` -- new alerts and console lines;
 * ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
@@ -51,6 +55,7 @@ from pydantic import BaseModel, Field
 from .. import consoles
 from ..config import Settings, get_settings
 from ..logging_setup import get_logger, is_dev_mode
+from ..telegram_bot import BotActions, TelegramBot, create_bot
 from ..trade_permission import MAY_TRADE, PermissionRefused, TradePermission
 from . import backtests as bt
 from . import store
@@ -115,6 +120,12 @@ class SettingsRequest(BaseModel):
     notify_toast_enabled: bool | None = None  # notifications (user 2026-12-18)
     notify_browser_enabled: bool | None = None
     notify_sound_enabled: bool | None = None
+    telegram_signal_enabled: bool | None = None  # Telegram messages, one tick per kind (P3)
+    telegram_action_enabled: bool | None = None
+    telegram_result_enabled: bool | None = None
+    telegram_session_enabled: bool | None = None
+    telegram_summary_enabled: bool | None = None
+    telegram_trade_enabled: bool | None = None
     trade_console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = none
 
 
@@ -294,16 +305,25 @@ def _range(from_: str | None, to: str | None) -> tuple[dt.date, dt.date]:
 def create_app(settings: Settings | None = None, manager: SessionManager | None = None,
                backtests: BacktestManager | None = None, *,
                discover_consoles: Callable[[], list[consoles.Console]] = consoles.discover,
-               probe_console: Callable[[consoles.Console], dict[str, Any]] = consoles.probe) -> FastAPI:
+               probe_console: Callable[[consoles.Console], dict[str, Any]] = consoles.probe,
+               telegram_factory: Callable[[BotActions], TelegramBot | None] | None = None) -> FastAPI:
+    """``telegram_factory`` (tests): builds the bot from its actions; default = from ``.env`` (None when unset)."""
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
     btm = backtests or BacktestManager(settings, mgr.system)
+    bot: TelegramBot | None = None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if bot is not None:
+            mgr.log.subscribe(bot.on_event)
+            bot.start()
         yield
         btm.cancel()
         mgr.stop(timeout=10.0)
+        if bot is not None:
+            mgr.log.unsubscribe(bot.on_event)
+            bot.stop()
 
     app = FastAPI(title="Alpha Trader — signals UI", version="1.0", lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url="/api/openapi.json")
@@ -354,23 +374,33 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     def blocks() -> list[dict[str, Any]]:
         return store.list_blocks(data_dir, system, today_utc())
 
+    def start_session(req: StartRequest, gate: Callable[[], tuple[dict[str, Any] | None, dict[str, Any] | None]]
+                      ) -> dict[str, Any]:
+        """The one start path (page and Telegram); raises :class:`StartRefused`."""
+        saved = store.read_ui_settings(data_dir, system.name)
+        overrides = store.session_overrides(system, req.preset, saved,
+                                            {"initial_balance": req.initial_balance,
+                                             "max_open_risk_pct": req.max_open_risk_pct})
+        result = mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
+                           replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
+                           resume=req.resume,
+                           day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None,
+                           day_account=req.day_account, trade_gate=gate)
+        if mgr.trade_permission is not None and permission.view()["mode"] != MAY_TRADE:
+            mgr.revoke_trade()  # switched off in the instant between the gate and the start
+            return mgr.status()
+        return result
+
+    def instant_stop() -> bool:
+        """The page's "instant stop" (and Telegram's /panic): signal only from now on, also for the running session;
+        True when the running session had a permission."""
+        permission.disable()
+        return mgr.revoke_trade()
+
     @app.post("/api/session/start", response_model=StatusResponse)
     def start(req: StartRequest) -> dict[str, Any]:
         try:
-            saved = store.read_ui_settings(data_dir, system.name)
-            overrides = store.session_overrides(system, req.preset, saved,
-                                                {"initial_balance": req.initial_balance,
-                                                 "max_open_risk_pct": req.max_open_risk_pct})
-            result = mgr.start(preset=req.preset, blocks_file=req.blocks_file, mode=req.mode,
-                             replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
-                             resume=req.resume,
-                             day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None,
-                             day_account=req.day_account,
-                             trade_gate=lambda: permission.session_gate(req.trade, remember=req.trade_remember))
-            if mgr.trade_permission is not None and permission.view()["mode"] != MAY_TRADE:
-                mgr.revoke_trade()  # switched off in the instant between the gate and the start
-                return mgr.status()
-            return result
+            return start_session(req, lambda: permission.session_gate(req.trade, remember=req.trade_remember))
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 
@@ -437,9 +467,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     @app.post("/api/trade/off")
     def trade_off() -> dict[str, Any]:
         """Instant stop: signal only from now on, also for the running session."""
-        view = permission.disable()
-        mgr.revoke_trade()
-        return view
+        instant_stop()
+        return permission.view()
 
     @app.post("/api/trade/forget")
     def trade_forget() -> dict[str, Any]:
@@ -503,6 +532,61 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         name = f"price_blocks_signals_{start.isoformat()}_{end.isoformat()}.csv"
         return Response(data, media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    # ------------------------------------------------------------------------------------- Telegram (P3)
+    def telegram_start(preset: str, resume: str, day_account: str) -> dict[str, Any]:
+        """/start: the page's start path with the saved block file; trading only with a SAVED permission of the
+        same account, otherwise signal only (Telegram never answers the "may this session trade?" question)."""
+        blocks_file = store.read_ui_settings(data_dir, system.name).get("blocks_file")
+        if not blocks_file:
+            return {"refused": ["فایل بلوک انتخاب نشده است؛ فایل را همین‌جا بفرستید یا در صفحه انتخاب کنید."]}
+        note: dict[str, str] = {}
+
+        def gate() -> tuple[dict[str, Any] | None, None]:
+            granted, question = permission.session_gate("ask")
+            if question is not None:
+                note["fa"] = ("اجازه معامله برای سشن‌ها ذخیره نشده است؛ جلسه فقط با سیگنال است."
+                              if question.get("available") else
+                              f"معامله ممکن نیست ({question.get('reason_fa')})؛ جلسه فقط با سیگنال است.")
+            return granted, None
+
+        try:
+            req = StartRequest(preset=preset, blocks_file=blocks_file, resume=resume, day_account=day_account,
+                               trade="ask")
+            result = start_session(req, gate)
+        except StartRefused as exc:
+            return {"refused": exc.messages_fa}
+        if result.get("running"):
+            store.write_ui_settings(data_dir, system.name, {"preset": preset})  # "last used", as the page does
+        return {**result, "trade_note_fa": note.get("fa")}
+
+    def telegram_blocks(data: bytes, name: str | None) -> dict[str, Any]:
+        """A block file sent to the bot: the page's upload path, then selected for the next start."""
+        try:
+            saved = store.save_blocks(data_dir, system, data, name, today_utc())
+        except store.StoreError as exc:
+            return {"refused": exc.messages_fa}
+        store.write_ui_settings(data_dir, system.name, {"blocks_file": saved["name"]})
+        return {**saved, "session_running": mgr.running()}
+
+    actions = BotActions(status=mgr.status, trade_view=permission.view, start=telegram_start,
+                         stop=mgr.stop, panic=instant_stop, save_blocks=telegram_blocks,
+                         session_info=mgr.session_info,
+                         prefs=lambda: store.read_ui_settings(data_dir, system.name),
+                         default_preset=lambda: store.read_ui_settings(data_dir, system.name).get("preset"))
+    bot = (telegram_factory or (lambda a: create_bot(settings, a)))(actions)
+    app.state.telegram = bot
+
+    @app.get("/api/telegram")
+    def telegram_view() -> dict[str, Any]:
+        return bot.view() if bot is not None else {"configured": False, "running": False}
+
+    @app.post("/api/telegram/test")
+    def telegram_test() -> dict[str, Any]:
+        if bot is None:
+            raise _bad(["تلگرام تنظیم نشده است: TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID را در فایل .env بگذارید."])
+        bot.enqueue("پیام آزمایشی Alpha Trader: اتصال تلگرام برقرار است.")
+        return bot.view()
 
     # ------------------------------------------------------------------------------- merged journal (B5.5)
     @app.get("/api/days")

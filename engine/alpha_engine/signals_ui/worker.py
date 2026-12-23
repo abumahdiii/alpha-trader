@@ -95,19 +95,40 @@ def _now_iso() -> str:
 # --------------------------------------------------------------------------------------------- event log
 
 class EventLog:
-    """Thread-safe ring of ``{seq, time_utc, kind, title, body}`` (seq strictly increasing, never reused)."""
+    """Thread-safe ring of ``{seq, time_utc, kind, title, body}`` (seq strictly increasing, never reused).
+
+    Listeners (:meth:`subscribe`, e.g. the Telegram bot) get a copy of every new event, after the lock; they must be
+    quick and a failing listener never breaks the caller."""
 
     def __init__(self, size: int = EVENT_LOG_SIZE) -> None:
         self._items: deque[dict[str, Any]] = deque(maxlen=size)
         self._seq = 0
         self._lock = threading.Lock()
+        self._listeners: list[Callable[[dict[str, Any]], None]] = []
 
     def add(self, kind: str, title: str, body: str = "", **extra: Any) -> int:
         with self._lock:
             self._seq += 1
-            self._items.append({"seq": self._seq, "time_utc": _now_iso(), "kind": kind, "title": title,
-                                "body": body, **extra})
-            return self._seq
+            item = {"seq": self._seq, "time_utc": _now_iso(), "kind": kind, "title": title, "body": body, **extra}
+            self._items.append(item)
+            seq, listeners = self._seq, list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(dict(item))
+            except Exception:  # noqa: BLE001 - a listener must never break the session
+                if is_dev_mode():
+                    logger.debug("signals ui: event listener failed", exc_info=True)
+        return seq
+
+    def subscribe(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def unsubscribe(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
 
     def since(self, after: int, limit: int = 500) -> list[dict[str, Any]]:
         with self._lock:
@@ -150,8 +171,15 @@ class UiNotifier:
         return target
 
     def notify(self, title: str, body: str, *, kind: str, en: str | None = None,
-               toast: tuple[str, str] | None = None) -> None:
-        self.log.add(kind, title, body, session_id=self.session_id)  # the page keeps the full text
+               toast: tuple[str, str] | None = None, data: Mapping[str, Any] | None = None) -> None:
+        # the page keeps the full text; ``alert`` + the short text and the structured row (journal fields) are for
+        # the event listeners (Telegram)
+        fields: dict[str, Any] = {"alert": True}
+        if toast is not None:
+            fields["short"] = list(toast)
+        if data is not None:
+            fields["data"] = dict(data)
+        self.log.add(kind, title, body, session_id=self.session_id, **fields)
         target = self._target()
         if target is None:
             return
@@ -648,6 +676,14 @@ class SessionManager:
                      ended_reason=reason)
         if is_dev_mode():
             logger.debug("signals ui: session %s ended (%s)", self._info.get("session_id"), reason)
+
+    def session_info(self) -> dict[str, Any]:
+        """Cheap view of the current (or last) session for event listeners: mode, preset (+ Persian name), trading."""
+        info = self._info
+        preset = info.get("preset")
+        return {"mode": info.get("mode"), "preset": preset, "running": self.running(),
+                "preset_name_fa": getattr(self.system, "preset_names_fa", {}).get(preset, preset) if preset else None,
+                "trading": self._trade is not None}
 
     # ---------------------------------------------------------------------------- trade permission
     @property
