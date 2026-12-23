@@ -10,12 +10,18 @@ Endpoints (JSON unless noted):
   ``GET /api/blocks`` -- saved files with their day coverage;
 * ``POST /api/session/start`` / ``POST /api/session/stop`` -- one session at a time (409 when busy);
 * ``POST /api/session/refresh`` -- "check now": an immediate MT5 poll, then the status with the market picture;
-* ``GET /api/settings`` / ``POST /api/settings`` -- the settings page (preset, block file, balance, risk budget);
-* ``GET /api/consoles`` (MT5 terminals on this PC, no connection) / ``POST /api/consoles/probe`` (account type of a
-  running one, read-only, in a child process; :mod:`alpha_engine.consoles`);
+* ``GET /api/settings`` / ``POST /api/settings`` -- the settings page (preset, block file, balance, risk budget, the
+  ``console``);
+* ``GET /api/consoles`` (MT5 terminals on this PC, no connection; which one is THE console) / ``POST
+  /api/consoles/probe`` (account type of a running one, read-only, in a child process; :mod:`alpha_engine.consoles`) /
+  ``POST /api/consoles/launch`` (open a discovered, closed console after the user's confirmation, wait for its login);
 * ``GET /api/trade``, ``POST /api/trade/enable`` / ``off`` / ``forget`` -- the work mode (signal only / may trade) and the
   saved session permission (:mod:`alpha_engine.trade_permission`). ``off`` is the instant stop: it also closes what the
-  running session has open in the trade account (:mod:`alpha_engine.trade_bridge`);
+  running session has open in the account (:mod:`alpha_engine.trade_bridge`);
+
+One console does everything (safety rule section 1.3, user 2026-12-23): the settings' ``console`` (default: the xChief
+console if one is found, else ``MT5_TERMINAL_PATH``) gives the live prices, the signals and, with the permission, the
+orders. A live start on a closed console answers ``console_closed`` until the user confirms ``open_console``.
 * ``GET /api/events?after=<seq>`` -- new alerts and console lines;
 * ``GET /api/suggestions?date=&mode=live|replay`` -- the day's suggestions + virtual outcome + tracking;
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
@@ -82,6 +88,7 @@ class StartRequest(BaseModel):
     # may this live session trade? "no" (default) = signal only, "ask" = answer with trade_choice unless saved
     trade: Literal["no", "ask", "yes"] = "no"
     trade_remember: bool = False  # with "yes": save the permission for later sessions of the same account
+    open_console: bool = False  # the user confirmed: open the closed console, wait for its login, then start
 
     model_config = {"populate_by_name": True}
 
@@ -115,20 +122,23 @@ class SettingsRequest(BaseModel):
     notify_toast_enabled: bool | None = None  # notifications (user 2026-12-18)
     notify_browser_enabled: bool | None = None
     notify_sound_enabled: bool | None = None
-    trade_console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = none
+    console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = the default
 
 
 class TradeEnableRequest(BaseModel):
-    """What the user saw and confirmed; compared with a fresh probe of the trade console."""
+    """What the user saw and confirmed; compared with a fresh probe of the console."""
 
     confirmed: bool
     trade_mode: str = Field(max_length=20)
     login_masked: str = Field(max_length=40)
-    last4: str = Field(default="", max_length=8)
 
 
 class ConsoleProbeRequest(BaseModel):
     path: str = Field(min_length=1, max_length=500)
+
+
+class ConsoleLaunchRequest(BaseModel):
+    path: str | None = Field(default=None, max_length=500)  # None = the effective console
 
 
 class BacktestRequest(BaseModel):
@@ -140,6 +150,7 @@ class BacktestRequest(BaseModel):
     blocks_pref: Literal["channel", "oi", "file"] = "channel"
     blocks_file: str | None = Field(default=None, max_length=200)
     symbol: str | None = None
+    server: str | None = Field(default=None, max_length=100)  # whose cache (None = xChief if cached, else SGB)
 
 
 class TrackRequest(BaseModel):
@@ -194,6 +205,8 @@ class StatusResponse(BaseModel):
     trade_session: dict[str, Any] | None = None  # account the running session may trade on (None = signal only)
     trade_live: dict[str, Any] | None = None  # real orders of the current/last permitted session (TradeBridge.view)
     day_account_choice: dict[str, Any] | None = None  # start waits for "which account?" ({pct, groups: [...]})
+    console_closed: dict[str, Any] | None = None  # start waits for "open the console?" ({path, name, message_fa})
+    console: str | None = None  # path of the live session's console (None = MT5_TERMINAL_PATH / replay)
     daily_stop_days: list[str] = []
     virtual_pnl_today: float = 0.0
     suggestions_today: int = 0
@@ -291,13 +304,21 @@ def _range(from_: str | None, to: str | None) -> tuple[dt.date, dt.date]:
 
 # ------------------------------------------------------------------------------------------------- app
 
+def discover_default() -> list[consoles.Console]:
+    """The MT5 consoles of this PC (a live start asks for them every time)."""
+    return consoles.discover()
+
+
 def create_app(settings: Settings | None = None, manager: SessionManager | None = None,
                backtests: BacktestManager | None = None, *,
-               discover_consoles: Callable[[], list[consoles.Console]] = consoles.discover,
-               probe_console: Callable[[consoles.Console], dict[str, Any]] = consoles.probe) -> FastAPI:
+               discover_consoles: Callable[[], list[consoles.Console]] | None = None,
+               probe_console: Callable[[consoles.Console], dict[str, Any]] = consoles.probe,
+               launcher: consoles.ConsoleLauncher | None = None) -> FastAPI:
+    discover_consoles = discover_consoles or discover_default  # looked up now: the tests hide this PC's consoles
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
     btm = backtests or BacktestManager(settings, mgr.system)
+    launch = launcher or consoles.ConsoleLauncher(discover=discover_consoles, probe=probe_console)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -354,10 +375,46 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     def blocks() -> list[dict[str, Any]]:
         return store.list_blocks(data_dir, system, today_utc())
 
+    def _console(saved: dict[str, Any], rows: list[consoles.Console] | None = None) -> dict[str, Any]:
+        return consoles.pick_console(str(saved.get("console") or ""),
+                                     discover_consoles() if rows is None else rows, settings.mt5_terminal_path)
+
+    def _open_console(req: StartRequest, saved: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+        """``(console path, console_closed question)`` of a live start; a closed console is opened only when the
+        user confirmed it (``open_console``)."""
+        picked = _console(saved)
+        if picked["missing"]:
+            raise _bad(["کنسول انتخاب‌شده روی سیستم پیدا نشد؛ در تنظیمات کنسول را دوباره انتخاب کنید."])
+        found = picked["console"]
+        if found is None or found.running:
+            return (found.path if found else None), None
+        if not req.open_console:
+            return None, {"path": found.path, "name": found.name,
+                          "message_fa": f"کنسول «{found.name}» باز نیست. باز شود؟"}
+        result = launch.launch(found.path)
+        if not result["ok"]:
+            raise _bad([result["error_fa"]])
+        mgr.log.add("session", f"کنسول «{found.name}» باز شد.", "")
+        return found.path, None
+
     @app.post("/api/session/start", response_model=StatusResponse)
     def start(req: StartRequest) -> dict[str, Any]:
         try:
             saved = store.read_ui_settings(data_dir, system.name)
+            console: str | None = None
+            if req.mode == "live" and not mgr.running():
+                console, closed = _open_console(req, saved)
+                if closed is not None:
+                    return {**mgr.status(), "console_closed": closed}
+
+            def gate() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                view = permission.view()  # one console: the permission must belong to the console of the prices
+                if (req.trade != "no" and view["mode"] == MAY_TRADE and console
+                        and consoles.path_key(view["console"]) != consoles.path_key(console)):
+                    return None, {"available": False, "account": view["account"],
+                                  "reason_fa": "«اجازه معامله» برای کنسول دیگری است؛ در تنظیمات دوباره تایید کنید."}
+                return permission.session_gate(req.trade, remember=req.trade_remember)
+
             overrides = store.session_overrides(system, req.preset, saved,
                                                 {"initial_balance": req.initial_balance,
                                                  "max_open_risk_pct": req.max_open_risk_pct})
@@ -365,8 +422,7 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                              replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
                              resume=req.resume,
                              day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None,
-                             day_account=req.day_account,
-                             trade_gate=lambda: permission.session_gate(req.trade, remember=req.trade_remember))
+                             day_account=req.day_account, trade_gate=gate, console=console)
             if mgr.trade_permission is not None and permission.view()["mode"] != MAY_TRADE:
                 mgr.revoke_trade()  # switched off in the instant between the gate and the start
                 return mgr.status()
@@ -386,31 +442,33 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     def set_ui_settings(req: SettingsRequest) -> dict[str, Any]:
         if req.preset is not None and req.preset not in system.live_presets:
             raise _bad([f"نسخه «{req.preset}» برای لایو مجاز نیست."])
-        if req.trade_console:  # only a terminal found on this PC, never an arbitrary program path
-            found = consoles.find(req.trade_console, discover_consoles())
+        if req.console:  # only a terminal found on this PC, never an arbitrary program path
+            found = consoles.find(req.console, discover_consoles())
             if found is None:
                 raise _bad(["این کنسول روی سیستم پیدا نشد؛ فهرست کنسول‌ها را تازه کنید."])
-            req.trade_console = found.path
+            req.console = found.path
         try:
             saved = store.write_ui_settings(data_dir, system.name, req.model_dump())
         except store.StoreError as exc:
             raise _bad(exc.messages_fa) from None
-        if req.trade_console is not None and permission.console_changed(saved["trade_console"]):
-            mgr.revoke_trade()  # the permission belonged to the other console
+        if req.console is not None:
+            picked = _console(saved)["console"]  # "" = the default console: the permission may still be its own
+            if permission.console_changed(picked.path if picked else ""):
+                mgr.revoke_trade()  # the permission belonged to the other console
         return saved
 
     @app.get("/api/consoles")
     def list_consoles() -> dict[str, Any]:
-        """MT5 consoles on this PC (no connection). ``data_console`` = the terminal of the market data
-        (``MT5_TERMINAL_PATH``); it is shown only: the cache and the server-time offset belong to that broker."""
+        """MT5 consoles on this PC (no connection). ``is_console`` marks THE console (prices, signals, orders):
+        the saved one, else the default (``source``: setting / xchief / env)."""
         rows = discover_consoles()
-        chosen = store.read_ui_settings(data_dir, system.name)["trade_console"]
-        data = settings.mt5_terminal_path
-        return {"consoles": [{**c.to_dict(), "is_data": bool(data) and consoles.path_key(c.path) == consoles.path_key(data),
-                              "is_trade": bool(chosen) and consoles.path_key(c.path) == consoles.path_key(chosen)}
-                             for c in rows],
-                "data_console": data, "trade_console": chosen,
-                "trade_console_missing": bool(chosen) and consoles.find(chosen, rows) is None}
+        saved = str(store.read_ui_settings(data_dir, system.name)["console"])
+        picked = _console({"console": saved}, rows)
+        chosen = picked["console"]
+        return {"consoles": [{**c.to_dict(), "is_console": chosen is not None
+                              and consoles.path_key(c.path) == consoles.path_key(chosen.path)} for c in rows],
+                "console": saved, "effective": chosen.to_dict() if chosen else None, "source": picked["source"],
+                "console_missing": picked["missing"], "legacy_env_console": settings.mt5_terminal_path}
 
     @app.post("/api/consoles/probe")
     def probe_account(req: ConsoleProbeRequest) -> dict[str, Any]:
@@ -420,6 +478,18 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             raise _bad(["این کنسول روی سیستم پیدا نشد؛ فهرست کنسول‌ها را تازه کنید."])
         return {k: v for k, v in probe_console(found).items() if k != "account_key"}
 
+    @app.post("/api/consoles/launch")
+    def launch_console(req: ConsoleLaunchRequest) -> dict[str, Any]:
+        """Open a CLOSED, discovered console (the user confirmed it) and wait until its account is logged in."""
+        path = req.path
+        if not path:
+            picked = _console(store.read_ui_settings(data_dir, system.name))["console"]
+            path = picked.path if picked else ""
+        result = launch.launch(path)
+        if not result["ok"]:
+            raise _bad([result["error_fa"]])
+        return result
+
     @app.get("/api/trade")
     def trade_view() -> dict[str, Any]:
         return permission.view()
@@ -428,11 +498,19 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     def trade_enable(req: TradeEnableRequest) -> dict[str, Any]:
         if not req.confirmed:
             raise _bad(["برای روشن کردن «اجازه معامله» باید نوع حساب را تایید کنید."])
+        saved = store.read_ui_settings(data_dir, system.name)
+        picked = _console(saved)["console"]
         try:
-            return permission.enable(store.read_ui_settings(data_dir, system.name)["trade_console"],
-                                     confirmed_type=req.trade_mode, login_masked=req.login_masked, last4=req.last4)
+            view = permission.enable(picked.path if picked else "", confirmed_type=req.trade_mode,
+                                     login_masked=req.login_masked)
         except PermissionRefused as exc:
             raise _bad([exc.message_fa]) from None
+        if not saved["console"]:  # the default console is pinned: a later default can never move the permission
+            try:
+                store.write_ui_settings(data_dir, system.name, {"console": view["console"]})
+            except store.StoreError as exc:
+                raise _bad(exc.messages_fa) from None
+        return view
 
     @app.post("/api/trade/off")
     def trade_off() -> dict[str, Any]:
@@ -533,9 +611,9 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                             include_legacy=legacy, min_version=min_version)
 
     @app.get("/api/backtests/day-info")
-    def backtest_day_info(date: str, symbol: str | None = None) -> dict[str, Any]:
+    def backtest_day_info(date: str, symbol: str | None = None, server: str | None = None) -> dict[str, Any]:
         try:
-            return bt.day_info(data_dir, system, symbol or btm.default_symbol, store.parse_day(date), _tz())
+            return bt.day_info(data_dir, system, symbol or btm.default_symbol, store.parse_day(date), _tz(), server)
         except (store.StoreError, bt.BacktestError) as exc:
             raise _bad(exc.messages_fa) from None
 
@@ -544,7 +622,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         try:
             return btm.start(from_date=req.from_date, to_date=req.to_date, presets=req.presets,
                              start_local=req.start_local or None, end_local=req.end_local or None,
-                             blocks_pref=req.blocks_pref, blocks_file=req.blocks_file, symbol=req.symbol)
+                             blocks_pref=req.blocks_pref, blocks_file=req.blocks_file, symbol=req.symbol,
+                             server=req.server or None)
         except bt.BacktestError as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 

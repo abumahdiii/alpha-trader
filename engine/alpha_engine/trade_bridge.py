@@ -143,7 +143,7 @@ class TradeBridge:
                  link: Callable[[str], Any] = WorkerLink, report: Callable[[str, str, bool], None] | None = None,
                  clock: Callable[[], pd.Timestamp] = lambda: pd.Timestamp.now(tz="UTC")) -> None:
         self._permission = permission
-        self._symbol = symbol.split(".")[0]  # data-broker suffix (XAUUSD.x); the executor finds the trade symbol
+        self._symbol = symbol.split(".")[0]  # the app's name (XAUUSD.x) without suffix; the executor finds the console's
         self._contract_size, self._max_risk_pct = float(contract_size), float(max_risk_pct)
         self._make_link = link
         self._report = report or (lambda title, body, alarm: None)

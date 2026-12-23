@@ -14,6 +14,10 @@ Probe (:func:`probe`): reads the account TYPE of one console that is already RUN
 
 The child goes through :class:`~alpha_engine.mt5_adapter.Mt5Adapter`, so only its read-only functions can be called,
 with no login/password (attach only). Only a masked login leaves it; balance and holder name are never read out.
+
+One console (safety rule section 1.3, user 2026-12-23): :func:`pick_console` chooses THE console of prices, signals and
+orders (the saved one, else the xChief console, else ``MT5_TERMINAL_PATH``); :func:`console_settings` attaches to it;
+:class:`ConsoleLauncher` opens a closed one only after the user confirmed it in the app, and waits for its login.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -172,6 +177,8 @@ def describe_account(path: str, acc: Any, term: Any) -> dict[str, Any]:
     folder = getattr(term, "path", None)
     if folder and path_key(folder) != path_key(Path(path).parent):
         return {"ok": False, "error_fa": "کنسول دیگری پاسخ داد؛ نوع حساب این کنسول معلوم نشد."}
+    if not getattr(acc, "login", None):  # a terminal that is still starting has no account yet
+        return {"ok": False, "error_fa": "هنوز حسابی در این کنسول لاگین نیست."}
     return {"ok": True, "company": str(getattr(acc, "company", "") or ""),
             "server": str(getattr(acc, "server", "") or ""), "login_masked": mask_login(getattr(acc, "login", None)),
             # binds a permission to login + server (trade_permission.py); kept on this PC, not shown on the page
@@ -246,5 +253,108 @@ def probe(console: Console, *, run: Callable[..., Any] = subprocess.run) -> dict
     return result
 
 
-__all__ = ["Console", "PROBE_FLAG", "discover", "find", "installed_terminal_paths", "path_key", "probe", "probe_child",
-           "describe_account", "read_account", "running_terminal_paths"]
+# ------------------------------------------------------------------------------------ the one console (1.3)
+
+def pick_console(saved: str, rows: Iterable[Console], legacy: str | None) -> dict[str, Any]:
+    """The ONE console of prices, signals and orders (safety rule section 1.3, user 2026-12-23).
+
+    ``saved`` (settings page) wins; else the first discovered xChief console (default); else the legacy
+    ``MT5_TERMINAL_PATH`` when it is a discovered console. Returns ``{"console": Console | None, "source":
+    "setting" | "xchief" | "env" | None, "missing": bool}``; ``missing`` = the saved console is gone from this PC
+    (reported, never silently replaced)."""
+    rows = list(rows)
+    if saved:
+        found = find(saved, rows)
+        return {"console": found, "source": "setting", "missing": found is None}
+    for row in rows:  # running ones come first (discover)
+        if "xchief" in path_key(row.path):
+            return {"console": row, "source": "xchief", "missing": False}
+    found = find(legacy, rows) if legacy else None
+    return {"console": found, "source": "env" if found is not None else None, "missing": False}
+
+
+def console_settings(settings: Any, path: str | None) -> Any:
+    """Settings that attach to ``path``. The ``.env`` login/password belong to ``MT5_TERMINAL_PATH`` only: any other
+    console is attached without them (its own logged-in session)."""
+    if not path:
+        return settings
+    legacy = settings.mt5_terminal_path
+    if legacy and path_key(legacy) == path_key(path):
+        return settings
+    return settings.model_copy(update={"mt5_terminal_path": path, "mt5_login": None, "mt5_password": None,
+                                       "mt5_server": None})
+
+
+LAUNCH_RUN_TIMEOUT_S = 60.0  # until terminal64.exe shows up as a running process
+LAUNCH_LOGIN_TIMEOUT_S = 120.0  # until its account is logged in and connected to the broker
+LAUNCH_POLL_S = 3.0
+
+
+class ConsoleLauncher:
+    """Opens a CLOSED console after the user confirmed it in the app (section 1.3) and waits until it is logged in.
+
+    Only a discovered console, only its own ``terminal64.exe``, as a plain process (no shell, no arguments, no
+    login data). Everything that touches the system is injectable, so the tests never start a program."""
+
+    def __init__(self, *, discover: Callable[[], list[Console]] = discover,
+                 probe: Callable[[Console], dict[str, Any]] = probe,
+                 running: Callable[[], list[str]] = running_terminal_paths,
+                 popen: Callable[..., Any] = subprocess.Popen, sleep: Callable[[float], None] = time.sleep,
+                 monotonic: Callable[[], float] = time.monotonic, run_timeout: float = LAUNCH_RUN_TIMEOUT_S,
+                 login_timeout: float = LAUNCH_LOGIN_TIMEOUT_S, poll: float = LAUNCH_POLL_S) -> None:
+        self._discover, self._probe, self._running, self._popen = discover, probe, running, popen
+        self._sleep, self._monotonic = sleep, monotonic
+        self.run_timeout, self.login_timeout, self.poll = run_timeout, login_timeout, poll
+        self._lock = threading.Lock()
+
+    def _is_running(self, path: str) -> bool:
+        return path_key(path) in {path_key(p) for p in self._running()}
+
+    def launch(self, path: str) -> dict[str, Any]:
+        """``{"ok", "started", "console", "account" | "error_fa"}``; ``account`` without its hash."""
+        with self._lock:  # two clicks never start two terminals
+            console = find(path, self._discover()) if path else None
+            if console is None:
+                return {"ok": False, "error_fa": "این کنسول روی سیستم پیدا نشد؛ فهرست کنسول‌ها را تازه کنید."}
+            if Path(console.path).name.lower() != TERMINAL_EXE:
+                return {"ok": False, "error_fa": "فقط terminal64.exe یک کنسول MT5 باز می‌شود."}
+            started = False
+            if not self._is_running(console.path):
+                try:
+                    self._popen([console.path], cwd=str(Path(console.path).parent), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+                                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                except OSError as exc:
+                    return {"ok": False, "error_fa": f"کنسول اجرا نشد ({type(exc).__name__})."}
+                started = True
+                logger.info("console %s started by the user's confirmation", console.name)
+            out = self._wait(console)
+            if is_dev_mode():
+                logger.debug("console launch %s: started=%s ok=%s", console.name, started, out["ok"])
+            return {**out, "started": started, "console": {"path": console.path, "name": console.name}}
+
+    def _wait(self, console: Console) -> dict[str, Any]:
+        deadline = self._monotonic() + self.run_timeout
+        while not self._is_running(console.path):
+            if self._monotonic() >= deadline:
+                return {"ok": False, "error_fa": "کنسول در زمان مجاز باز نشد."}
+            self._sleep(self.poll)
+        deadline = self._monotonic() + self.login_timeout
+        last = ""
+        while True:
+            info = self._probe(Console(console.path, console.name, True))
+            if info.get("ok") and info.get("connected") and info.get("login_masked"):
+                return {"ok": True, "account": {k: v for k, v in info.items() if k != "account_key"}}
+            last = str(info.get("error_fa") or ("کنسول هنوز به سرور بروکر وصل نیست." if info.get("ok") else ""))
+            if is_dev_mode():
+                logger.debug("console launch %s: waiting for the login (%s)", console.name, last)
+            if self._monotonic() >= deadline:
+                return {"ok": False, "error_fa": "کنسول باز شد ولی در زمان مجاز به حساب وصل نشد؛ لاگین آن را بررسی کنید."
+                                                 + (f" ({last})" if last else "")}
+            self._sleep(self.poll)
+
+
+__all__ = ["Console", "ConsoleLauncher", "PROBE_FLAG", "console_settings", "describe_account", "discover", "find",
+           "installed_terminal_paths", "path_key", "pick_console", "probe", "probe_child", "read_account",
+           "running_terminal_paths"]

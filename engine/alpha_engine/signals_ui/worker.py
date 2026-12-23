@@ -40,6 +40,7 @@ from typing import Any
 
 import pandas as pd
 
+from .. import consoles
 from ..config import Settings
 from ..data.cache import OhlcvCache
 from ..data.schema import iso_z
@@ -245,6 +246,7 @@ class SessionManager:
         self._day_guard: dict[str, Any] = {}  # shared daily account limit of the current session ({} = off)
         self._mt5: dict[str, Any] = {"state": "not_used"}
         self._trade: dict[str, Any] | None = None  # trade permission of the current session (None = signal only)
+        self._console: str | None = None  # the ONE console of the live session (None = MT5_TERMINAL_PATH)
         self._bridge_factory = bridge_factory
         self._bridge: TradeBridge | None = None  # real orders of the current (or last) permitted session
         self._handler: _ErrorHandler | None = None
@@ -262,7 +264,7 @@ class SessionManager:
               overrides: dict[str, Any] | None = None, resume: str = "fresh",
               day_loss_pct: float | None = None, day_account: str = "ask",
               trade_gate: Callable[[], tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
-              ) -> dict[str, Any]:
+              console: str | None = None) -> dict[str, Any]:
         """``resume`` (live only; user decision 2026-12-11): ``fresh`` = start from now; ``continue`` = continue the
         day's latest session (same orders, busy blocks, open risk, daily counts); ``ask`` = when that session left
         orders/positions open, start nothing and return ``choice_needed`` so the page can ask the user.
@@ -274,7 +276,9 @@ class SessionManager:
         ``trade_gate`` (live only, roadmap E4) is called last, when nothing else is left to ask: it returns
         ``(permission, question)``; a question starts nothing and is returned as ``trade_choice``. With a permission
         the executor is started (E5) and the volumes are sized on the SMALLER of the balance setting and the real
-        equity; a session whose executor does not start is refused, never silently run without trading."""
+        equity; a session whose executor does not start is refused, never silently run without trading.
+        ``console`` (live only; safety rule section 1.3): the path of the ONE console the prices are read from; the
+        executor uses the permission's console, which the caller checked to be the same. None = ``MT5_TERMINAL_PATH``."""
         with self._lock:
             if resume not in ("fresh", "continue", "ask"):
                 raise StartRefused([f"حالت شروع نامعتبر: {resume}"])
@@ -399,6 +403,7 @@ class SessionManager:
             notifier.session_id = runner.journal.session_id
             self._trade = permission
             self._bridge = bridge
+            self._console = console if replay_day is None else None
             self._stop.clear()
             self._wake.clear()
             self._refresh.clear()
@@ -417,7 +422,7 @@ class SessionManager:
                           "day": runner.day.isoformat(), "blocks_file": path.name,
                           "session_id": runner.journal.session_id, "started_at_utc": iso_z(runner.started_at),
                           "started_wall_utc": _now_iso(), "ended_at_utc": None, "ended_reason": None,
-                          "message_fa": None, "last_error": None}
+                          "message_fa": None, "last_error": None, "console": self._console}
             self.log.add("session", f"شروع جلسه {'بازپخش' if replay_day else 'لایو'} {sym} — {preset}",
                          f"روز {runner.day.isoformat()}، فایل بلوک {path.name}"
                          + ("" if spec is not None else f"؛ مشخصات نماد {sym} در کش نیست (digits=2 فرض شد)"),
@@ -563,8 +568,8 @@ class SessionManager:
         out = LogStream(self.log, self._echo)
         try:
             try:
-                adapter, status, feed = connect_live_feed(self.settings, self.system, runner.symbol, runner.day,
-                                                          adapter)
+                adapter, status, feed = connect_live_feed(consoles.console_settings(self.settings, self._console),
+                                                          self.system, runner.symbol, runner.day, adapter)
             except Exception as exc:
                 self._mt5 = {"state": "error", "login_masked": None}
                 raise RuntimeError(f"اتصال به MT5 ناموفق: {exc}") from exc
@@ -580,8 +585,8 @@ class SessionManager:
                   f"({'signal-only: no order is sent' if runner.trader is None else 'REAL ORDERS ON'}).", file=out)
             if self._bridge is not None:
                 def fresh_bid() -> float | None:
-                    """Data-broker bid at this moment (the snapshot's is older by the time the bars took to load)."""
-                    tick = feed.market.adapter.tick(runner.symbol)
+                    """The console's bid at this moment (the snapshot's is older by the time the bars took to load)."""
+                    tick = feed.market.adapter.tick(feed.symbol)
                     return (tick.bid or None) if tick is not None else None
 
                 self._bridge.attach(runner.journal.session_id, runner.journal.dir, fresh_bid)
@@ -724,7 +729,7 @@ class SessionManager:
             "default_symbol": DEFAULT_SYMBOL, "now_utc": _now_iso(), "mt5": mt5, "last_seq": self.log.last_seq,
             **{k: self._info.get(k) for k in ("mode", "preset", "preset_title_fa", "symbol", "day", "blocks_file",
                                               "session_id", "started_at_utc", "ended_at_utc", "ended_reason",
-                                              "message_fa")},
+                                              "message_fa", "console")},
             "last_poll_utc": iso_z(st.last_poll_at) if st.last_poll_at is not None else None,
             "next_check_utc": iso_z(st.next_poll_at) if running and st.next_poll_at is not None else None,
             "last_error": self._info.get("last_error") or st.last_error,
