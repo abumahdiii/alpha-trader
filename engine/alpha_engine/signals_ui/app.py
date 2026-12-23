@@ -371,6 +371,10 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     auth = auth or build_auth(settings)
     app.state.auth = auth
 
+    # role (default admin) + CSRF in front of every route; registered before the Origin guard, so the guard (outermost)
+    # still answers a foreign Origin with 403 first
+    install_access(app, auth)
+
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:
         if request.method not in ("GET", "HEAD", "OPTIONS") and not _origin_ok(request):
@@ -381,7 +385,6 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             logger.debug("signals ui %s %s -> %s", request.method, request.url.path, response.status_code)
         return response
 
-    install_access(app, auth)  # added last = runs first: role (default admin) + CSRF in front of every route
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:

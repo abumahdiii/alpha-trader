@@ -384,7 +384,9 @@ def test_post_from_a_foreign_origin_is_refused(env) -> None:
     assert r.status_code == 403
     assert client.post("/api/session/stop", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200
     assert client.post("/api/session/stop", headers={"Origin": "http://localhost:8765"}).status_code == 200
-    assert client.get("/api/status", headers={"Origin": "http://evil.example"}).status_code == 200
+    assert client.get("/api/status").status_code == 200
+    # P7: a request with a foreign Origin is never the local admin (DNS rebinding), not even a GET
+    assert client.get("/api/status", headers={"Origin": "http://evil.example"}).status_code == 401
 
 
 def test_cli_binds_to_localhost_only(env, monkeypatch) -> None:
