@@ -143,6 +143,11 @@ class Settings(BaseModel):
     # The user confirmed the raw-data check (.claude/test/phase_1_data_check.md): backtests are no longer
     # labelled provisional ("موقت تا تایید چک داده"). ALPHA_DATA_CHECK_CONFIRMED, only "true" enables it.
     alpha_data_check_confirmed: bool = False
+    # Telegram bot of the signals UI (alpha_engine.telegram_bot): only from .env / the OS environment. The token
+    # (and a proxy URL, which may carry a password) are secrets: never shown, logged or written anywhere.
+    telegram_bot_token: SecretStr | None = Field(default=None, repr=False)
+    telegram_chat_id: str | None = Field(default=None, repr=False)
+    telegram_proxy: SecretStr | None = Field(default=None, repr=False)
     env_file: Path | None = None
     env_file_loaded: bool = False
 
@@ -196,6 +201,8 @@ class Settings(BaseModel):
             "engine_mt5_autoconnect": self.engine_mt5_autoconnect,
             "engine_symbols": list(self.engine_symbols),
             "alpha_data_check_confirmed": self.alpha_data_check_confirmed,
+            "telegram_configured": self.telegram_bot_token is not None and self.telegram_chat_id is not None,
+            "telegram_proxy_set": self.telegram_proxy is not None,
             "env_file": str(self.env_file) if self.env_file is not None else None,
             "env_file_loaded": self.env_file_loaded,
         }
@@ -243,6 +250,8 @@ def load_settings(
     data_dir = _clean(merged.get(DATA_DIR_VAR))
     autoconnect = _clean(merged.get("ENGINE_MT5_AUTOCONNECT"))
     symbols = _clean(merged.get("ENGINE_SYMBOLS"))
+    tg_token = _clean(merged.get("TELEGRAM_BOT_TOKEN"))
+    tg_proxy = _clean(merged.get("TELEGRAM_PROXY"))
 
     kwargs: dict[str, Any] = {
         "mt5_terminal_path": _clean(merged.get("MT5_TERMINAL_PATH")),
@@ -253,6 +262,9 @@ def load_settings(
         "dev_mode": merged.get("DEV_MODE", "false"),
         "alpha_data_check_confirmed": merged.get("ALPHA_DATA_CHECK_CONFIRMED", "false"),
         "data_dir": Path(data_dir) if data_dir else default_data_dir(),
+        "telegram_bot_token": SecretStr(tg_token) if tg_token else None,
+        "telegram_chat_id": _clean(merged.get("TELEGRAM_CHAT_ID")),
+        "telegram_proxy": SecretStr(tg_proxy) if tg_proxy else None,
         "env_file": path,
         "env_file_loaded": loaded,
     }

@@ -5,7 +5,8 @@
 * All engine loggers live under the single ``"alpha_engine"`` hierarchy (:func:`get_logger`).
 * DEV_MODE on  -> level DEBUG, console handler on stderr.
   DEV_MODE off -> level WARNING (warnings/errors still reach the console).
-* Defense in depth: a redaction filter masks the configured MT5 password / full login if either
+* Defense in depth: a redaction filter masks the configured MT5 password / full login (and the Telegram bot
+  token / proxy URL) if either
   ever reaches a log record. It is attached to every logger returned by :func:`get_logger` and to the
   console handler, and the console formatter redacts the final text (covers tracebacks too).
   This is a safety net, not permission: credentials must never be logged in the first place.
@@ -45,10 +46,12 @@ class RedactionFilter(logging.Filter):
         super().__init__()
         self._replacements: list[tuple[str, str]] = []
 
-    def set_secrets(self, password: str | None, login: str | None) -> None:
+    def set_secrets(self, password: str | None, login: str | None, *others: str | None) -> None:
+        """``others``: further secrets replaced by ``****`` (the Telegram bot token and proxy URL)."""
         pairs: list[tuple[str, str]] = []
-        if password:
-            pairs.append((password, _REDACTED_PASSWORD))
+        for secret in (password, *others):
+            if secret:
+                pairs.append((secret, _REDACTED_PASSWORD))
         if login and login.strip():
             pairs.append((login.strip(), mask_login(login) or _REDACTED_PASSWORD))
         # Longest first so a secret that contains the other is fully replaced.
@@ -118,7 +121,8 @@ def configure_logging(
 
     DEV_MODE = bool(settings.dev_mode)  # the single DEV_MODE read
     password = settings.mt5_password.get_secret_value() if settings.mt5_password else None
-    _redaction_filter.set_secrets(password, settings.mt5_login)
+    others = [s.get_secret_value() for s in (settings.telegram_bot_token, settings.telegram_proxy) if s is not None]
+    _redaction_filter.set_secrets(password, settings.mt5_login, *others)
 
     root = logging.getLogger(ROOT_LOGGER_NAME)
     for handler in list(root.handlers):

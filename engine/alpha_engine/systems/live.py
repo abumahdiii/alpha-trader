@@ -177,6 +177,11 @@ def accepts_toast(notifier: Any) -> bool:
     return _accepts(notifier, "toast")
 
 
+def accepts_data(notifier: Any) -> bool:
+    """The notifier takes ``data=`` (the alert's journal row: side, kind, price, sl, tp, volume, net_pnl, ...)."""
+    return _accepts(notifier, "data")
+
+
 def _accepts(notifier: Any, name: str) -> bool:
     try:
         return name in inspect.signature(notifier.notify).parameters
@@ -1083,6 +1088,8 @@ class LiveSystemRunner:
             extra["en"] = alert.en
         if alert.toast is not None and accepts_toast(self.notifier):
             extra["toast"] = alert.toast
+        if accepts_data(self.notifier):
+            extra["data"] = dict(journal_row)
         try:
             self.notifier.notify(alert.title, alert.body, kind=alert.kind, **extra)
         except Exception:  # a notifier must never break the loop
@@ -1256,7 +1263,7 @@ def run_live(runner: LiveSystemRunner, feed: Mt5Feed, *, clock: Callable[[], pd.
 
 
 __all__ = ["Alert", "ConsoleNotifier", "EVENT_COLUMNS", "FeedUnavailable", "Journal", "LIVE_OVERRIDABLE",
-           "LiveLoopState", "LiveRefused", "accepts_en", "accepts_toast",
+           "LiveLoopState", "LiveRefused", "accepts_data", "accepts_en", "accepts_toast",
            "LiveSystemRunner", "Mt5Feed", "Notifier", "ReplayFeed", "SUGGESTION_COLUMNS", "Snapshot", "ToastNotifier",
            "closed_frames", "day_bounds", "floor_to", "next_poll_time", "run_live", "run_replay", "toast_command",
            "toast_script"]
