@@ -8,7 +8,8 @@ admin-only unless it is put on a list here. ``tests/test_users_access.py`` walks
 **Local single-user mode** (today's behaviour): when the page is bound to a loopback address, no ``admin`` account
 exists yet and the request carries no proxy header (``X-Forwarded-For`` / ``Forwarded`` / ``X-Real-IP``: a
 reverse proxy on the same machine would otherwise turn every internet visitor into the local admin), every request
-is the local admin, without login or CSRF token (the Origin check of the page still applies). The first ``admin``
+is the local admin, without login or CSRF token (the Origin check of the page still applies, and a request whose
+``Origin`` is not a loopback name is never local: a DNS-rebinding page cannot use it). The first ``admin``
 account (``python -m alpha_engine.tools.users create-admin``) ends this mode for good.
 
 **Cookie.** ``at_session = v1.<user id>.<session id>.<HMAC-SHA256(key, "v1.<user id>.<session id>")>``, HttpOnly,
@@ -41,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -160,8 +161,12 @@ class AuthService:
     def local_mode(self, request: Request | None = None) -> bool:
         if not is_loopback(self.bind_host) or self.store.has_admin():
             return False
-        if request is not None and any(h in request.headers for h in PROXY_HEADERS):
-            return False
+        if request is not None:
+            if any(h in request.headers for h in PROXY_HEADERS):
+                return False
+            origin = request.headers.get("origin")
+            if origin is not None and not is_loopback(urlsplit(origin).hostname or ""):
+                return False  # e.g. a DNS-rebinding page: its POST carries its own (non-loopback) origin
         return True
 
     def principal(self, request: Request) -> Principal | None:

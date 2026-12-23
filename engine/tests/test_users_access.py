@@ -114,6 +114,10 @@ def test_local_mode_without_admin_keeps_the_single_user_page(accounts) -> None:
     assert not auth.store.exists()  # reading never creates the accounts database
     assert client.get("/api/status", headers={"X-Forwarded-For": "8.8.8.8"}).status_code == 401  # a proxy
     assert client.get("/api/status", headers={"Forwarded": "for=8.8.8.8"}).status_code == 401
+    # DNS rebinding: evil.example resolved to 127.0.0.1; Origin == Host passes the page's check, never local mode
+    rebind = {"Origin": "http://evil.example:8765", "Host": "evil.example:8765"}
+    assert client.post("/api/session/stop", headers=rebind).status_code == 401
+    assert client.post("/api/session/stop", headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200
     me = client.get("/api/auth/me").json()
     assert me == {"authenticated": True, "role": "admin", "local_mode": True, "username": None}
     assert client.get("/api/user/me").status_code == 403  # the local admin has no user account
