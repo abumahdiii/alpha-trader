@@ -400,7 +400,7 @@ def test_polling_thread_answers_commands() -> None:
 # ------------------------------------------------------------------------------ app wiring (fake consoles)
 
 X = r"C:\Program Files\xChief MT5\terminal64.exe"
-DEMO = {"ok": True, "company": "xChief Ltd", "server": "xChief-MT5", "login_masked": "****5678", "trade_mode": "demo",
+DEMO = {"ok": True, "company": "xChief Ltd", "server": "xChief-MT5", "login_masked": "****5678", "trade_mode": "demo", "connected": True,
         "margin_mode": "hedge", "algo_trading": True, "account_key": "k1"}
 
 
@@ -481,7 +481,7 @@ def tg(tmp_path, make_settings):
 
 
 def _turn_on(tg) -> None:
-    assert tg.client.post("/api/settings", json={"trade_console": X}).status_code == 200
+    assert tg.client.post("/api/settings", json={"console": X}).status_code == 200
     r = tg.client.post("/api/trade/enable", json={"confirmed": True, "trade_mode": "demo", "login_masked": "****5678"})
     assert r.status_code == 200 and r.json()["mode"] == "may_trade"
 
