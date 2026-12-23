@@ -213,6 +213,9 @@
       <button data-page="backtest"><span class="ico">⟲</span>بک‌تست</button>
       <button data-page="summary"><span class="ico">∑</span>خلاصه و تاریخچه</button>
       <button data-page="settings"><span class="ico">⚙</span>تنظیمات</button>
+      <!-- accounts (P7): final design in P5 -->
+      <button onclick="location.href='/admin/users'"><span class="ico">👤</span>کاربران و پلن‌ها</button>
+      <button id="logoutBtn" style="display:none" onclick="post('/api/auth/logout').finally(() => location.href = '/login')"><span class="ico">⎋</span>خروج</button>
     </nav>
     <div class="side-foot" id="sideFoot"><b>فقط پیشنهاد است؛ هیچ سفارشی ارسال نمی‌شود.</b><br>پوزیشن را خودتان در متاتریدر باز و بسته کنید.</div>
   </aside>
@@ -509,8 +512,12 @@ function spanText(a, b) {
 function todayUtc() { return new Date().toISOString().slice(0, 10); }
 function toast(text, kind = "") { const t = $("toast"); t.textContent = text; t.className = "toast show " + kind;
   clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = "toast"; }, kind === "err" ? 9000 : 4000); }
+// accounts (P7): the CSRF token of the login goes with every state-changing request; 401 = back to the login page
+function csrfToken() { const m = document.cookie.match(/(?:^|; )at_csrf=([^;]+)/); return m ? decodeURIComponent(m[1]) : ""; }
 async function api(path, opts = {}) {
+  if (opts.method && opts.method !== "GET" && csrfToken()) opts.headers = { ...(opts.headers || {}), "X-CSRF-Token": csrfToken() };
   const r = await fetch(path, opts); let body = null; try { body = await r.json(); } catch (e) { body = null; }
+  if (r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); }
   if (!r.ok) { const d = body && body.detail; const msgs = d && d.messages_fa ? d.messages_fa : [typeof d === "string" ? d : "خطای " + r.status];
     throw new Error(msgs.join("\n")); }
   return body;
@@ -527,7 +534,8 @@ function showPage(p) {
   if (p === "backtest") btEnter();
   if (p === "settings") { loadConsoles(); loadTrade(); loadTelegram(); }
 }
-for (const b of document.querySelectorAll("#menu button")) b.addEventListener("click", () => showPage(b.dataset.page));
+for (const b of document.querySelectorAll("#menu button[data-page]")) b.addEventListener("click", () => showPage(b.dataset.page));
+api("/api/auth/me").then(m => { if (m && m.authenticated && !m.local_mode) $("logoutBtn").style.display = ""; }).catch(() => {});
 for (const b of document.querySelectorAll("#termTabs button[data-t]")) b.addEventListener("click", () => {
   for (const x of document.querySelectorAll("#termTabs button[data-t]")) x.classList.toggle("active", x === b);
   $("tTrades").style.display = b.dataset.t === "tTrades" ? "" : "none";

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alpha Trader — ورود</title>
+<style>
+  :root { --bg: #f3f5f8; --panel: #fff; --text: #1b2230; --muted: #6b7486; --line: #e3e7ee; --accent: #2f6fed; --sell: #cf3a3a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text);
+    font: 14px/1.6 Tahoma, "Segoe UI", Vazirmatn, sans-serif; }
+  form { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 28px; width: min(360px, 92vw);
+    display: grid; gap: 12px; box-shadow: 0 2px 10px rgba(20, 30, 50, .06); }
+  h1 { margin: 0 0 4px; font-size: 18px; }
+  label { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
+  input { font: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; direction: ltr; }
+  button { font: inherit; border: 0; border-radius: 8px; padding: 9px; background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  .err { color: var(--sell); min-height: 1.4em; white-space: pre-line; }
+</style>
+</head>
+<body>
+<form id="f" autocomplete="on">
+  <h1 data-t="title"></h1>
+  <label><span data-t="user"></span><input id="u" name="username" autocomplete="username" required maxlength="64"></label>
+  <label><span data-t="pass"></span><input id="p" name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+  <button id="b" type="submit" data-t="enter"></button>
+  <div class="err" id="e" role="alert"></div>
+</form>
+<script>
+// one catalog for the page's texts (P5 adds "en")
+const I18N = { fa: { title: "ورود به Alpha Trader", user: "نام کاربری", pass: "رمز", enter: "ورود", wait: "در حال ورود…",
+  net: "اتصال به برنامه برقرار نشد." } };
+const L = I18N.fa;
+for (const el of document.querySelectorAll("[data-t]")) el.textContent = L[el.dataset.t];
+const $ = (id) => document.getElementById(id);
+$("f").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); $("e").textContent = ""; $("b").disabled = true; $("b").textContent = L.wait;
+  const next = new URLSearchParams(location.search).get("next") || "";
+  try {
+    const r = await fetch("/api/auth/login?next=" + encodeURIComponent(next), { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: $("u").value, password: $("p").value }) });
+    const body = await r.json().catch(() => null);
+    if (r.ok) { location.href = body.redirect || "/"; return; }
+    $("e").textContent = (body && body.detail && body.detail.messages_fa || [L.net]).join("\n");
+  } catch (e) { $("e").textContent = L.net; }
+  $("p").value = ""; $("b").disabled = false; $("b").textContent = L.enter;
+});
+</script>
+</body>
+</html>

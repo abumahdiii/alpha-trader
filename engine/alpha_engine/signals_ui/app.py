@@ -39,8 +39,14 @@ orders. A live start on a closed console answers ``console_closed`` until the us
   ``GET /api/backtests?from=&to=&preset=`` (history), ``GET /api/backtests/aggregate?from=&to=&presets=&dedupe=``,
   ``GET /api/backtests/compare?run_ids=``, ``GET /api/backtests/export.csv``, ``GET``/``DELETE /api/backtests/{id}``.
 
-POST requests that carry a browser ``Origin`` other than this local host are refused (403), so a web page open in
-the same browser cannot start/stop sessions or write tracking rows behind the user's back.
+POST requests that carry a browser ``Origin`` other than this local host (or the page's own host, on a server) are
+refused (403), so a web page open in the same browser cannot start/stop sessions or write tracking rows behind the
+user's back.
+
+Accounts (P7, :mod:`alpha_engine.users`): every route above is ADMIN-only; ``/login``, ``/app`` (user panel) and
+``/api/user/*`` / ``/api/admin/*`` / ``/api/auth/*`` come from :mod:`alpha_engine.users.web`, and one middleware
+(:func:`alpha_engine.users.auth.install_access`) checks the role of every request (default deny) and the CSRF token.
+On 127.0.0.1 with no admin account the page stays today's single-user page (local admin, no login).
 """
 
 from __future__ import annotations
@@ -63,6 +69,10 @@ from ..config import Settings, get_settings
 from ..logging_setup import get_logger, is_dev_mode
 from ..telegram_bot import BotActions, TelegramBot, create_bot
 from ..trade_permission import MAY_TRADE, PermissionRefused, TradePermission
+from ..users import AuthService, build_auth
+from ..users.auth import install_access
+from ..users.notify import UserFanout
+from ..users.web import install_routes, link_telegram
 from . import backtests as bt
 from . import store
 from .backtest_jobs import BacktestManager
@@ -290,8 +300,10 @@ def _origin_ok(request: Request) -> bool:
     origin = request.headers.get("origin")
     if not origin or origin == "null":
         return origin is None
-    host = urlsplit(origin).hostname or ""
-    return host in LOCAL_HOSTS
+    parts = urlsplit(origin)
+    host = parts.hostname or ""
+    # a server (P7): the page's own address is same-origin, e.g. Origin https://signals.example == Host
+    return host in LOCAL_HOSTS or (bool(parts.netloc) and parts.netloc == request.headers.get("host"))
 
 
 def _parse_multipart(content_type: str, body: bytes) -> tuple[str | None, bytes] | None:
@@ -325,8 +337,10 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                discover_consoles: Callable[[], list[consoles.Console]] | None = None,
                probe_console: Callable[[consoles.Console], dict[str, Any]] = consoles.probe,
                launcher: consoles.ConsoleLauncher | None = None,
-               telegram_factory: Callable[[BotActions], TelegramBot | None] | None = None) -> FastAPI:
-    """``telegram_factory`` (tests): builds the bot from its actions; default = from ``.env`` (None when unset)."""
+               telegram_factory: Callable[[BotActions], TelegramBot | None] | None = None,
+               auth: AuthService | None = None) -> FastAPI:
+    """``telegram_factory`` (tests): builds the bot from its actions; default = from ``.env`` (None when unset).
+    ``auth``: the accounts (default: :func:`alpha_engine.users.build_auth` of ``settings``)."""
     discover_consoles = discover_consoles or discover_default  # looked up now: the tests hide this PC's consoles
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
@@ -354,6 +368,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     system = mgr.system
     permission = TradePermission(store.live_dir(data_dir, system.name) / "trade_permission.json",
                                  discover=discover_consoles, probe=probe_console)
+    auth = auth or build_auth(settings)
+    app.state.auth = auth
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:
@@ -364,6 +380,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         if is_dev_mode() and request.url.path.startswith("/api/") and request.url.path != "/api/events":
             logger.debug("signals ui %s %s -> %s", request.method, request.url.path, response.status_code)
         return response
+
+    install_access(app, auth)  # added last = runs first: role (default admin) + CSRF in front of every route
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
@@ -655,11 +673,25 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         store.write_ui_settings(data_dir, system.name, {"blocks_file": saved["name"]})
         return {**saved, "session_running": mgr.running()}
 
+    # ---------------------------------------------------------------------------------- accounts (P7)
+    def live_rows(day: dt.date) -> list[dict[str, Any]]:
+        return store.day_suggestions(data_dir, system.name, day, tracking={})
+
+    def contract_size(day: dt.date, session_id: str) -> float:
+        sizes = store._contract_sizes(store._journal_dir(data_dir, system.name, day, False))
+        return sizes.get(session_id, store.DEFAULT_CONTRACT_SIZE)
+
+    install_routes(app, auth=auth, day_rows=live_rows, contract=contract_size,
+                   live_days=lambda a, b: store.live_days(data_dir, system.name, a, b),
+                   admin_page=STATIC_DIR / "index.html", telegram_on=lambda: bot is not None, today=today_utc)
+
     actions = BotActions(status=mgr.status, trade_view=permission.view, start=telegram_start,
                          stop=mgr.stop, panic=instant_stop, save_blocks=telegram_blocks,
                          session_info=mgr.session_info,
                          prefs=lambda: store.read_ui_settings(data_dir, system.name),
-                         default_preset=lambda: store.read_ui_settings(data_dir, system.name).get("preset"))
+                         default_preset=lambda: store.read_ui_settings(data_dir, system.name).get("preset"),
+                         fanout=UserFanout(auth.store, live_rows, contract_size),
+                         link=lambda chat, code: link_telegram(auth.store, chat, code))
     bot = (telegram_factory or (lambda a: create_bot(settings, a)))(actions)
     app.state.telegram = bot
 

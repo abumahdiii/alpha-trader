@@ -35,6 +35,11 @@ a command sent while the program was closed never runs later; a ``/start`` or ``
   program's orders and positions closed, the session goes on as signal only); ``/help``.
 * A ``.txt`` (channel post) or ``.csv`` document -> downloaded -> :func:`alpha_engine.signals_ui.store.save_blocks`
   (the page's upload path: text -> ``blocks_<day>_channel.csv``) -> selected as the block file of the next start.
+
+Users' chats (P7, :mod:`alpha_engine.users`): any other chat may only send ``/link <code>`` (the one-time code of
+the user panel; at most :data:`LINK_TRIES` tries per chat in :data:`LINK_WINDOW_S`) and ``/start`` (answered with
+how to link). Every control command stays admin-chat only. A linked user's chat gets the signals the user's plan
+shows and their follow-ups (``BotActions.fanout``), through the same queue and retries as the admin's messages.
 """
 
 from __future__ import annotations
@@ -52,6 +57,7 @@ import httpx
 
 from .config import Settings, mask_login
 from .logging_setup import get_logger, is_dev_mode
+from .users.texts import T
 
 logger = get_logger(__name__)
 
@@ -59,6 +65,8 @@ API_BASE = "https://api.telegram.org"
 MAX_TEXT = 3500  # Telegram allows 4096 characters
 MAX_FILE = 5 * 1024 * 1024  # same limit as the page's upload
 STALE_COMMAND_S = 120.0
+LINK_TRIES = 5
+LINK_WINDOW_S = 600.0
 _TOKEN_RE = re.compile(r"^\d{3,}:[A-Za-z0-9_-]{20,}$")
 _CHAT_RE = re.compile(r"^-?\d{1,20}$")
 _ANY_TOKEN_RE = re.compile(r"bot\d{3,}:[A-Za-z0-9_-]+")
@@ -295,12 +303,16 @@ class BotActions:
     session_info: Callable[[], dict[str, Any]]
     prefs: Callable[[], Mapping[str, Any]]
     default_preset: Callable[[], str | None]
+    # P7: ``fanout(event)`` -> ``[(user chat id, text)]`` for the users' own chats; ``link(chat id, code)`` -> reply
+    fanout: Callable[[Mapping[str, Any]], list[tuple[str, str]]] | None = None
+    link: Callable[[str, str], str] | None = None
 
 
 @dataclass
 class _Out:
     text: str
     attempts: int = 0
+    chat_id: str | None = None  # None = the admin chat (TELEGRAM_CHAT_ID)
 
 
 class TelegramBot:
@@ -327,6 +339,7 @@ class TelegramBot:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._offset: int | None = None
+        self._link_tries: dict[str, deque[float]] = {}
         self._send_api: TelegramApi | None = None
         self._poll_api: TelegramApi | None = None
         self.sent = self.failed = self.dropped = 0
@@ -387,13 +400,13 @@ class TelegramBot:
                 "dropped": self.dropped, "last_error": self.last_error}
 
     # ------------------------------------------------------------------------------------ outgoing
-    def enqueue(self, text: str) -> None:
+    def enqueue(self, text: str, chat_id: str | None = None) -> None:
         text = text if len(text) <= MAX_TEXT else text[:MAX_TEXT - 1] + "…"
         with self._lock:
             while len(self._queue) >= self.max_queue:
                 self._queue.popleft()
                 self.dropped += 1
-            self._queue.append(_Out(text))
+            self._queue.append(_Out(text, chat_id=chat_id))
         self._wake.set()
         if is_dev_mode():
             logger.debug("telegram: queued %d chars (%d waiting)", len(text), len(self._queue))
@@ -407,18 +420,28 @@ class TelegramBot:
             if info.get("mode") == "replay":
                 return
             out = format_event(event, info)
-            if out is None:
-                return
-            flag, text = out
-            prefs = self.actions.prefs()
-            if not prefs.get(FLAG_KEYS[flag], True):
-                if is_dev_mode():
+            if out is not None:
+                flag, text = out
+                if self.actions.prefs().get(FLAG_KEYS[flag], True):
+                    self.enqueue(text)
+                elif is_dev_mode():
                     logger.debug("telegram: %s message switched off in the settings", flag)
-                return
-            self.enqueue(text)
         except Exception:  # noqa: BLE001 - never break the session
             if is_dev_mode():
                 logger.debug("telegram: event not queued", exc_info=True)
+        self._fan_out(event)
+
+    def _fan_out(self, event: Mapping[str, Any]) -> None:
+        """The users' chats (P7); never raises, never touches the network."""
+        if self.actions.fanout is None:
+            return
+        try:
+            for chat, text in self.actions.fanout(event):
+                if str(chat) != self.config.chat_id:
+                    self.enqueue(text, chat_id=str(chat))
+        except Exception:  # noqa: BLE001 - never break the session
+            if is_dev_mode():
+                logger.debug("telegram: user messages not queued", exc_info=True)
 
     def send_next(self) -> float | None:
         """Send the oldest queued message once. None = queue empty; 0.0 = done (sent or given up); > 0 = it failed
@@ -430,7 +453,7 @@ class TelegramBot:
         if self._send_api is None:
             self._send_api = self._api(self.send_timeout)
         try:
-            self._send_api.call("sendMessage", {"chat_id": self.config.chat_id, "text": item.text,
+            self._send_api.call("sendMessage", {"chat_id": item.chat_id or self.config.chat_id, "text": item.text,
                                                 "disable_web_page_preview": True})
         except TelegramError as exc:
             item.attempts += 1
@@ -518,9 +541,36 @@ class TelegramBot:
             logger.debug("telegram: message from another chat %s ignored", mask_login(chat))
         return False
 
+    def _other_chat(self, message: Mapping[str, Any]) -> None:
+        """A chat that is not the admin's: only ``/link <code>`` (and ``/start``: how to link)."""
+        chat = str((message.get("chat") or {}).get("id", ""))
+        text = str(message.get("text") or "").strip()
+        command = text.split()[0].split("@", 1)[0].lower() if text.startswith("/") else ""
+        if self.actions.link is None or not _CHAT_RE.match(chat) or command not in ("/link", "/start"):
+            return
+        if command == "/start":
+            self.enqueue(T["tg_how"], chat_id=chat)
+            return
+        now = self._clock()
+        tries = self._link_tries.setdefault(chat, deque())
+        while tries and now - tries[0] > LINK_WINDOW_S:
+            tries.popleft()
+        if len(tries) >= LINK_TRIES:
+            self.enqueue(T["tg_too_many"], chat_id=chat)
+            return
+        tries.append(now)
+        parts = text.split()
+        reply = self.actions.link(chat, parts[1] if len(parts) > 1 else "")
+        if is_dev_mode():
+            logger.debug("telegram: /link from chat %s", mask_login(chat))
+        self.enqueue(reply, chat_id=chat)
+
     def handle_update(self, update: Mapping[str, Any]) -> None:
         message = update.get("message")
-        if not isinstance(message, Mapping) or not self._authorized(message):
+        if not isinstance(message, Mapping):
+            return
+        if not self._authorized(message):
+            self._other_chat(message)
             return
         if isinstance(message.get("document"), Mapping):
             self._document(message["document"])
@@ -538,6 +588,9 @@ class TelegramBot:
         if command in ("/start", "/stop") and age > STALE_COMMAND_S:
             self.enqueue(f"فرمان {command} دیر رسید (بیش از {STALE_COMMAND_S / 60:g} دقیقه)؛ اجرا نشد. "
                          "دوباره بفرستید.")
+            return
+        if command == "/link":
+            self.enqueue(T["tg_admin_chat"])
             return
         handler = {"/status": self._cmd_status, "/start": self._cmd_start, "/stop": self._cmd_stop,
                    "/panic": self._cmd_panic, "/help": self._cmd_help}.get(command)
@@ -664,5 +717,5 @@ def create_bot(settings: Settings, actions: BotActions, **kwargs: Any) -> Telegr
     return TelegramBot(config, actions, **kwargs)
 
 
-__all__ = ["BotActions", "FLAG_KEYS", "STALE_COMMAND_S", "TelegramApi", "TelegramBot", "TelegramConfig",
+__all__ = ["BotActions", "FLAG_KEYS", "LINK_TRIES", "STALE_COMMAND_S", "TelegramApi", "TelegramBot", "TelegramConfig",
            "TelegramError", "create_bot", "format_event", "format_status"]

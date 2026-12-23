@@ -201,6 +201,7 @@ def test_repr_str_summary_never_leak(make_settings) -> None:
         "mt5_terminal_path", "mt5_server", "mt5_login_masked", "mt5_password_set", "engine_port",
         "dev_mode", "mt5_server_utc_offset", "data_dir", "engine_mt5_autoconnect", "engine_symbols",
         "env_file", "env_file_loaded", "alpha_data_check_confirmed", "telegram_configured", "telegram_proxy_set",
+        "signals_ui_host", "ssl_certfile", "ssl_keyfile_set", "users_db", "session_secret_set",
     }
 
 

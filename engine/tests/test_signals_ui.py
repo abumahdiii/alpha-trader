@@ -401,7 +401,7 @@ def test_cli_binds_to_localhost_only(env, monkeypatch) -> None:
     assert signals_cli.run(["--port", "8799", "--no-browser", "--no-toast"], settings=env["settings"],
                            serve=fake_serve) == 0
     assert seen["port"] == 8799 and seen["host"] == "127.0.0.1"
-    assert "--host" not in signals_cli.build_parser().format_help()
+    assert signals_cli.build_parser().parse_args([]).host is None  # default: SIGNALS_UI_HOST or 127.0.0.1 (P7)
     assert signals_cli.run(["--port", "80", "--no-browser"], settings=env["settings"], serve=fake_serve) == 2
 
 

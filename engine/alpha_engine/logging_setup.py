@@ -121,7 +121,8 @@ def configure_logging(
 
     DEV_MODE = bool(settings.dev_mode)  # the single DEV_MODE read
     password = settings.mt5_password.get_secret_value() if settings.mt5_password else None
-    others = [s.get_secret_value() for s in (settings.telegram_bot_token, settings.telegram_proxy) if s is not None]
+    others = [s.get_secret_value() for s in (settings.telegram_bot_token, settings.telegram_proxy,
+                                                     settings.session_secret) if s is not None]
     _redaction_filter.set_secrets(password, settings.mt5_login, *others)
 
     root = logging.getLogger(ROOT_LOGGER_NAME)

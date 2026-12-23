@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alpha Trader — پنل کاربر</title>
+<style>
+  :root { --bg: #f3f5f8; --panel: #fff; --text: #1b2230; --muted: #6b7486; --line: #e3e7ee; --accent: #2f6fed;
+    --buy: #0e8a4f; --sell: #cf3a3a; --warn: #b36b00; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 Tahoma, "Segoe UI", Vazirmatn, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 18px; background: #151b26; color: #c9d1de; }
+  header b { color: #fff; } header .sp { flex: 1; }
+  nav button { background: transparent; color: #c9d1de; border: 1px solid #2b3446; }
+  nav button.active { background: #2b3446; color: #fff; }
+  main { padding: 16px; max-width: 1100px; margin: 0 auto; }
+  section { display: none; } section.active { display: block; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 5px 11px; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  input, select { border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; }
+  input[type=number] { width: 110px; direction: ltr; }
+  table { width: 100%; border-collapse: collapse; } th, td { padding: 6px; border-bottom: 1px solid var(--line); text-align: right; vertical-align: top; }
+  th { color: var(--muted); font-weight: normal; font-size: 12.5px; }
+  .ltr { direction: ltr; unicode-bidi: isolate; display: inline-block; }
+  .buy { color: var(--buy); } .sell { color: var(--sell); } .muted { color: var(--muted); } .warn { color: var(--warn); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 6px 0; }
+  .toast { position: fixed; bottom: 16px; left: 16px; background: #151b26; color: #fff; padding: 8px 14px; border-radius: 8px; display: none; white-space: pre-line; }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <b>Alpha Trader</b><span id="who"></span><span id="plan" class="muted"></span><span class="sp"></span>
+  <nav id="nav"></nav>
+  <button id="logout"></button>
+</header>
+<main>
+  <section id="s-signals" class="active">
+    <div class="card"><div class="row"><b data-t="today_signals"></b><span id="quota" class="muted"></span>
+      <span class="sp"></span><input type="date" id="sigDate"><button id="sigReload" data-t="reload"></button></div>
+      <div id="sigList"></div></div>
+  </section>
+  <section id="s-calc">
+    <div class="card"><b data-t="my_account"></b>
+      <div class="row"><label><span data-t="balance"></span> <input type="number" id="bal" step="any" min="0"></label>
+        <label><span data-t="risk_mode"></span> <select id="rmode"><option value="pct" data-t="pct"></option><option value="usd" data-t="usd"></option></select></label>
+        <label><span data-t="risk_value"></span> <input type="number" id="rval" step="any" min="0"></label>
+        <label><span data-t="leverage"></span> <input type="number" id="lev" step="1" min="1"></label>
+        <button class="primary" id="saveSet" data-t="save"></button></div></div>
+    <div class="card"><b data-t="calc"></b>
+      <div class="row"><label><span data-t="entry"></span> <input type="number" id="cEntry" step="any"></label>
+        <label>SL <input type="number" id="cSl" step="any"></label>
+        <label><span data-t="contract"></span> <input type="number" id="cCon" step="any" value="100"></label>
+        <button id="calcBtn" data-t="compute"></button></div><div id="calcOut" class="muted"></div></div>
+  </section>
+  <section id="s-journal">
+    <div class="card"><div class="row"><label><span data-t="from"></span> <input type="date" id="jFrom"></label>
+      <label><span data-t="to"></span> <input type="date" id="jTo"></label><button id="jLoad" data-t="reload"></button></div>
+      <div id="jTotal" class="muted"></div><div id="jDays"></div></div>
+  </section>
+  <section id="s-account">
+    <div class="card"><b>Telegram</b><div id="tgState" class="muted"></div>
+      <div class="row"><button id="tgCode" data-t="tg_code"></button><button id="tgUnlink" data-t="tg_unlink"></button></div>
+      <div id="tgOut"></div></div>
+    <div class="card"><b data-t="change_pw"></b>
+      <div class="row"><input type="password" id="pwOld" autocomplete="current-password"><input type="password" id="pwNew" autocomplete="new-password">
+        <button id="pwBtn" data-t="save"></button></div></div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+// one catalog for the page's texts (P5 adds "en")
+const I18N = { fa: {
+  tab_signals: "سیگنال‌ها", tab_calc: "ماشین‌حساب حجم", tab_journal: "ژورنال من", tab_account: "حساب و تلگرام",
+  logout: "خروج", today_signals: "سیگنال‌های روز", reload: "تازه کن", my_account: "حساب من", balance: "موجودی ($)",
+  risk_mode: "ریسک", pct: "درصد موجودی", usd: "دلار ثابت", risk_value: "مقدار ریسک", leverage: "اهرم", save: "ذخیره",
+  calc: "محاسبه حجم", entry: "ورود", contract: "اندازه قرارداد", compute: "محاسبه", from: "از", to: "تا",
+  tg_code: "گرفتن کد اتصال", tg_unlink: "قطع اتصال", change_pw: "تغییر رمز (فعلی، جدید)",
+  plan: "پلن", until: "تا", permanent: "دائمی", quota: (s, c, h) => `نمایش‌داده‌شده امروز ${s} از ${c}` + (h ? ` — ${h} سیگنال طبق پلن پنهان ماند` : ""),
+  unlimited: "نامحدود", none: "امروز سیگنالی برای شما نیست.", time: "زمان", side: "جهت", kind: "نوع", sl_tp: "SL / TP",
+  my_vol: "حجم من", result: "نتیجه مجازی", mine: "ثبت من", taken: "گرفتم", skipped: "نگرفتم", closed: "بستم", pending: "منتظر",
+  exit: "قیمت خروج", saved: "ذخیره شد.", new_signal: "سیگنال تازه", linked: "تلگرام وصل است.", not_linked: "تلگرام وصل نیست.",
+  tg_off: "ربات تلگرام روی سرور روشن نیست.", tg_send: (c, t) => `این را به ربات بفرستید (تا ${t}):\n${c}`,
+  vol: (v, r) => `${v} لات (ریسک ${r}$)`, total: (t) => `سیگنال ${t.signals} | مجازی بسته ${t.virtual_closed}، برد ${t.virtual_wins}، سود/زیان ${t.virtual_pnl}$ | گرفته‌شده ${t.taken}، بسته ${t.actual_closed}، سود/زیان واقعی ${t.actual_pnl}$`,
+  st: { pending: "منتظر ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", trail: "حد ضرر پله‌ای", eod: "پایان روز", window_end: "پایان بازه",
+        invalidated: "باطل شد", closed: "بسته", expired: "منقضی", cancelled: "لغو" } } };
+const L = I18N.fa;
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const num = (v) => (v === null || v === undefined || v === "") ? "-" : `<span class="ltr">${esc(v)}</span>`;
+const hm = (iso) => iso ? new Date(iso).toLocaleTimeString("fa-IR", { hour: "2-digit", minute: "2-digit" }) : "-";
+for (const el of document.querySelectorAll("[data-t]")) el.textContent = L[el.dataset.t];
+function toast(t) { const e = $("toast"); e.textContent = t; e.className = "toast show"; clearTimeout(toast.t); toast.t = setTimeout(() => e.className = "toast", 5000); }
+function csrf() { const m = document.cookie.match(/(?:^|; )at_csrf=([^;]+)/); return m ? decodeURIComponent(m[1]) : ""; }
+async function api(path, data) {
+  const opts = data === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() }, body: JSON.stringify(data) };
+  const r = await fetch(path, opts); const body = await r.json().catch(() => null);
+  if (r.status === 401) { location.href = "/login?next=/app"; throw new Error(""); }
+  if (!r.ok) throw new Error((body && body.detail && body.detail.messages_fa || ["HTTP " + r.status]).join("\n"));
+  return body;
+}
+const tabs = ["signals", "calc", "journal", "account"];
+$("nav").innerHTML = tabs.map(t => `<button data-tab="${t}">${L["tab_" + t]}</button>`).join(" ");
+function show(t) { for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("active", b.dataset.tab === t);
+  for (const s of document.querySelectorAll("section")) s.classList.toggle("active", s.id === "s-" + t);
+  if (t === "journal") loadJournal(); if (t === "account") loadMe(); }
+for (const b of document.querySelectorAll("#nav button")) b.onclick = () => show(b.dataset.tab);
+show("signals");
+$("logout").textContent = L.logout;
+$("logout").onclick = () => api("/api/auth/logout", {}).finally(() => location.href = "/login");
+
+let ME = null;
+async function loadMe() {
+  ME = await api("/api/user/me");
+  $("who").textContent = ME.username;
+  $("plan").textContent = `${L.plan} ${ME.plan_name_fa}` + (ME.plan_expires_utc ? ` (${L.until} ${ME.plan_expires_utc.slice(0, 10)})` : "");
+  $("quota").textContent = L.quota(ME.shown_today, ME.cap === null ? L.unlimited : ME.cap, ME.hidden_today);
+  $("bal").value = ME.settings.balance ?? ""; $("rmode").value = ME.settings.risk_mode; $("rval").value = ME.settings.risk_value; $("lev").value = ME.settings.leverage;
+  $("tgState").textContent = !ME.telegram.available ? L.tg_off : (ME.telegram.linked ? L.linked : L.not_linked);
+}
+const today = () => new Date().toISOString().slice(0, 10);
+$("sigDate").value = today();
+let seen = new Set(), first = true;
+function trackForm(s) {
+  const t = s.my_track || {};
+  const opt = ["taken", "skipped", "closed", "pending"].map(v => `<option value="${v}" ${t.status === v ? "selected" : ""}>${L[v]}</option>`).join("");
+  return `<select data-k="status">${opt}</select> <input type="number" step="any" data-k="actual_entry" placeholder="${L.entry}" value="${esc(t.actual_entry ?? "")}">
+    <input type="number" step="any" data-k="actual_exit" placeholder="${L.exit}" value="${esc(t.actual_exit ?? "")}">
+    <input type="number" step="any" data-k="actual_volume" placeholder="${L.my_vol}" value="${esc(t.actual_volume ?? "")}">
+    <button data-save="${esc(s.date)}|${esc(s.session_id)}|${esc(s.order_id)}">${L.save}</button>` + (t.actual_pnl_usd != null ? ` ${num(t.actual_pnl_usd)}$` : "");
+}
+function sigTable(rows) {
+  if (!rows.length) return `<p class="muted">${L.none}</p>`;
+  return `<table><tr><th>${L.time}</th><th>${L.side}</th><th>${L.entry}</th><th>${L.sl_tp}</th><th>${L.my_vol}</th><th>${L.result}</th><th>${L.mine}</th></tr>` +
+    rows.map(s => `<tr><td>${hm(s.placed_utc)}</td><td class="${s.side === "buy" ? "buy" : "sell"}">${esc(s.side)} ${esc(s.kind)}</td>
+      <td>${num(s.entry_price ?? s.ref_price)}</td><td>${num(s.cur_sl ?? s.sl)} / ${num(s.cur_tp ?? s.tp)}</td>
+      <td>${s.my_size && s.my_size.volume ? L.vol(s.my_size.volume, s.my_size.risk_usd) : `<span class="warn">${esc(s.my_size && s.my_size.reason_fa)}</span>`}</td>
+      <td>${esc(L.st[s.virtual_status] || s.virtual_status)} ${s.my_virtual_pnl != null ? num(s.my_virtual_pnl) + "$" : ""}</td>
+      <td class="track">${trackForm(s)}</td></tr>`).join("") + "</table>";
+}
+async function saveTrack(btn) {
+  const [date, session_id, order_id] = btn.dataset.save.split("|"); const data = { date, session_id, order_id };
+  for (const el of btn.parentElement.querySelectorAll("[data-k]")) if (el.value !== "") data[el.dataset.k] = el.dataset.k === "status" ? el.value : Number(el.value);
+  try { await api("/api/user/track", data); toast(L.saved); } catch (e) { toast(e.message); }
+}
+document.addEventListener("click", (ev) => { const b = ev.target.closest("button[data-save]"); if (b) saveTrack(b); });
+async function loadSignals() {
+  try {
+    const r = await api("/api/user/signals?date=" + $("sigDate").value);
+    $("sigList").innerHTML = sigTable(r.signals);
+    const fresh = r.signals.filter(s => !seen.has(s.signal_key));
+    for (const s of r.signals) seen.add(s.signal_key);
+    if (!first && fresh.length && r.date === today()) {
+      toast(L.new_signal); if ("Notification" in window && Notification.permission === "granted") new Notification(L.new_signal);
+    }
+    first = false; loadMe().catch(() => {});
+  } catch (e) { toast(e.message); }
+}
+$("sigReload").onclick = loadSignals; $("sigDate").onchange = () => { first = true; loadSignals(); };
+if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+loadMe().then(loadSignals); setInterval(() => { if ($("sigDate").value === today()) loadSignals(); }, 20000);
+
+$("saveSet").onclick = async () => {
+  try { await api("/api/user/settings", { balance: Number($("bal").value) || null, risk_mode: $("rmode").value,
+    risk_value: Number($("rval").value) || null, leverage: Number($("lev").value) || null }); toast(L.saved); loadMe(); loadSignals(); }
+  catch (e) { toast(e.message); }
+};
+$("calcBtn").onclick = async () => {
+  try { const r = await api("/api/user/size", { entry: Number($("cEntry").value), sl: Number($("cSl").value), contract: Number($("cCon").value) || 100 });
+    $("calcOut").textContent = r.volume ? L.vol(r.volume, r.risk_usd) + ` | margin ${r.margin_usd}$` : r.reason_fa; }
+  catch (e) { $("calcOut").textContent = e.message; }
+};
+$("jTo").value = today(); $("jFrom").value = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+async function loadJournal() {
+  try { const r = await api(`/api/user/journal?from=${$("jFrom").value}&to=${$("jTo").value}`);
+    $("jTotal").textContent = L.total(r.total);
+    $("jDays").innerHTML = r.days.map(d => `<h4>${esc(d.date)} <span class="muted">${esc(L.total(d))}</span></h4>${sigTable(d.items)}`).join(""); }
+  catch (e) { toast(e.message); }
+}
+$("jLoad").onclick = loadJournal;
+$("tgCode").onclick = async () => { try { const r = await api("/api/user/telegram/code", {}); $("tgOut").innerHTML = `<pre>${esc(L.tg_send(r.command, hm(r.expires_utc)))}</pre>`; } catch (e) { toast(e.message); } };
+$("tgUnlink").onclick = async () => { try { await api("/api/user/telegram/unlink", {}); loadMe(); } catch (e) { toast(e.message); } };
+$("pwBtn").onclick = async () => { try { await api("/api/auth/password", { old_password: $("pwOld").value, new_password: $("pwNew").value }); location.href = "/login"; } catch (e) { toast(e.message); } };
+</script>
+</body>
+</html>
