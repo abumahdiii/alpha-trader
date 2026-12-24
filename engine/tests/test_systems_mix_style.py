@@ -4,6 +4,7 @@ with the strategy's own trail. Off by default; on in the XAU-Blocks-Mix preset."
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from alpha_engine.systems.price_blocks import PriceBlocksSystem
 from alpha_engine.systems.price_blocks.system import LIVE_PRESET_MIX, SCHEMA
@@ -61,3 +62,22 @@ def test_v12_options_are_off_by_default_and_change_the_quick_part() -> None:
     assert quick and all(t.exit_reason in ("TP", "TRAIL", "SL", "INVALIDATED", "END_OF_DATA") for t in quick)
     free = _run(split_enabled=True, split_free_block=True)
     assert len({t.entry_time for t in free.trades}) >= len({t.entry_time for t in _run(split_enabled=True).trades})
+
+
+@pytest.mark.parametrize("params", [{"split_enabled": True}, {"exit_plan": "1.5_3", "exit_fixed_sl": True}])
+def test_a_stop_on_the_entry_bar_counts_the_loss_of_every_part(params) -> None:
+    """v18 regression: the main part's stop on the entry bar withdrew the still unfilled twin, so half of the loss was
+    missing. Every split signal must have the volume it was placed with."""
+    hits = 0
+    for seed in range(1, 9):
+        res = run_system_backtest(SYSTEM, "XAUUSD.x", START, END, inputs={"blocks": grid_blocks()},
+                                  variant="XAU-Blocks-Live3-R", frames=random_walk_frames(seed=seed),
+                                  params={"initial_balance": 10000.0, "sl_buffer": 0.5, "max_open_risk_pct": 0.0, **params})
+        groups: dict = {}
+        for t in res.trades:
+            groups.setdefault(t.meta["signal_id"], []).append(t)
+        for g in groups.values():
+            if any(t.exit_reason == "SL" and t.exit_time == t.entry_time for t in g):
+                hits += 1
+                assert len(g) == 2 and all(t.exit_reason == "SL" and t.net_pnl < 0 for t in g)
+    assert hits

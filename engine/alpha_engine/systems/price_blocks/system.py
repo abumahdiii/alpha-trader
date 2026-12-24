@@ -575,7 +575,7 @@ PRESET_HINTS_FA: dict[str, str] = {
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 17
+    version: ClassVar[int] = 18
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -1480,9 +1480,11 @@ class PriceBlocksSystem(TradingSystem):
                 # (same for the edge2/edge_mid3 ladders: their limits sit between the entry and the structural SL)
                 keeps_deeper = (state.params.get("entry_ladder") in ("step2", "edge2", "edge_mid3")
                                 or state.params.get("entry_mode") == "pending"
-                                # v17: the parts of one MARKET entry fill one after the other on the same bar; a stop on
-                                # that bar must not withdraw the parts still to be filled (their loss is real)
-                                or bool(state.params.get("exit_be_first")))
+                                # v18: the parts of one entry (mixed style, multi-part exits) fill one after the other on
+                                # the same bar; a stop on that bar must not withdraw the parts still to be filled: their
+                                # loss is real (up to v17 it was missing, except with exit_be_first)
+                                or bool(state.params.get("split_enabled")) or bool(state.params.get("exit_runner"))
+                                or state.params.get("exit_plan", "off") != "off")
                 if not (keeps_deeper and event.reason == EXIT_SL):
                     out = [CancelOrder(oid, CANCEL_FIRST_LEG) for oid in bs.ladder_orders]
                     bs.ladder_orders = []
