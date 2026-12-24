@@ -188,6 +188,22 @@ def test_a_multi_part_signal_is_one_trade_and_stays_open_until_all_parts_close(a
     assert op["state"] == "open" and op["parts"] == 2 and op["net"] == 2.0 and op["close_utc"] is None
 
 
+def test_an_automatic_partial_close_counts_once_and_shows_on_an_open_trade(app_env) -> None:
+    """P12 ``partial`` events: in the exit's net when closed, the realized part of an open trade otherwise."""
+    data = app_env["data"]
+    vtrade(data, "s1", "P1", "2026-12-02T08:00:00Z", None, None)
+    vtrade(data, "s1", "P2", "2026-12-02T10:00:00Z", None, None, block="B2")
+    j = Journal(Journal.dir_for(data, SYSTEM, dt.date(2026, 12, 2), replay=False), "s1")
+    for oid, when in (("P1", "08:30"), ("P2", "10:30")):
+        j.event({"phase": "live", "event": "partial", "order_id": oid, "time_utc": f"2026-12-02T{when}:00Z",
+                 "net_pnl": 3.0})
+    j.event({"phase": "live", "event": "exit", "order_id": "P1", "time_utc": "2026-12-02T09:00:00Z", "price": 3801.0,
+             "net_pnl": 2.0, "reason": "TP"})  # the rest of P1: 2 + the locked 3
+    v = get(app_env["client"], **{"from": "2026-12-02", "to": "2026-12-02", "tz": "UTC"})["virtual"]
+    assert v["metrics"]["net"] == 5.0 and v["metrics"]["trades"] == 1
+    assert [o["net"] for o in v["open"]] == [3.0]
+
+
 def test_an_unfilled_leg_does_not_count() -> None:
     rows = [{"date": "d", "session_id": "s", "block": "b", "side": "buy", "placed_utc": "p", "order_id": "1",
              "fill_utc": "2026-12-01T10:00:00Z", "exit_utc": "2026-12-01T11:00:00Z", "virtual_pnl": 4.0},

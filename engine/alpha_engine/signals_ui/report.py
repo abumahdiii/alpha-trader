@@ -220,7 +220,9 @@ def virtual_legs(rows: Iterable[Mapping[str, Any]]) -> tuple[list[dict[str, Any]
         closed = _utc(r.get("exit_utc"))
         legs.append(_leg(key=("v", *signal_key(r)), source="virtual", preset=r.get("preset") or None,
                          side=r.get("side"), volume=_num(r.get("volume")) or 0.0, open_utc=opened, close_utc=closed,
-                         closed=closed is not None, net=(_num(r.get("virtual_pnl")) or 0.0) if closed else 0.0,
+                         closed=closed is not None,
+                         # closed: the exit's net (P12 partial closes included); open: what partial closes locked
+                         net=(_num(r.get("virtual_pnl")) or 0.0) if closed else (_num(r.get("partial_pnl")) or 0.0),
                          risk=_row_risk(r)))
     return legs, unfilled
 
