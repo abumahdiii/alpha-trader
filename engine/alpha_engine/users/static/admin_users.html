@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alpha Trader — کاربران و پلن‌ها</title>
+<style>
+  :root { --bg: #f3f5f8; --panel: #fff; --text: #1b2230; --muted: #6b7486; --line: #e3e7ee; --accent: #2f6fed; --sell: #cf3a3a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 Tahoma, "Segoe UI", Vazirmatn, sans-serif; }
+  header { display: flex; gap: 12px; align-items: center; padding: 12px 18px; background: #151b26; color: #c9d1de; }
+  header b { color: #fff; } header .sp { flex: 1; } header a { color: #c9d1de; }
+  main { padding: 16px; max-width: 1200px; margin: 0 auto; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  button, input, select { font: inherit; }
+  button { cursor: pointer; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 4px 10px; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  input, select { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+  input[type=number] { width: 80px; direction: ltr; }
+  table { width: 100%; border-collapse: collapse; } th, td { padding: 6px; border-bottom: 1px solid var(--line); text-align: right; }
+  th { color: var(--muted); font-weight: normal; font-size: 12.5px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .muted { color: var(--muted); } .off { color: var(--sell); }
+  .toast { position: fixed; bottom: 16px; left: 16px; background: #151b26; color: #fff; padding: 8px 14px; border-radius: 8px; display: none; white-space: pre-line; }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<header><b>Alpha Trader</b><span data-t="title"></span><span class="sp"></span><a href="/" data-t="back"></a>
+  <button id="logout" data-t="logout"></button></header>
+<main>
+  <div class="card"><b data-t="new_user"></b><div id="firstHint" class="muted"></div>
+    <div class="row"><input id="nName" maxlength="32" autocomplete="off"><input id="nPass" type="password" autocomplete="new-password">
+      <select id="nRole"><option value="user">user</option><option value="admin">admin</option></select>
+      <select id="nPlan"></select><select id="nDur"></select><button class="primary" id="nBtn" data-t="create"></button></div></div>
+  <div class="card"><b data-t="caps"></b><div class="row" id="caps"></div></div>
+  <div class="card"><b data-t="users"></b><div id="list"></div></div>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+// one catalog for the page's texts (P5 adds "en")
+const I18N = { fa: { title: "کاربران و پلن‌ها", back: "صفحه سیگنال", logout: "خروج", new_user: "کاربر تازه (نام، رمز، نقش، پلن، مدت)",
+  create: "ساخت", caps: "سقف سیگنال روزانه هر پلن (خالی = نامحدود)", users: "کاربران", save: "ذخیره", saved: "ذخیره شد.",
+  name: "نام", role: "نقش", plan: "پلن (اکنون)", until: "انقضا", state: "وضعیت", tg: "تلگرام", act: "کار",
+  active: "فعال", disabled: "غیرفعال", locked: "قفل تا", disable: "غیرفعال", enable: "فعال", unlock: "باز کردن قفل",
+  reset: "رمز تازه", give: "دادن پلن", unlink: "قطع تلگرام", permanent: "دائمی", ask_pw: "رمز تازه (دست‌کم ۸ نویسه):",
+  first: "هنوز ادمینی نیست: اول یک حساب با نقش admin بسازید (یا فرمان create-admin). بعد از آن ورود لازم می‌شود.",
+  dur: { "1m": "یک ماه", "3m": "سه ماه", "1y": "یک سال", permanent: "دائمی" }, plans: { free: "رایگان", pro: "پرو", ultra: "اولترا" } } };
+const L = I18N.fa;
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+for (const el of document.querySelectorAll("[data-t]")) el.textContent = L[el.dataset.t];
+$("nName").placeholder = L.name; $("nPass").placeholder = L.ask_pw;
+function toast(t) { const e = $("toast"); e.textContent = t; e.className = "toast show"; clearTimeout(toast.t); toast.t = setTimeout(() => e.className = "toast", 5000); }
+function csrf() { const m = document.cookie.match(/(?:^|; )at_csrf=([^;]+)/); return m ? decodeURIComponent(m[1]) : ""; }
+async function api(path, data) {
+  const opts = data === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() }, body: JSON.stringify(data) };
+  const r = await fetch(path, opts); const body = await r.json().catch(() => null);
+  if (r.status === 401) { location.href = "/login?next=/admin/users"; throw new Error(""); }
+  if (!r.ok) throw new Error((body && body.detail && body.detail.messages_fa || ["HTTP " + r.status]).join("\n"));
+  return body;
+}
+const planOpts = (sel) => ["free", "pro", "ultra"].map(p => `<option value="${p}" ${p === sel ? "selected" : ""}>${L.plans[p]}</option>`).join("");
+const durOpts = () => ["permanent", "1m", "3m", "1y"].map(d => `<option value="${d}">${L.dur[d]}</option>`).join("");
+$("nPlan").innerHTML = planOpts("free"); $("nDur").innerHTML = durOpts();
+function render(v) {
+  $("firstHint").textContent = v.has_admin ? "" : L.first;
+  $("caps").innerHTML = ["free", "pro", "ultra"].map(p => `<label>${L.plans[p]} <input type="number" min="0" max="1000" data-cap="${p}" value="${v.caps[p] ?? ""}"></label>`).join("") +
+    `<button id="capBtn">${L.save}</button>`;
+  $("capBtn").onclick = async () => { const caps = {}; for (const el of document.querySelectorAll("[data-cap]")) caps[el.dataset.cap] = el.value === "" ? null : Number(el.value);
+    try { await api("/api/admin/plans", { caps }); toast(L.saved); } catch (e) { toast(e.message); } };
+  $("list").innerHTML = `<table><tr><th>${L.name}</th><th>${L.role}</th><th>${L.plan}</th><th>${L.until}</th><th>${L.state}</th><th>${L.tg}</th><th>${L.act}</th></tr>` +
+    v.users.map(u => `<tr><td>${esc(u.username)}</td><td>${esc(u.role)}</td><td>${L.plans[u.plan_now]} <span class="muted">(${L.plans[u.plan]})</span></td>
+      <td>${esc(u.plan_expires_utc ? u.plan_expires_utc.slice(0, 10) : L.permanent)}</td>
+      <td class="${u.disabled ? "off" : ""}">${u.disabled ? L.disabled : L.active}${u.locked_until_utc ? ` — ${L.locked} ${esc(u.locked_until_utc.slice(11, 16))} UTC` : ""}</td>
+      <td>${u.telegram_linked ? esc(u.telegram_chat_masked) : "-"}</td>
+      <td><button data-id="${u.id}" data-do="toggle" data-v="${u.disabled ? 0 : 1}">${u.disabled ? L.enable : L.disable}</button>
+        <button data-id="${u.id}" data-do="reset">${L.reset}</button>
+        ${u.locked_until_utc ? `<button data-id="${u.id}" data-do="unlock">${L.unlock}</button>` : ""}
+        <select data-plan="${u.id}">${planOpts(u.plan)}</select><select data-dur="${u.id}">${durOpts()}</select><button data-id="${u.id}" data-do="plan">${L.give}</button>
+        ${u.telegram_linked ? `<button data-id="${u.id}" data-do="unlink">${L.unlink}</button>` : ""}</td></tr>`).join("") + "</table>";
+}
+async function load() { try { render(await api("/api/admin/users")); } catch (e) { toast(e.message); } }
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-do]"); if (!b) return; const id = b.dataset.id;
+  try {
+    if (b.dataset.do === "toggle") render(await api(`/api/admin/users/${id}`, { disabled: b.dataset.v === "1" }));
+    if (b.dataset.do === "unlock") render(await api(`/api/admin/users/${id}`, { unlock: true }));
+    if (b.dataset.do === "plan") render(await api(`/api/admin/users/${id}`, { plan: document.querySelector(`[data-plan="${id}"]`).value,
+      duration: document.querySelector(`[data-dur="${id}"]`).value }));
+    if (b.dataset.do === "unlink") render(await api(`/api/admin/users/${id}/telegram/unlink`, {}));
+    if (b.dataset.do === "reset") { const pw = prompt(L.ask_pw); if (pw) { await api(`/api/admin/users/${id}/password`, { password: pw }); toast(L.saved); } }
+  } catch (e) { toast(e.message); }
+});
+$("nBtn").onclick = async () => {
+  try { render(await api("/api/admin/users", { username: $("nName").value, password: $("nPass").value, role: $("nRole").value,
+    plan: $("nPlan").value, duration: $("nDur").value })); $("nName").value = ""; $("nPass").value = ""; toast(L.saved); }
+  catch (e) { toast(e.message); }
+};
+$("logout").onclick = () => api("/api/auth/logout", {}).finally(() => location.href = "/login");
+load();
+</script>
+</body>
+</html>

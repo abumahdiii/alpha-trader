@@ -148,6 +148,15 @@ class Settings(BaseModel):
     telegram_bot_token: SecretStr | None = Field(default=None, repr=False)
     telegram_chat_id: str | None = Field(default=None, repr=False)
     telegram_proxy: SecretStr | None = Field(default=None, repr=False)
+    # Signals UI as a server (P7): bind address (SIGNALS_UI_HOST, default 127.0.0.1), HTTPS certificate + key
+    # (SIGNALS_UI_SSL_CERTFILE / SIGNALS_UI_SSL_KEYFILE), the accounts database (ALPHA_USERS_DB, default
+    # <data>/users/users.sqlite) and the HMAC key of the login cookie (ALPHA_SESSION_SECRET, a secret; default: a
+    # random key created once in <data>/users/session.key).
+    signals_ui_host: str = "127.0.0.1"
+    ssl_certfile: Path | None = None
+    ssl_keyfile: Path | None = None
+    users_db: Path | None = None
+    session_secret: SecretStr | None = Field(default=None, repr=False)
     env_file: Path | None = None
     env_file_loaded: bool = False
 
@@ -184,6 +193,10 @@ class Settings(BaseModel):
         return tuple(names)
 
     @property
+    def users_db_path(self) -> Path:
+        return self.users_db if self.users_db is not None else Path(self.data_dir) / "users" / "users.sqlite"
+
+    @property
     def mt5_login_masked(self) -> str | None:
         return mask_login(self.mt5_login)
 
@@ -203,6 +216,11 @@ class Settings(BaseModel):
             "alpha_data_check_confirmed": self.alpha_data_check_confirmed,
             "telegram_configured": self.telegram_bot_token is not None and self.telegram_chat_id is not None,
             "telegram_proxy_set": self.telegram_proxy is not None,
+            "signals_ui_host": self.signals_ui_host,
+            "ssl_certfile": str(self.ssl_certfile) if self.ssl_certfile is not None else None,
+            "ssl_keyfile_set": self.ssl_keyfile is not None,
+            "users_db": str(self.users_db_path),
+            "session_secret_set": self.session_secret is not None,
             "env_file": str(self.env_file) if self.env_file is not None else None,
             "env_file_loaded": self.env_file_loaded,
         }
@@ -252,6 +270,9 @@ def load_settings(
     symbols = _clean(merged.get("ENGINE_SYMBOLS"))
     tg_token = _clean(merged.get("TELEGRAM_BOT_TOKEN"))
     tg_proxy = _clean(merged.get("TELEGRAM_PROXY"))
+    session_secret = _clean(merged.get("ALPHA_SESSION_SECRET"))
+    certfile, keyfile = _clean(merged.get("SIGNALS_UI_SSL_CERTFILE")), _clean(merged.get("SIGNALS_UI_SSL_KEYFILE"))
+    users_db = _clean(merged.get("ALPHA_USERS_DB"))
 
     kwargs: dict[str, Any] = {
         "mt5_terminal_path": _clean(merged.get("MT5_TERMINAL_PATH")),
@@ -265,6 +286,11 @@ def load_settings(
         "telegram_bot_token": SecretStr(tg_token) if tg_token else None,
         "telegram_chat_id": _clean(merged.get("TELEGRAM_CHAT_ID")),
         "telegram_proxy": SecretStr(tg_proxy) if tg_proxy else None,
+        "signals_ui_host": _clean(merged.get("SIGNALS_UI_HOST")) or "127.0.0.1",
+        "ssl_certfile": Path(certfile) if certfile else None,
+        "ssl_keyfile": Path(keyfile) if keyfile else None,
+        "users_db": Path(users_db) if users_db else None,
+        "session_secret": SecretStr(session_secret) if session_secret else None,
         "env_file": path,
         "env_file_loaded": loaded,
     }
