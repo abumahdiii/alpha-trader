@@ -86,6 +86,7 @@ from .orders import (
     EXIT_WINDOW_END,
     EXIT_INVALIDATED,
     EXIT_MANUAL,
+    EXIT_PARTIAL,
     EXIT_SL,
     EXIT_TRAIL,
     EXIT_TP,
@@ -95,6 +96,7 @@ from .orders import (
     Expired,
     Filled,
     Modified,
+    PartialClosed,
     PlaceOrder,
     side_sign,
 )
@@ -120,7 +122,8 @@ CANCEL_REASONS_FA = {
 }
 EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)",
                    EXIT_WINDOW_END: "پایان بازه",
-                   EXIT_INVALIDATED: "سناریو باطل شد", EXIT_TRAIL: "حد ضرر جابه‌جاشده"}
+                   EXIT_INVALIDATED: "سناریو باطل شد", EXIT_TRAIL: "حد ضرر جابه‌جاشده",
+                   EXIT_PARTIAL: "بستن بخشی"}
 # Params the user may change for a live session (settings page); everything else is the preset.
 LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
                     # fixed-step ladder of Live3-S2 (user 2026-12-11)
@@ -133,7 +136,12 @@ LIVE_OVERRIDABLE = ("initial_balance", "max_open_risk_pct", "risk_pct",
                     # worst-case daily check with the open risk (user 2026-12-15)
                     "daily_stop_open_risk",
                     # account rule "no hedging" (user 2026-12-18)
-                    "no_hedge")
+                    "no_hedge",
+                    # P12 automatic management and the ladder split (2026-12-23; all off in every preset)
+                    "ladder_split", "ladder_w1", "ladder_w2", "ladder_w3",
+                    "be_trigger", "be_at_r", "be_lock", "be_lock_unit", "be_scope",
+                    "partial_close", "partial_at", "partial_share",
+                    "trail_kind", "trail_start", "trail_distance", "trail_atr_period", "trail_min_move")
 
 
 class LiveRefused(ValueError):
@@ -266,7 +274,7 @@ class ToastNotifier:
 
     console: ConsoleNotifier = field(default_factory=ConsoleNotifier)
     runner: Callable[[list[str]], int] = _run_hidden
-    kinds: frozenset[str] = frozenset({"order", "cancel", "exit", "stop", "start", "modify"})
+    kinds: frozenset[str] = frozenset({"order", "cancel", "exit", "stop", "start", "modify", "partial"})
     background: bool = True
     failures: int = 0
 
@@ -964,6 +972,24 @@ class LiveSystemRunner:
                              f"{event.ref} (virtual)")
             self._emit_alert(alert, journal_row={**base_row, "event": "exit", "price": event.price,
                                                  "net_pnl": round(event.net_pnl, 2), "reason": event.reason},
+                             notify=phase != "warmup")
+            return alert if phase != "warmup" else None
+        if isinstance(event, PartialClosed):
+            # P12 automatic partial close: the profit locked by this part counts in the day like an exit
+            self._closed_net += event.net_pnl
+            side = event.side.capitalize()
+            title = f"{self._prefix}بستن بخشی {side} {self.symbol} — {event.volume:g} لات"
+            body = (f"{event.volume:g} لات در {_fmt_price(event.price, self.digits)} ({event.time:%H:%M} UTC) بسته شد، "
+                    f"سود قطعی {event.net_pnl:+.2f} دلار؛ {event.remaining:g} لات با همان حد ضرر و سود باز است.\n"
+                    f"{event.tag} بلوک {event.ref} | سفارش {event.order_id} | جمع امروز: {self._closed_net:+.2f} دلار")
+            alert = Alert("partial", title, body, phase,
+                          toast=(f"{self._prefix}بستن بخشی {side} {self.symbol}", f"{event.net_pnl:+.2f}$ قطعی شد"),
+                          en=f"PART  {event.side.upper()} {self.symbol} {event.volume:g} lot @ "
+                             f"{_fmt_price(event.price, self.digits)} ({event.time:%H:%M} UTC) net {event.net_pnl:+.2f} "
+                             f"left {event.remaining:g} {event.tag} block {event.ref} (virtual)")
+            self._emit_alert(alert, journal_row={**base_row, "event": "partial", "price": event.price,
+                                                 "volume": event.volume, "net_pnl": round(event.net_pnl, 2),
+                                                 "reason": f"{event.reason} {event.volume:g}/{event.remaining:g}"},
                              notify=phase != "warmup")
             return alert if phase != "warmup" else None
         if isinstance(event, Modified):

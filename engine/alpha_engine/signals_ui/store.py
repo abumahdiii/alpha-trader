@@ -479,10 +479,15 @@ def _outcome(events: list[dict[str, str]]) -> dict[str, Any]:
         elif kind == "modify":
             out.update(cur_sl=_num(ev.get("sl")), cur_tp=_num(ev.get("tp")), moves=out["moves"] + 1,
                        last_move_utc=ev.get("time_utc"), last_move_r=ev.get("reason") or None)
+        elif kind == "partial":  # P12: profit locked by an automatic partial close, part of the order's result
+            out["partial_pnl"] = round((out.get("partial_pnl") or 0.0) + (_num(ev.get("net_pnl")) or 0.0), 2)
         elif kind == "exit":
             reason = ev.get("reason") or ""
+            net = _num(ev.get("net_pnl"))
+            if net is not None and out.get("partial_pnl"):
+                net = round(net + out["partial_pnl"], 2)
             out.update(exit_utc=ev.get("time_utc"), exit_price=_num(ev.get("price")), exit_reason=reason,
-                       virtual_pnl=_num(ev.get("net_pnl")),
+                       virtual_pnl=net,
                        virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod", "WINDOW_END": "window_end",
                                        "TRAIL": "trail",
                                        "INVALIDATED": "invalidated"}.get(reason, "closed"))

@@ -90,6 +90,13 @@ class FakeTradeMt5:
         self._deal(ticket, 1, pos.volume, (price - pos.price_open) * sign * 100 * pos.volume, 0,
                    side=1 - pos.type, price=price, comment="[sl]", reason=reason)
 
+    def partial_close(self, ticket: int, volume: float, price: float) -> None:
+        pos = self.positions[ticket]
+        sign = 1 if pos.type == 0 else -1
+        pos.volume = round(pos.volume - volume, 8)
+        self._deal(ticket, 1, volume, (price - pos.price_open) * sign * 100 * volume, pos.magic, side=1 - pos.type,
+                   price=price, comment=pos.comment, reason=3)
+
     def fill_limit(self, ticket: int) -> None:
         o = self.orders.pop(ticket)  # hedging: the position keeps the ticket of its order
         self.add_position(side=o.type % 2, volume=o.volume_current, price=o.price_open, sl=o.sl, tp=o.tp, magic=o.magic,
@@ -118,7 +125,11 @@ class FakeTradeMt5:
             self.orders[ok.order] = NS(ticket=ok.order, type=r["type"], volume_current=r["volume"], price_open=r["price"],
                                        sl=r["sl"], tp=r["tp"], magic=r["magic"], comment=r["comment"], symbol=r["symbol"])
         elif r.get("position"):
-            self.server_close(r["position"], r["price"], 3)
+            pos = self.positions[r["position"]]
+            if float(r["volume"]) < float(pos.volume) - 1e-9:  # hedging: part of the position, same ticket
+                self.partial_close(r["position"], float(r["volume"]), r["price"])
+            else:
+                self.server_close(r["position"], r["price"], 3)
         else:
             ok.order = self.add_position(side=r["type"], volume=r["volume"], price=r["price"], sl=r["sl"], tp=r["tp"],
                                          magic=r["magic"], comment=r["comment"]).ticket

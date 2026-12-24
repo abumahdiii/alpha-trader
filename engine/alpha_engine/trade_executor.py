@@ -387,17 +387,48 @@ class Executor:
                           retry=True)
         return {"state": "moved", "sl": sl, "tp": tp or None, "prev_sl": old_sl, "prev_tp": old_tp or None}
 
-    def _close(self, pos: Any) -> float:
+    def partial(self, m: dict[str, Any]) -> dict[str, Any]:
+        """Close part of one position so that ``keep`` lots stay open (P12 automatic partial close).
+
+        Idempotent: the parent sends the volume to KEEP, so a request repeated after a lost answer finds the position
+        already at that volume and closes nothing. The risk gate holds: only a position with a stop-loss is touched,
+        and both the closed part and the rest must respect the symbol's minimum volume and volume step."""
+        token, ticket = str(m["token"]), m.get("ticket")
+        self._account()
+        rows = self._find("positions", token, ticket)
+        if not rows:
+            return {"state": "gone"}
+        pos = rows[0]
+        if float(pos.sl) <= 0:
+            raise Refused("no_sl", "پوزیشن حد ضرر ندارد؛ بستن بخشی انجام نشد.")
+        info, _, _ = self._quote(str(pos.symbol))
+        step = float(info.volume_step) or 0.01
+        current = float(pos.volume)
+        keep = round(round(float(m["keep"]) / step) * step, 8)
+        close = round(current - keep, 8)
+        if close < step / 2:
+            return {"state": "unchanged", "volume": current}
+        if keep < float(info.volume_min) - EPS or close < float(info.volume_min) - EPS:
+            raise Refused("volume", f"بستن بخشی {close:g} از {current:g} لات کمتر از حداقل حجم نماد باقی می‌گذارد.")
+        price = self._close(pos, volume=close, keep=keep)
+        return {"state": "partial", "closed_volume": close, "volume": keep, "price": price}
+
+    def _close(self, pos: Any, *, volume: float | None = None, keep: float | None = None) -> float:
         """Close one of our positions at market; raises (retry) when it is still open afterwards."""
         mt5, buy, code = self.mt5, int(pos.type) == 0, None
         for attempt in range(3):
             if attempt:
                 self._sleep(0.5)
-                if not [p for p in self._rows("positions") if int(p.ticket) == int(pos.ticket)]:
+                still = [p for p in self._rows("positions") if int(p.ticket) == int(pos.ticket)]
+                if not still:
                     return float(pos.price_current)  # closed meanwhile (its SL/TP, or the lost answer)
+                if keep is not None and float(still[0].volume) <= keep + EPS:
+                    return float(still[0].price_current)  # the part was closed: the lost answer
+
             info, bid, ask = self._quote(str(pos.symbol))
             for filling in self._fillings(info):
-                result = self._send({"action": mt5.TRADE_ACTION_DEAL, "symbol": str(pos.symbol), "volume": float(pos.volume),
+                result = self._send({"action": mt5.TRADE_ACTION_DEAL, "symbol": str(pos.symbol),
+                                     "volume": float(pos.volume) if volume is None else float(volume),
                                      "type": mt5.ORDER_TYPE_SELL if buy else mt5.ORDER_TYPE_BUY,
                                      "position": int(pos.ticket), "price": bid if buy else ask,
                                      "deviation": DEVIATION_POINTS * 10, "magic": MAGIC, "comment": str(pos.comment),
@@ -506,7 +537,7 @@ class Executor:
 
     def handle(self, m: dict[str, Any]) -> dict[str, Any]:
         op = m.get("op")
-        if op not in ("hello", "open", "modify", "flat", "flatten", "status", "trades"):
+        if op not in ("hello", "open", "modify", "partial", "flat", "flatten", "status", "trades"):
             return {"id": m.get("id"), "ok": False, "error": "op", "error_fa": "درخواست نامعتبر.", "retry": False}
         try:
             return {"id": m.get("id"), "ok": True, **getattr(self, op)(m)}
