@@ -67,6 +67,10 @@ the entry bar). SL moves go through the :class:`~alpha_engine.systems.orders.Mod
 :class:`~alpha_engine.systems.orders.ClosePartial` action closes part of a position at the open of the next fill bar.
 The open volume of a position (``PositionView.volume``) is its CURRENT volume.
 
+News pause (P9, ``entry_filter`` keyword, off by default): an order placed by ``on_bar_close`` whose decision close
+lies in a pause window of the filter (:mod:`alpha_engine.systems.news_pause`) is refused (``Cancelled``, reason
+``news_pause``); orders placed from ``on_event`` (follow-ups of an existing signal) are not affected.
+
 Live minute updates (:meth:`SystemSession.advance`): the fill bars of the decision bar that is still forming may
 be processed as soon as they close (exits, fills, expiries) -- they come before that decision bar's decision in
 the batch order too, so the trades are the same as one batch ``sync``.
@@ -98,6 +102,7 @@ from ..logging_setup import get_logger, is_dev_mode
 from .account import (CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_NO_HEDGE, CANCEL_RISK_BUDGET, AccountConfig,
                       DailyAccountGuard)
 from .base import BarContext, LoadedInput, RunSpec, TradingSystem
+from .news_pause import CANCEL_NEWS_PAUSE, EntryFilter
 from .orders import (
     CANCEL_END_OF_DATA,
     EXIT_END_OF_DATA,
@@ -205,7 +210,8 @@ class SystemSession:
     """Incremental execution of one trading system (see module docstring)."""
 
     def __init__(self, system: TradingSystem, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput],
-                 run: RunSpec, *, day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0) -> None:
+                 run: RunSpec, *, day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
+                 entry_filter: EntryFilter | None = None) -> None:
         self.system = system
         self.params = dict(params)
         self.run = run
@@ -248,6 +254,8 @@ class SystemSession:
         self.risk_refused = 0
         self.day_risk_refused = 0
         self.hedge_refused = 0  # orders refused / cancelled by the "no hedging" account rule
+        self.entry_filter = entry_filter  # news pause (P9); None = off
+        self.pause_refused = 0  # new signals refused by the news pause
         self.max_concurrent = 0
         self.decision_bars = 0
         self.fill_bars = 0
@@ -401,15 +409,27 @@ class SystemSession:
         if self._dev:
             logger.debug("decision %s close=%.5f pending=%d open=%d -> %d action(s)", now, bar["close"],
                          len(ctx.pending), len(ctx.positions), len(actions))
-        self._apply(actions, d_close, live_from_ns=d_close, day_ns=d_open)
+        self._apply(actions, d_close, live_from_ns=d_close, day_ns=d_open, decision=True)
 
-    def _apply(self, actions: list[Action], at_ns: int, live_from_ns: int, day_ns: int | None = None) -> None:
+    def _apply(self, actions: list[Action], at_ns: int, live_from_ns: int, day_ns: int | None = None,
+               decision: bool = False) -> None:
+        # news pause: only the orders of a decision (new signals) are checked; one lookup per decision
+        pause = (self.entry_filter.blocked(_ts(at_ns)) if decision and self.entry_filter is not None
+                 and any(isinstance(a, PlaceOrder) for a in actions) else None)
         for action in actions:
             if isinstance(action, PlaceOrder):
                 if action.order_id in self._used_ids:
                     raise ValueError(f"duplicate order_id {action.order_id!r}")
                 self._used_ids.add(action.order_id)
                 self.orders_placed += 1
+                if pause is not None:
+                    self.pause_refused += 1
+                    if self._dev:
+                        logger.debug("order %s refused at %s: news pause %s .. %s (%s)", action.order_id,
+                                     _ts(at_ns), pause.start, pause.end, pause.label_fa())
+                    self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_NEWS_PAUSE,
+                                         tag=action.tag, ref=action.ref), at_ns)
+                    continue
                 if self.guard.blocked(_day(at_ns if day_ns is None else day_ns)):
                     self.guard_refused += 1
                     if self._dev:

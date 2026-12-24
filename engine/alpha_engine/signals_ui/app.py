@@ -35,6 +35,9 @@ orders. A live start on a closed console answers ``console_closed`` until the us
 * ``GET /api/export.csv?from=&to=`` -- one CSV joining suggestions, outcome and tracking;
 * ``GET /api/report`` / ``GET /api/report.csv`` -- the account report (P2): date + hour-of-day filters in the page's
   zone, virtual vs real side by side (:mod:`.report_api`; the real column reads the console's deal history read-only);
+* ``GET /api/calendar`` (+ ``/api/user/calendar`` for users), ``GET``/``POST /api/calendar/settings``, ``POST
+  /api/calendar/refresh`` -- the economic calendar (P9, :mod:`.calendar_api`): events in the page's zone, warnings
+  before high-impact events, the optional news pause of new signals;
 * ``GET /api/days`` / ``GET /api/day?date=`` -- the merged journal (user 2026-12-18): live journal days, and one day's
   sessions (start/end, preset, how each ended, counts, P&L) + suggestions + raw events (no replays / backtests);
 * backtests of past days (user 2026-12-18; offline, silent, independent of the live session):
@@ -70,6 +73,7 @@ from pydantic import BaseModel, Field
 
 from .. import consoles
 from ..config import Settings, get_settings
+from ..econ_calendar import EconomicCalendar
 from ..logging_setup import get_logger, is_dev_mode
 from ..telegram_bot import BotActions, TelegramBot, create_bot
 from ..trade_permission import MAY_TRADE, PermissionRefused, TradePermission
@@ -78,7 +82,7 @@ from ..users.auth import install_access
 from ..users.notify import UserFanout
 from ..users.web import install_routes, link_telegram
 from . import backtests as bt
-from . import report_api, store
+from . import calendar_api, report_api, store
 from . import discipline
 from .backtest_jobs import BacktestManager
 from .discipline_rules import DisciplineSettings
@@ -150,6 +154,7 @@ class SettingsRequest(DisciplineSettings):  # + the account-discipline limits (P
     telegram_session_enabled: bool | None = None
     telegram_summary_enabled: bool | None = None
     telegram_trade_enabled: bool | None = None
+    telegram_calendar_enabled: bool | None = None  # calendar warnings (P9)
     console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = the default
     trade_save_default: bool | None = None  # the "save for later sessions" tick (one initial permission)
 
@@ -344,6 +349,11 @@ def discover_default() -> list[consoles.Console]:
     return consoles.discover()
 
 
+def default_calendar(settings: Settings) -> EconomicCalendar:
+    """The economic calendar of ``data/calendar/`` with the real network (the tests replace this function)."""
+    return EconomicCalendar(settings.data_dir)
+
+
 def create_app(settings: Settings | None = None, manager: SessionManager | None = None,
                backtests: BacktestManager | None = None, *,
                discover_consoles: Callable[[], list[consoles.Console]] | None = None,
@@ -351,23 +361,27 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                launcher: consoles.ConsoleLauncher | None = None,
                telegram_factory: Callable[[BotActions], TelegramBot | None] | None = None,
                deals_source: report_api.DealsSource | None = None,
-               auth: AuthService | None = None) -> FastAPI:
+               auth: AuthService | None = None, calendar: EconomicCalendar | None = None) -> FastAPI:
     """``telegram_factory`` (tests): builds the bot from its actions; default = from ``.env`` (None when unset).
     ``deals_source`` (tests): the console's read-only deal history for the report; default = a child process.
-    ``auth``: the accounts (default: :func:`alpha_engine.users.build_auth` of ``settings``)."""
+    ``auth``: the accounts (default: :func:`alpha_engine.users.build_auth` of ``settings``).
+    ``calendar`` (tests): the economic calendar (default: :func:`default_calendar`; its thread runs in the lifespan)."""
     discover_consoles = discover_consoles or discover_default  # looked up now: the tests hide this PC's consoles
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
     btm = backtests or BacktestManager(settings, mgr.system)
     launch = launcher or consoles.ConsoleLauncher(discover=discover_consoles, probe=probe_console)
     bot: TelegramBot | None = None
+    cal = calendar or default_calendar(settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if bot is not None:
             mgr.log.subscribe(bot.on_event)
             bot.start()
+        cal.start()
         yield
+        cal.stop()
         btm.cancel()
         mgr.stop(timeout=10.0)
         if bot is not None:
@@ -392,6 +406,10 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     app.include_router(report_api.report_router(
         settings, data_dir, system.name,
         deals_source or report_api.default_deals_source(settings, data_dir, system.name, discover_consoles)))
+    app.include_router(calendar_api.calendar_router(cal, data_dir, system.name))
+    app.state.calendar = cal
+    calendar_api.wire_calendar(cal, log=mgr.log, notifier=mgr.new_notifier, sessions=mgr, backtests=btm,
+                               data_dir=data_dir, system=system.name)
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:

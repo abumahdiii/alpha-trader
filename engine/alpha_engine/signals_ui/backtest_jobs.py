@@ -10,6 +10,10 @@ Every run uses the settings page's account settings, stop rules and account rule
 (:func:`~alpha_engine.signals_ui.store.session_overrides`, stored as a snapshot in ``meta.json``). The shared daily
 account loss limit applies to the run alone (no carry from other runs). No alert of any kind is sent: the runner
 gets a :class:`QuietNotifier` (no toast, no beep, nothing in the live event log).
+
+News pause (P9): when the calendar's pause is on, ``entry_filter_for(day)`` (set by the signals app) gives the
+filter of that day built from the cached / imported calendar; ``meta.json`` stores it as ``news_pause`` (windows,
+sha256, whether the calendar covered the day) and the summary counts the refused signals (``pause_refused``).
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import datetime as dt
 import hashlib
 import json
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +70,8 @@ class BacktestManager:
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
         self._job: dict[str, Any] | None = None
+        # news pause (P9): day -> entry filter of that day (None = pause off); set by the signals app
+        self.entry_filter_for: Callable[[dt.date], Any] | None = None
 
     @property
     def data_dir(self) -> Path:
@@ -209,6 +215,11 @@ class BacktestManager:
         folder.mkdir(parents=True, exist_ok=False)
         overrides = store.session_overrides(self.system, preset, saved)
         day_loss_pct = float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else 0.0
+        pause = self.entry_filter_for(day) if self.entry_filter_for is not None else None
+        pause_info = pause.describe() if pause is not None else None
+        key_parts: dict[str, Any] = {**overrides, "day_loss_pct": day_loss_pct}
+        if pause_info is not None:  # only then: the settings keys of runs without the pause stay as before
+            key_parts["news_pause"] = [pause_info["before_min"], pause_info["after_min"], pause_info["currencies"]]
         meta: dict[str, Any] = {
             "run_id": run_id, "job_id": job_id, "status": "running", "created_utc": bt._iso(now),
             "system": self.system.name, "system_version": self.system.version, "preset": preset,
@@ -216,7 +227,7 @@ class BacktestManager:
             "tz": tz, "start_local": start_local, "end_local": end_local, "signal_only": True,
             "settings_snapshot": {k: saved.get(k) for k in store.UI_SETTINGS_DEFAULTS if k not in ("preset", "blocks_file",
                                                                                                "console")},
-            "overrides": overrides, "settings_key": _settings_key({**overrides, "day_loss_pct": day_loss_pct}),
+            "overrides": overrides, "settings_key": _settings_key(key_parts), "news_pause": pause_info,
             "day_loss_pct": day_loss_pct or None, "blocks_pref": blocks_pref,
             # whose prices were replayed (section 1.3: caches per server); the legacy cache is the SGB server's
             "data_server": cache.server or LEGACY_SERVER, "data_symbol": data_symbol,
@@ -245,7 +256,7 @@ class BacktestManager:
                                       symbol_spec=spec_entry[0] if spec_entry else None, replay=True,
                                       start_mode="now", overrides=overrides, end_at=end_utc,
                                       day_limit_usd=balance * day_loss_pct / 100.0 if day_loss_pct else 0.0,
-                                      day_start_balance=balance if day_loss_pct else None)
+                                      day_start_balance=balance if day_loss_pct else None, entry_filter=pause)
             meta.update(blocks_file=name, blocks_sha256=inputs["blocks"].sha256, params=runner.params,
                         params_hash=runner.params_hash, costs=runner.costs.to_dict(), start_utc=bt._iso(start_utc),
                         end_utc=bt._iso(end_utc), start_local_resolved=bt.fmt_local(start_utc, tz),
@@ -258,6 +269,8 @@ class BacktestManager:
             summary = bt.summarize(trades, balance, signals=len(runner.session.placed_log),
                                    stop_reasons=runner.daily_stop_reasons_fa, start_utc=runner.run.start)
             summary.update(hedge_refused=runner.session.hedge_refused, risk_refused=runner.session.risk_refused)
+            if pause is not None:
+                summary["pause_refused"] = runner.session.pause_refused
             bt.write_json(folder / "summary.json", summary)
             meta["status"] = "cancelled" if cancelled else "done"
         except (bt.BacktestError, store.StoreError, SystemRunError, LiveRefused) as exc:

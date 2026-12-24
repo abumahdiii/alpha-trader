@@ -1,0 +1,9 @@
+[{"title":"Bank Holiday","country":"JPY","date":"2026-11-30T00:00:00-05:00","impact":"Holiday","forecast":"","previous":""},
+{"title":"Final Manufacturing PMI","country":"USD","date":"2026-12-01T09:45:00-05:00","impact":"Medium","forecast":"49.0","previous":"48.9"},
+{"title":"ISM Manufacturing PMI","country":"USD","date":"2026-12-01T10:00:00-05:00","impact":"High","forecast":"48.5","previous":"48.7"},
+{"title":"ECB President Lagarde Speaks","country":"EUR","date":"2026-12-02T09:00:00-05:00","impact":"High","forecast":"","previous":""},
+{"title":"Crude Oil Inventories","country":"USD","date":"2026-12-02T10:30:00-05:00","impact":"Low","forecast":"-1.2M","previous":"0.8M"},
+{"title":"Non-Farm Employment Change","country":"USD","date":"2026-12-04T08:30:00-05:00","impact":"High","forecast":"180K","previous":"150K"},
+{"title":"Unemployment Rate","country":"USD","date":"2026-12-04T08:30:00-05:00","impact":"High","forecast":"4.1%","previous":"4.1%"},
+{"title":"Broken row","country":"USD","date":"not a date","impact":"High","forecast":"","previous":""},
+{"title":"Unknown impact","country":"USD","date":"2026-12-04T10:00:00-05:00","impact":"Purple","forecast":"","previous":""}]

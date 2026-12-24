@@ -299,6 +299,9 @@ class SessionManager:
         self._bridge_factory = bridge_factory
         self._bridge: TradeBridge | None = None  # real orders of the current (or last) permitted session
         self._handler: _ErrorHandler | None = None
+        # news pause (P9): called at every start, returns the entry filter of the new session (None = pause off);
+        # set by the signals app from the calendar settings
+        self.entry_filter_factory: Callable[[], Any] | None = None
         self._discipline: discipline.Monitor | None = None  # account discipline of the live session (P10)
 
     @property
@@ -307,6 +310,10 @@ class SessionManager:
 
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    def new_notifier(self) -> Notifier | None:
+        """A fresh console / beep / toast notifier like a session's (the calendar warnings use one too)."""
+        return self._notifier_factory()
 
     # ------------------------------------------------------------------------------------ start
     def start(self, *, preset: str, blocks_file: str, mode: str = "live", replay_date: str | None = None,
@@ -364,12 +371,13 @@ class SessionManager:
             notifier = UiNotifier(self.log, self._notifier_factory(),
                                   prefs=lambda: store.read_ui_settings(self.data_dir, self.system.name))
             now = pd.Timestamp.now(tz="UTC")
+            entry_filter = self.entry_filter_factory() if self.entry_filter_factory is not None else None
             built: dict[str, Any] = {}  # arguments of the last build (built again with the real equity when trading)
 
             def build(**kw: Any) -> tuple[LiveSystemRunner, Any]:
                 built.clear()
                 built.update(preset=preset, symbol=sym, inputs=loaded, settings=self.settings, notifier=notifier,
-                             overrides=overrides, now=now, **kw)
+                             overrides=overrides, now=now, entry_filter=entry_filter, **kw)
                 return build_live_runner(self.system, **built)
 
             journal_day = replay_day or now.date()

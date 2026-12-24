@@ -78,7 +78,8 @@ def test_engine_contains_no_order_api_names() -> None:
         assert ENGINE_DIR.joinpath("alpha_engine", *rel) in scanned, rel
     for test in ("test_systems_live.py", "test_systems_optimize.py", "test_systems_block_generator.py"):
         assert ENGINE_DIR / "tests" / test in scanned
-    for rel in ("trade_bridge.py", "trade_permission.py", "consoles.py", "mt5_adapter.py", "signals_ui/worker.py"):
+    for rel in ("trade_bridge.py", "trade_permission.py", "consoles.py", "mt5_adapter.py", "signals_ui/worker.py",
+                "econ_calendar/service.py", "econ_calendar/forexfactory.py", "systems/news_pause.py"):
         assert ENGINE_DIR / "alpha_engine" / rel in scanned  # only the executor itself may send orders
     assert THIS_FILE not in scanned and VALIDATOR_FILE not in scanned
     assert not any(".venv" in p.relative_to(ENGINE_DIR).parts for p in scanned)
@@ -190,3 +191,11 @@ def test_tree_scan_excludes_venv_pycache_and_given_file(tmp_path: Path) -> None:
 
     results = scan_tree(tmp_path, exclude_files=[me])
     assert set(results) == {offender}
+
+
+def test_the_calendar_never_touches_a_terminal() -> None:
+    """P9: the installed MetaTrader5 package has no calendar function, so the calendar package reads no terminal at
+    all -- not even through the read-only adapter (no child process, no allow-list entry needed)."""
+    for path in iter_python_files(ENGINE_DIR / "alpha_engine" / "econ_calendar"):
+        text = path.read_text(encoding="utf-8")
+        assert "import MetaTrader5" not in text and "mt5_adapter" not in text, path.name

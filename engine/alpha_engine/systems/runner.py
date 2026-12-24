@@ -26,6 +26,7 @@ from ..logging_setup import get_logger, is_dev_mode
 from ..strategy.params import params_hash
 from .base import LoadedInput, RunSpec, TradingSystem
 from .execution import SystemSession, time_ns
+from .news_pause import EntryFilter
 from .orders import ExecutionCosts, TradeRecord
 
 logger = get_logger(__name__)
@@ -216,8 +217,12 @@ def run_system_backtest(
     cache: OhlcvCache | None = None,
     frames: Mapping[Timeframe, pd.DataFrame] | None = None,
     symbol_spec: SymbolSpec | None = None,
+    news_pause: EntryFilter | None = None,
 ) -> SystemRunResult:
-    """Run one system x variant over ``[start, end)`` (UTC). Raises :class:`SystemRunError` on bad setup."""
+    """Run one system x variant over ``[start, end)`` (UTC). Raises :class:`SystemRunError` on bad setup.
+
+    ``news_pause`` (P9, default off): the entry filter of :mod:`alpha_engine.systems.news_pause`; its provenance and
+    the number of refused signals are stored in ``notes["news_pause"]``."""
     start_ts, end_ts = utc(start), utc(end)
     if end_ts <= start_ts:
         raise SystemRunError(["پایان بازه باید بعد از شروع آن باشد."])
@@ -255,7 +260,7 @@ def run_system_backtest(
     if dev:
         logger.debug("system run %s v%d variant=%s %s %s..%s params=%s costs=%s", system.name, system.version,
                      variant_name, symbol, start_ts, end_ts, clean, costs.to_dict())
-    session = SystemSession(system, clean, loaded, run)
+    session = SystemSession(system, clean, loaded, run, entry_filter=news_pause)
     session.sync(frames, end_ts)
     session.finish(frames, end_ts)
 
@@ -276,6 +281,10 @@ def run_system_backtest(
     notes["cancelled_orders"] = sum(1 for e in session.events if type(e).__name__ == "Cancelled")
     notes["expired_orders"] = sum(1 for e in session.events if type(e).__name__ == "Expired")
     notes["guard_refused_orders"] = session.guard_refused
+    if news_pause is not None:
+        notes["news_pause"] = {**news_pause.describe(), "refused_orders": session.pause_refused}
+        if not news_pause.describe().get("covered", True):
+            assumptions.append("برای بخشی از این بازه رویداد تقویم اقتصادی در دست نبود؛ توقف خبری آنجا اثری نداشت.")
     result = SystemRunResult(
         system_name=system.name, system_version=system.version, system_title_fa=system.title_fa,
         variant=variant_name, variant_title_fa=system.variant_titles_fa.get(variant_name, variant_name),

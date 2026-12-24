@@ -60,6 +60,10 @@
       <label><span data-t="to"></span> <input type="date" id="jTo"></label><button id="jLoad" data-t="reload"></button></div>
       <div id="jTotal" class="muted"></div><div id="jDays"></div></div>
   </section>
+  <section id="s-calendar">
+    <div class="card"><div class="row"><b data-t="cal_title"></b><span class="sp"></span><button id="calReload" data-t="reload"></button></div>
+      <div id="calNext" class="muted"></div><div id="calList"></div></div>
+  </section>
   <section id="s-account">
     <div class="card"><b>Telegram</b><div id="tgState" class="muted"></div>
       <div class="row"><button id="tgCode" data-t="tg_code"></button><button id="tgUnlink" data-t="tg_unlink"></button></div>
@@ -73,7 +77,10 @@
 <script>
 // one catalog for the page's texts (P5 adds "en")
 const I18N = { fa: {
-  tab_signals: "سیگنال‌ها", tab_calc: "ماشین‌حساب حجم", tab_journal: "ژورنال من", tab_account: "حساب و تلگرام",
+  tab_signals: "سیگنال‌ها", tab_calc: "ماشین‌حساب حجم", tab_journal: "ژورنال من", tab_calendar: "تقویم اقتصادی", tab_account: "حساب و تلگرام",
+  cal_title: "خبرهای مهم و متوسط هفته (به وقت شما)", cal_none: "رویدادی نیست.", cal_next: "خبر مهم بعدی", cal_min: "دقیقه دیگر",
+  cal_cur: "ارز", cal_imp: "اهمیت", cal_event: "رویداد", cal_vals: "پیش‌بینی / قبلی / واقعی",
+  imp: { high: "مهم", medium: "متوسط", low: "کم" },
   logout: "خروج", today_signals: "سیگنال‌های روز", reload: "تازه کن", my_account: "حساب من", balance: "موجودی ($)",
   risk_mode: "ریسک", pct: "درصد موجودی", usd: "دلار ثابت", risk_value: "مقدار ریسک", leverage: "اهرم", save: "ذخیره",
   calc: "محاسبه حجم", entry: "ورود", contract: "اندازه قرارداد", compute: "محاسبه", from: "از", to: "تا",
@@ -101,11 +108,11 @@ async function api(path, data) {
   if (!r.ok) throw new Error((body && body.detail && body.detail.messages_fa || ["HTTP " + r.status]).join("\n"));
   return body;
 }
-const tabs = ["signals", "calc", "journal", "account"];
+const tabs = ["signals", "calc", "journal", "calendar", "account"];
 $("nav").innerHTML = tabs.map(t => `<button data-tab="${t}">${L["tab_" + t]}</button>`).join(" ");
 function show(t) { for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("active", b.dataset.tab === t);
   for (const s of document.querySelectorAll("section")) s.classList.toggle("active", s.id === "s-" + t);
-  if (t === "journal") loadJournal(); if (t === "account") loadMe(); }
+  if (t === "journal") loadJournal(); if (t === "calendar") loadCalendar(); if (t === "account") loadMe(); }
 for (const b of document.querySelectorAll("#nav button")) b.onclick = () => show(b.dataset.tab);
 show("signals");
 $("logout").textContent = L.logout;
@@ -183,6 +190,18 @@ $("jLoad").onclick = loadJournal;
 $("tgCode").onclick = async () => { try { const r = await api("/api/user/telegram/code", {}); $("tgOut").innerHTML = `<pre>${esc(L.tg_send(r.command, hm(r.expires_utc)))}</pre>`; } catch (e) { toast(e.message); } };
 $("tgUnlink").onclick = async () => { try { await api("/api/user/telegram/unlink", {}); loadMe(); } catch (e) { toast(e.message); } };
 $("pwBtn").onclick = async () => { try { await api("/api/auth/password", { old_password: $("pwOld").value, new_password: $("pwNew").value }); location.href = "/login"; } catch (e) { toast(e.message); } };
+// economic calendar (P9): public facts, in this browser's time zone
+async function loadCalendar() {
+  let tz = "UTC"; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch (e) { /* UTC */ }
+  try {
+    const r = await api(`/api/user/calendar?importance=high,medium&tz=${encodeURIComponent(tz)}`);
+    $("calNext").textContent = r.next_high ? `${L.cal_next}: ${r.next_high.time_local} ${r.next_high.currency} ${r.next_high.title} (${Math.max(0, r.next_high.minutes_to)} ${L.cal_min})` : "";
+    $("calList").innerHTML = r.events.length ? `<table><tr><th>${L.time}</th><th>${L.cal_cur}</th><th>${L.cal_imp}</th><th>${L.cal_event}</th><th>${L.cal_vals}</th></tr>` + r.events.map(e =>
+      `<tr><td class="ltr">${esc(e.time_local)}</td><td class="ltr">${esc(e.currency)}</td><td>${esc(L.imp[e.importance] || e.importance)}</td><td class="ltr">${esc(e.title)}</td><td class="ltr">${esc([e.forecast, e.previous, e.actual].map(v => v || "-").join(" / "))}</td></tr>`).join("") + "</table>"
+      : `<div class="muted">${L.cal_none}</div>`;
+  } catch (e) { toast(e.message); }
+}
+$("calReload").onclick = loadCalendar;
 </script>
 </body>
 </html>

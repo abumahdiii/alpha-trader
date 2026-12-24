@@ -128,6 +128,8 @@ EVENTS = {  # flag kind -> one page event of that kind
     "summary": {"kind": "summary", "alert": True, "title": "خلاصه روز 2026-12-23 — XAUUSD.x",
                 "body": "2 معامله مجازی بسته‌شده (1 سود)، خالص +3.32 دلار"},
     "trade": {"kind": "trade", "alert": True, "title": "سفارش واقعی رد شد", "body": "retcode 10019"},
+    "calendar": {"kind": "calendar", "alert": True, "title": "خبر مهم تا 15 دقیقه دیگر: USD",
+                 "body": "17:00 — USD Non-Farm Employment Change"},  # economic-event warning (P9)
     "discipline": {"kind": "discipline", "alert": True, "title": "نزدیک حد ضرر هفتگی",
                    "body": "-80.00$ از +100.00$ (80.0٪)."},  # account discipline (P10)
 }

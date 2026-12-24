@@ -111,6 +111,21 @@ def _no_real_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(signals_app, "discover_default", lambda: [])
 
 
+@pytest.fixture(autouse=True)
+def _no_real_calendar_feed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The signals app's economic calendar never reaches the internet in a test: its feed always fails (offline),
+    so only the cache of the test's data dir is used. Calendar tests pass their own (MockTransport) calendar."""
+    from alpha_engine.econ_calendar import EconomicCalendar
+    from alpha_engine.econ_calendar.forexfactory import FeedError
+    from alpha_engine.signals_ui import app as signals_app
+
+    def offline() -> None:
+        raise FeedError("no network in tests")
+
+    monkeypatch.setattr(signals_app, "default_calendar",
+                        lambda settings: EconomicCalendar(settings.data_dir, fetcher=offline))
+
+
 @pytest.fixture
 def make_settings(tmp_path: Path) -> Callable[..., Settings]:
     """Factory: ``make_settings("KEY=value\\n...", environ={...})`` -> Settings from a tmp fake .env.

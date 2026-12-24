@@ -88,6 +88,7 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "telegram_signal_enabled": True, "telegram_action_enabled": True,
                                         "telegram_result_enabled": True, "telegram_session_enabled": True,
                                         "telegram_summary_enabled": True, "telegram_trade_enabled": True,
+                                        "telegram_calendar_enabled": True,  # economic-event warnings (P9)
                                         # the ONE MT5 console of prices, signals and orders (section 1.3, user
                                         # 2026-12-23); "" = default (xChief if found, else MT5_TERMINAL_PATH)
                                         "console": "",
@@ -105,7 +106,8 @@ STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("day_loss_pct_enabled", "day_loss_pct", 0.1, 100.0, False),
 )
 TELEGRAM_FLAGS = ("telegram_signal_enabled", "telegram_action_enabled", "telegram_result_enabled",
-                  "telegram_session_enabled", "telegram_summary_enabled", "telegram_trade_enabled")
+                  "telegram_session_enabled", "telegram_summary_enabled", "telegram_trade_enabled",
+                  "telegram_calendar_enabled")
 SETTINGS_FLAGS = ("day_open_risk_enabled", "no_hedge_enabled", "notify_toast_enabled", "notify_browser_enabled",
                   "notify_sound_enabled", "trade_save_default", *TELEGRAM_FLAGS)  # plain on/off settings
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
