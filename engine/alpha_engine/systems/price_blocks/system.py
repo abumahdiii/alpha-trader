@@ -97,6 +97,7 @@ from ...strategy.params import ParamSchema, ParamSpec
 from ..account import ACCOUNT_PARAM_SPECS, CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_RISK_BUDGET, pct_to_price_distance
 from ..base import BarContext, InputSpec, LoadedInput, RunSpec, TradingSystem
 from ..orders import (
+    EXIT_DAY_CLOSE,
     EXIT_MANUAL,
     EXIT_SL,
     EXIT_TP,
@@ -126,6 +127,7 @@ EPS = 1e-9
 CANCEL_BREAKOUT = "breakout"
 CANCEL_TREND = "trend_filter"
 CANCEL_DAILY_LOSS = "daily_loss_limit"
+CANCEL_DAY_CLOSE = "day_close"  # v17: working orders withdrawn at the daily closing time
 CANCEL_FIRST_LEG = "first_leg_done"  # extra ladder legs withdrawn: the signal's first leg closed / never filled
 
 # Session filter (v3): window of the decision-bar CLOSE time of day (UTC, minutes, half-open [lo, hi)).
@@ -134,7 +136,10 @@ SESSION_FILTERS = ("all", "asia", "no_ny", "london_ny")
 EXIT_PLANS: dict[str, tuple[float, ...]] = {"off": (), "1": (1.0,), "1.5": (1.5,), "2": (2.0,), "3": (3.0,),
                                            "1_2": (1.0, 2.0), "1_3": (1.0, 3.0), "1.5_3": (1.5, 3.0),
                                            "1_2_3": (1.0, 2.0, 3.0), "1_2_4": (1.0, 2.0, 4.0),
-                                           "1_2_3_4": (1.0, 2.0, 3.0, 4.0)}
+                                           "1_2_3_4": (1.0, 2.0, 3.0, 4.0),
+                                           # v17, the user's six take-profits (2026-12-24)
+                                           "2_3.5_5_6.5_8_9.5": (2.0, 3.5, 5.0, 6.5, 8.0, 9.5)}
+WEIGHTS_40_20_10 = (0.4, 0.2, 0.1, 0.1, 0.1, 0.1)  # exit_weights "40_20_10": share of TP1..TP6
 EXIT_PLAN_CHOICES = tuple(EXIT_PLANS)
 SESSION_LONDON_NY = ((7 * 60, 10 * 60), (13 * 60, 16 * 60 + 30))
 SESSION_ASIA = (0, 7 * 60)  # new orders ONLY when the close is in 00:00 <= t < 07:00
@@ -313,9 +318,10 @@ SCHEMA = ParamSchema([
     ParamSpec(name="exit_plan", type="choice", default="off", choices=EXIT_PLAN_CHOICES,
               label_fa="خروج چندبخشی: پله‌های حد سود (R)",
               description_fa="off = خاموش؛ مثلا 1_2_3 = یک بخش در 1R، یکی در 2R و یکی در 3R"),
-    ParamSpec(name="exit_weights", type="choice", default="equal", choices=("equal", "front", "back"),
+    ParamSpec(name="exit_weights", type="choice", default="equal", choices=("equal", "front", "back", "40_20_10"),
               label_fa="خروج چندبخشی: سهم بخش‌ها",
-              description_fa="equal = مساوی؛ front = بیشتر برای پله‌های اول؛ back = بیشتر برای پله‌های آخر"),
+              description_fa="equal = مساوی؛ front = بیشتر برای پله‌های اول؛ back = بیشتر برای پله‌های آخر؛ "
+                             "40_20_10 = ۴۰٪ و ۲۰٪ و بعد هر پله ۱۰٪، حجم کم اول به پله‌های پایین می‌رسد"),
     ParamSpec(name="exit_runner", type="bool", default=False, label_fa="خروج چندبخشی: یک بخش اضافه بدون حد سود"),
     ParamSpec(name="exit_fixed_sl", type="bool", default=False,
               label_fa="خروج چندبخشی: حد ضرر ثابت (بدون حد ضرر پله‌ای)"),
@@ -327,6 +333,15 @@ SCHEMA = ParamSchema([
               label_fa="خروج چندبخشی: بالا رفتن حد ضرر با هر حد سود",
               description_fa="بعد از حد سود بخش اول، حد ضرر بقیه به نقطه ورود می‌رود؛ بعد از هر بخش بعدی، به حد سود "
                              "بخش قبلی"),
+    # v17 (user 2026-12-24): six take-profits; the SL waits for TP1 and then stays at the entry
+    ParamSpec(name="exit_be_first", type="bool", default=False,
+              label_fa="خروج چندبخشی: سربه‌سر فقط بعد از حد سود اول",
+              description_fa="بعد از حد سود اول هر ورود، حد ضرر بقیه بخش‌های همان ورود به نقطه ورود خودش می‌رود و همان‌جا "
+                             "می‌ماند؛ پله لیمیت پرنشده هم همان موقع لغو می‌شود"),
+    ParamSpec(name="day_close_min", type="int", default=0, min=0, max=1439,
+              label_fa="بستن شبانه (دقیقه روز UTC، ۰ = خاموش)",
+              description_fa="از این دقیقه روز (مثلا ۱۳۰۵ = ۲۱:۴۵ UTC) ورود جدید داده نمی‌شود، سفارش‌های در انتظار لغو و "
+                             "پوزیشن‌های باز بسته می‌شوند"),
     # v16 (P12, 2026-12-23): automatic management + how a multi-leg entry shares the signal's risk; all off by default
     ParamSpec(name="ladder_split", type="choice", default="preset", choices=SPLIT_MODES,
               label_fa="تقسیم حجم ورود پله‌ای",
@@ -380,8 +395,13 @@ LIVE_PRESET_MIX = "XAU-Blocks-Mix"
 SHAHIN_V01 = "XAU-Blocks-Shahin-0.1"
 # Mix before the round-number filter (2026-12-18 to 2026-12-22), kept as a comparison variant (not live)
 MIX_V1 = "XAU-Blocks-Mix-1"
+# Six take-profits (user 2026-12-24, price-blocks-system.md): 40/20/10/10/10/10 % at 2R..9.5R, SL to the entry after
+# TP1 only. SIX2 = market (2/3 of the lots) + limit at the block edge (1/3); SIX1 = the market entry alone
+LIVE_PRESET_SIX2 = "XAU-Blocks-Six-E2"
+LIVE_PRESET_SIX1 = "XAU-Blocks-Six"
 LIVE_PRESETS: tuple[str, ...] = (LIVE_PRESET_1, LIVE_PRESET_2, LIVE_PRESET_3R, LIVE_PRESET_3E2, LIVE_PRESET_3S,
-                                 LIVE_PRESET_3NC, LIVE_PRESET_SHAHIN, LIVE_PRESET_MIX)
+                                 LIVE_PRESET_3NC, LIVE_PRESET_SHAHIN, LIVE_PRESET_MIX, LIVE_PRESET_SIX2,
+                                 LIVE_PRESET_SIX1)
 
 # v9 (user 2026-12-18): the LIVE presets carry NO stop rule / daily guard -- a session (live or backtest) stops only
 # by the settings page's rules (``signals_ui.store.session_stop_params``); none ticked = no stop at all. The guard
@@ -394,6 +414,10 @@ _LIVE2: dict[str, Any] = {"entry_mode": "confirm", "confirm_distance": 0.5, "sl_
 # Live 3 family (user 2026-12-11): Live 2 + risk-based volume 2 % per signal (min 0.01 with a warning) + the R-step
 # trail; open-risk budget 15 % (the trail lowers the risk counted for a position once its SL moved).
 _LIVE3: dict[str, Any] = {**_LIVE2, "sizing": "risk", "risk_pct": 2.0, "max_open_risk_pct": 15.0, "trail": True}
+_SIX: dict[str, Any] = {**_LIVE3, "trail": False, "use_tp": False, "trail_tp_extend": False,
+                        "exit_plan": "2_3.5_5_6.5_8_9.5", "exit_weights": "40_20_10", "exit_fixed_sl": True,
+                        "exit_be_first": True, "day_close_min": 21 * 60 + 45,
+                        "round_filter": True, "round_step": 10.0, "round_min_dist": 2.0}
 # the same families WITH the old guard, for the comparison variants (results up to v8 were made with it)
 _LIVE3G: dict[str, Any] = {**_LIVE3, **_GUARD_2_3}
 
@@ -460,6 +484,8 @@ VARIANTS: dict[str, dict[str, Any]] = {
                  "sweep_filter": True, "max_signals_per_day": 2},
     MIX_V1: {**_LIVE3, "use_tp": False, "trail_tp_extend": False, "split_enabled": True,
              "split_quick_share": 0.5, "split_quick_rr": 1.5},
+    LIVE_PRESET_SIX2: {**_SIX, "entry_ladder": "edge2", "ladder_split": "custom", "ladder_w1": 2.0, "ladder_w2": 1.0},
+    LIVE_PRESET_SIX1: {**_SIX},
 }
 
 VARIANT_TITLES_FA = {
@@ -501,6 +527,10 @@ VARIANT_TITLES_FA = {
                      "+ فیلتر عدد رند (لبه ورود دست‌کم ۲ دلار دور از مضرب ۱۰)",
     MIX_V1: "ترکیبی نسخه ۱: بدون فیلتر عدد رند",
     LIVE_PRESET_SHAHIN: "شاهین ۰.۲: سبک ترکیبی + فیلتر عدد رند (لبه ورود دست‌کم ۲ دلار دور از مضرب ۱۰)",
+    LIVE_PRESET_SIX2: "دو ورود (Market دوسوم + Limit لبه یک‌سوم حجم) + شش حد سود 2R تا 9.5R با سهم ۴۰/۲۰/۱۰/۱۰/۱۰/۱۰ + "
+                      "سربه‌سر بعد از حد سود اول + فیلتر عدد رند + بستن شبانه ۲۱:۴۵ UTC",
+    LIVE_PRESET_SIX1: "یک ورود Market + شش حد سود 2R تا 9.5R با سهم ۴۰/۲۰/۱۰/۱۰/۱۰/۱۰ + سربه‌سر بعد از حد سود اول + "
+                      "فیلتر عدد رند + بستن شبانه ۲۱:۴۵ UTC",
     SHAHIN_V01: "شاهین ۰.۱: دوپله‌ای حرفه‌ای + فقط بعد از جاروی رنج آسیا و برگشت + حداکثر ۲ سیگنال در روز",
 }
 
@@ -515,6 +545,8 @@ PRESET_NAMES_FA: dict[str, str] = {
     LIVE_PRESET_3NC: "کمین",
     LIVE_PRESET_SHAHIN: "شاهین",
     LIVE_PRESET_MIX: "ترکیبی",
+    LIVE_PRESET_SIX2: "کوهنورد",
+    LIVE_PRESET_SIX1: "فاتح",
 }
 PRESET_HINTS_FA: dict[str, str] = {
     LIVE_PRESET_1: "ورود Market بعد از کندل تایید، حجم ثابت ۰٫۰۱ لات، حد سود ۱٫۵R. کم‌ریسک‌ترین؛ برای شروع و آشنایی.",
@@ -532,12 +564,18 @@ PRESET_HINTS_FA: dict[str, str] = {
     LIVE_PRESET_MIX: "مثل پرریسک، ولی هر سیگنال دو پوزیشن هم‌حجم دارد: یکی با حد سود 1.5R (سود سریع در نوسان) و "
                      "یکی با حد ضرر پله‌ای بدون حد سود (حرکت‌های بزرگ). روی بلوکی که لبه ورودش کمتر از ۲ دلار با عدد رند "
                      "۱۰ دلاری فاصله دارد سیگنال نمی‌دهد. افت حساب کمتر از پرریسک؛ حجم کل حداقل ۰٫۰۲ لات.",
+    LIVE_PRESET_SIX2: "دو ورود بعد از تایید: دوسوم حجم درجا و یک‌سوم با Limit روی لبه بلوک. سود پله‌پله در شش حد سود "
+                      "(2R تا 9.5R) ذخیره می‌شود و حد ضرر هر ورود فقط بعد از حد سود اول خودش به نقطه ورود می‌رود. "
+                      "پوزیشن‌ها ۲۱:۴۵ UTC بسته می‌شوند. برای موجودی حدود ۵۰۰۰ دلار به بالا؛ در حساب کوچک حجم به پله‌های "
+                      "بالا نمی‌رسد. آزمایشی: فقط روی ۶ هفته سنجیده شده است.",
+    LIVE_PRESET_SIX1: "مثل کوهنورد، ولی همه حجم با یک ورود درجا بعد از تایید. در بک‌تست ۶ هفته‌ای سود بیشتری از کوهنورد "
+                      "داشت. ورود سریع لازم دارد. برای موجودی حدود ۵۰۰۰ دلار به بالا. آزمایشی.",
 }
 
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 16
+    version: ClassVar[int] = 17
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -747,6 +785,19 @@ class PriceBlocksSystem(TradingSystem):
             out.append(f"حد ضرر و سود پله‌ای: با هر {float(params['trail_step_r']):g}R حرکت به سود، حد ضرر به آخرین پله منهای "
                        f"{float(params['trail_lock_lag_r']):g}R می‌رود (در 0.5R = نقطه ورود)؛ {tp}. سطح جدید از کندل M1 بعد "
                        "فعال است (ترتیب high/low داخل کندل معلوم نیست). خروج با حد ضرر جابه‌جاشده: TRAIL.")
+        if params.get("exit_plan", "off") != "off":
+            weights = {"equal": "مساوی", "front": "بیشتر برای پله‌های اول", "back": "بیشتر برای پله‌های آخر",
+                       "40_20_10": "۴۰/۲۰/۱۰/۱۰/۱۰/۱۰ درصد (حجم کم: اول پله‌های پایین)"}[str(params["exit_weights"])]
+            out.append("خروج چندبخشی: حجم هر ورود بین حد سودهای "
+                       + "، ".join(f"{x:g}R" for x in EXIT_PLANS[str(params["exit_plan"])])
+                       + f" از ورود خودش تقسیم می‌شود؛ سهم‌ها: {weights}.")
+        if params.get("exit_be_first"):
+            out.append("سربه‌سر بعد از حد سود اول: حد ضرر بقیه بخش‌های همان ورود از کندل M1 بعد به نقطه ورود خودش می‌رود و "
+                       "دیگر جابه‌جا نمی‌شود. اگر ورود اول به حد سود اول برسد، Limit پرنشده لغو می‌شود.")
+        if int(params.get("day_close_min", 0) or 0) > 0:
+            m = int(params["day_close_min"])
+            out.append(f"بستن شبانه: از close کندل M15 ساعت {m // 60:02d}:{m % 60:02d} UTC ورود جدیدی نیست، سفارش‌های در "
+                       "انتظار لغو و پوزیشن‌ها در open کندل M1 بعد بسته می‌شوند (DAY_CLOSE).")
         if _split_on(params) and (ladder != "single" or params["entry_mode"] == "pending"):
             out.append({"equal_risk": "تقسیم حجم پله‌ها: ریسک برابر برای هر پله",
                         "equal_lots": "تقسیم حجم پله‌ها: لات برابر برای همه پله‌ها",
@@ -811,6 +862,19 @@ class PriceBlocksSystem(TradingSystem):
                                 contract_size=run.costs.contract_size, digits=run.costs.digits)
 
     # ----------------------------------------------------------------------------------- decision
+    @staticmethod
+    def _close_day(ctx: BarContext, actions: list[Action]) -> list[Action]:
+        """v17 ``day_close_min``: withdraw every working order and close every open position that this decision has
+        not already withdrawn / closed (example 21:45 UTC = 1305: decided at the 21:45 close, filled 21:45 open)."""
+        gone = {a.order_id for a in actions if isinstance(a, CancelOrder)}
+        closed = {a.position_id for a in actions if isinstance(a, ClosePosition)}
+        out: list[Action] = [ClosePosition(x.position_id, EXIT_DAY_CLOSE) for x in ctx.positions
+                             if x.position_id not in closed]
+        out.extend(CancelOrder(o.order_id, CANCEL_DAY_CLOSE) for o in ctx.pending if o.order_id not in gone)
+        if out and is_dev_mode():
+            logger.debug("%s day close: %d action(s)", ctx.now, len(out))
+        return out
+
     def on_bar_close(self, state: PriceBlocksState, ctx: BarContext) -> list[Action]:
         p = state.params
         dev = is_dev_mode()
@@ -885,7 +949,11 @@ class PriceBlocksSystem(TradingSystem):
                     bs.pending_order, bs.pending_tag = None, None  # cleared now; the event confirms it
 
         halted = p["daily_loss_limit"] and bar_open.date() in state.halted_days
-        in_session = session_allows(str(p.get("session_filter", "all")), now)
+        day_close = int(p.get("day_close_min", 0) or 0)
+        late = day_close > 0 and now.hour * 60 + now.minute >= day_close
+        if late:
+            actions.extend(self._close_day(ctx, actions))
+        in_session = not late and session_allows(str(p.get("session_filter", "all")), now)
         regime_ok, sweep = _shahin_context(p, ctx)
         day_key = now.floor("D").date()
         cap = int(p.get("max_signals_per_day", 0) or 0)
@@ -1411,7 +1479,10 @@ class PriceBlocksSystem(TradingSystem):
                 # processed before fills, which would otherwise drop the far leg's loss)
                 # (same for the edge2/edge_mid3 ladders: their limits sit between the entry and the structural SL)
                 keeps_deeper = (state.params.get("entry_ladder") in ("step2", "edge2", "edge_mid3")
-                                or state.params.get("entry_mode") == "pending")
+                                or state.params.get("entry_mode") == "pending"
+                                # v17: the parts of one MARKET entry fill one after the other on the same bar; a stop on
+                                # that bar must not withdraw the parts still to be filled (their loss is real)
+                                or bool(state.params.get("exit_be_first")))
                 if not (keeps_deeper and event.reason == EXIT_SL):
                     out = [CancelOrder(oid, CANCEL_FIRST_LEG) for oid in bs.ladder_orders]
                     bs.ladder_orders = []
@@ -1571,31 +1642,57 @@ def _part_units(total_units: int, weights: list[float]) -> list[int]:
     return units
 
 
+def _low_first_units(total_units: int, weights: list[float]) -> list[int]:
+    """v17 ``40_20_10``: 0.01-lot units per TP, the LOW TPs first (user 2026-12-24: a small volume leaves completely at
+    the lower TPs). Each TP takes max(1, its rounded share) while units last; a left-over unit goes to the TP furthest
+    below its share. Examples (40/20/10/10/10/10 %): 10 -> 4,2,1,1,1,1; 3 -> 1,1,1,0,0,0; 1 -> 1,0,0,0,0,0."""
+    out: list[int] = []
+    left = total_units
+    for w in weights:
+        u = min(left, max(1, math.floor(total_units * w + 0.5))) if left > 0 else 0
+        out.append(u)
+        left -= u
+    while left > 0:
+        i = max(range(len(out)), key=lambda k: (round(total_units * weights[k] - out[k], 9), -k))
+        out[i] += 1
+        left -= 1
+    return out
+
+
 def _exit_parts(state: PriceBlocksState, actions: list[Action]) -> list[Action]:
     """Multi-part exits (v13): each new order becomes parts with the same entry/SL; part i closes at ``levels[i]`` R,
     an optional runner part has no TP. The ORIGINAL order id stays on the last part (runner, else the highest level),
     so the block's tracking is unchanged; the other parts are extra legs of the same signal (``ladder_orders``).
-    ``exit_fixed_sl`` drops the R-step trail on every part. Too small a volume drops parts (fewest units first)."""
+    ``exit_fixed_sl`` drops the R-step trail on every part. Too small a volume drops parts (fewest units first).
+    With ``exit_be_first`` (v17) the original id is on the FIRST TP instead: when it is hit, the unfilled edge limit is
+    withdrawn (the first leg's normal exit rule) and the other parts of that entry move their SL to the entry."""
     p = state.params
     levels = list(EXIT_PLANS.get(str(p.get("exit_plan", "off")), ()))
     runner = bool(p.get("exit_runner"))
     n = len(levels) + (1 if runner else 0)
     mode = str(p.get("exit_weights", "equal"))
-    weights = [1.0] * n if mode == "equal" else [float(n - i) if mode == "front" else float(i + 1) for i in range(n)]
+    weights = list((WEIGHTS_40_20_10 + (0.1,) * n)[:n]) if mode == "40_20_10" else [1.0] * n if mode == "equal" else [float(n - i) if mode == "front" else float(i + 1) for i in range(n)]
     fixed = bool(p.get("exit_fixed_sl"))
+    be_first = bool(p.get("exit_be_first"))
+    low_first = mode == "40_20_10"
     out: list[Action] = []
     for a in actions:
         if not isinstance(a, PlaceOrder) or a.ref not in state.by_id or n == 0:
             out.append(a)
             continue
-        units = _part_units(int(round(a.volume / 0.01)), weights)
+        total = int(round(a.volume / 0.01))
+        units = _low_first_units(total, weights) if low_first else _part_units(total, weights)
         parts = [(lv, u) for lv, u in zip(levels + ([None] if runner else []), units) if u > 0]
         if len(parts) < n:
             state.skip("exit_parts_min_volume")
         runner_trail = None if fixed else a.trail
         tp_trail = None if runner_trail is None else dataclasses.replace(runner_trail, tp_extend=False)  # TP stays
+        if be_first:
+            parts = parts[1:] + parts[:1]
         *extra, (last_lv, last_u) = parts
-        meta_last = {**dict(a.meta), "split": "runner" if last_lv is None else f"tp{last_lv:g}"}
+        # ``part_root``: the parts of one entry are announced together by the live runner
+        base_meta = {**dict(a.meta), **({"part_root": a.order_id} if be_first else {})}
+        meta_last = {**base_meta, "split": "runner" if last_lv is None else f"tp{last_lv:g}"}
         out.append(dataclasses.replace(a, volume=round(last_u * 0.01, 2), tp=None, tp_distance=None,
                                        tp_r_multiple=last_lv, trail=runner_trail if last_lv is None else tp_trail,
                                        meta=meta_last))
@@ -1603,22 +1700,24 @@ def _exit_parts(state: PriceBlocksState, actions: list[Action]) -> list[Action]:
         for lv, u in extra:
             twin = dataclasses.replace(a, order_id=state.next_order_id(a.tag, a.ref), volume=round(u * 0.01, 2),
                                        tp=None, tp_distance=None, tp_r_multiple=lv, trail=tp_trail, trail_group=None,
-                                       meta={**dict(a.meta), "split": f"tp{lv:g}"})
+                                       meta={**base_meta, "split": f"tp{lv:g}"})
             state.by_id[a.ref].ladder_orders.append(twin.order_id)
             out.append(twin)
             placed.append((twin, lv))
-        if p.get("exit_be_steps"):
-            _register_parts(state, placed)
+        if be_first or p.get("exit_be_steps"):
+            _register_parts(state, placed, first_only=be_first)
     return out
 
 
-def _register_parts(state: PriceBlocksState, parts: list[tuple[PlaceOrder, float | None]]) -> None:
-    """Remember the parts of one entry (the first is the original order) for :func:`_part_sl_moves`."""
+def _register_parts(state: PriceBlocksState, parts: list[tuple[PlaceOrder, float | None]],
+                    first_only: bool = False) -> None:
+    """Remember the parts of one entry (the first is the original order) for :func:`_part_sl_moves`.
+    ``first_only``: only the first TP moves the SL (to the entry), the later ones do not."""
     levels = sorted(lv for _, lv in parts if lv is not None)
     for order, lv in parts:
         below = [x for x in levels if lv is not None and x < lv - EPS]
         state.exit_parts[order.order_id] = ExitPart(root=parts[0][0].order_id, level=lv,
-                                                    sl_after_r=below[-1] if below else 0.0, tp_reason=order.tp_reason)
+                                                    sl_after_r=below[-1] if below and not first_only else 0.0, tp_reason=order.tp_reason)
 
 
 def _part_sl_moves(state: PriceBlocksState, event: Event) -> list[Action]:

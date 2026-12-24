@@ -15,6 +15,8 @@ tier  presets                      why
 3     حرفه‌ای (Live3-E2)            2 % on market + edge limit; trailing without TP
 4     صبور (Live3-S2)              2 % with 2/3 of it on a limit 3 $ deeper and a 3 $ wider SL; "drawdown can be high"
 5     پرریسک (Live3-R)             2 % on one market entry, trailing without TP: the largest swings (its own name)
+      کوهنورد, فاتح (Six)          new (2026-12-24), six TPs, full 1R risk until TP1 at 2R, 6 weeks of data only: ranked
+                                   with the highest so the AI never switches TO them
 ====  ===========================  ======================================================================================
 
 A preset that is not listed has NO rank: the AI layer never switches to it or away from it (a new live preset must
@@ -32,6 +34,8 @@ from ..systems.price_blocks.system import (
     LIVE_PRESET_3S,
     LIVE_PRESET_MIX,
     LIVE_PRESET_SHAHIN,
+    LIVE_PRESET_SIX1,
+    LIVE_PRESET_SIX2,
     PRESET_NAMES_FA,
 )
 
@@ -41,7 +45,7 @@ PRESET_RISK_TIERS: tuple[tuple[str, ...], ...] = (
     (LIVE_PRESET_3NC,),
     (LIVE_PRESET_3E2,),
     (LIVE_PRESET_3S,),
-    (LIVE_PRESET_3R,),
+    (LIVE_PRESET_3R, LIVE_PRESET_SIX2, LIVE_PRESET_SIX1),
 )
 RISK_RANK: dict[str, int] = {p: i for i, tier in enumerate(PRESET_RISK_TIERS) for p in tier}
 _BY_NAME = {name.strip(): pid for pid, name in PRESET_NAMES_FA.items()}

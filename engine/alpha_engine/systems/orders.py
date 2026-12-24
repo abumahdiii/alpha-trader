@@ -43,6 +43,7 @@ EXIT_TP = "TP"
 EXIT_SL = "SL"
 EXIT_MANUAL = "MANUAL"
 EXIT_END_OF_DATA = "END_OF_DATA"
+EXIT_DAY_CLOSE = "DAY_CLOSE"  # the system closed everything at its daily closing time (``day_close_min``)
 EXIT_INVALIDATED = "INVALIDATED"  # the system closed the position at market: its scenario failed
 EXIT_WINDOW_END = "WINDOW_END"  # backtest window end time reached (user 2026-12-18): closed at the last price
 EXIT_TRAIL = "TRAIL"  # the stop-loss was hit after the R-step trail had moved it (see RTrail)
@@ -515,6 +516,6 @@ class ExecutionCosts:
 __all__ = [
     "ClosePartial", "EXIT_PARTIAL", "Management", "PartialClosed",
     "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CANCEL_WINDOW_END", "EXIT_WINDOW_END", "CancelOrder", "Cancelled", "ClosePosition",
-    "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "EXIT_TRAIL", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
+    "EXIT_DAY_CLOSE", "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "EXIT_TRAIL", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
     "Modified", "ModifyPosition", "OrderView", "PlaceOrder", "PositionView", "RTrail", "Side", "TradeRecord", "side_sign",
 ]

@@ -329,7 +329,7 @@ def test_near_edge_moves_the_edge_leg_deeper() -> None:
     assert leg2("Live3-E2-g1.5f") == 3799.0  # far edge
     s = session(CONFIRM + [[flat(3801.2)]], "Live3-E2-g1.5f")
     assert s.state.skipped["ladder_moved_deeper"] == 1
-    assert SYSTEM.version == 16 and "XAU-Blocks-Live3-E2" in SYSTEM.live_presets
+    assert SYSTEM.version == 17 and "XAU-Blocks-Live3-E2" in SYSTEM.live_presets
     p, _ = SYSTEM.resolve_params("XAU-Blocks-Live3-E2")
     assert p["ladder_min_gap"] == 0.0  # the live preset keeps the backtested behaviour
 

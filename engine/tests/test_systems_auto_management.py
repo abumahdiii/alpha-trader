@@ -337,7 +337,9 @@ def test_presets_give_the_same_trades_as_before_p12(key) -> None:
 def test_no_preset_turns_a_p12_rule_on() -> None:
     for name, values in SYSTEM.variants.items():
         params, errors = SYSTEM.resolve_params(name, {})
-        assert not errors and not pbs._manage_on(params) and not pbs._split_on(params), name
+        assert not errors and not pbs._manage_on(params), name
+        # v17: the two-entry six-TP preset shares its lots 2 : 1 on purpose (user 2026-12-24)
+        assert pbs._split_on(params) is (name == "XAU-Blocks-Six-E2"), name
 
 
 # ------------------------------------------------------------------------------- system: rules on real presets

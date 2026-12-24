@@ -504,7 +504,7 @@ def _outcome(events: list[dict[str, str]]) -> dict[str, Any]:
             out.update(exit_utc=ev.get("time_utc"), exit_price=_num(ev.get("price")), exit_reason=reason,
                        virtual_pnl=net,
                        virtual_status={"TP": "tp", "SL": "sl", "END_OF_DATA": "eod", "WINDOW_END": "window_end",
-                                       "TRAIL": "trail",
+                                       "TRAIL": "trail", "DAY_CLOSE": "day_close",
                                        "INVALIDATED": "invalidated"}.get(reason, "closed"))
         elif kind in ("cancel", "expire") and out["virtual_status"] in ("pending", "open"):
             out.update(virtual_status="expired" if kind == "expire" else "cancelled", cancel_reason=ev.get("reason"))

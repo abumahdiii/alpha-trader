@@ -556,7 +556,7 @@ const $ = (id) => document.getElementById(id);
 const S = { status: null, rows: [], events: [], lastSeq: 0, first: true, notify: false, audio: null, page: "dash",
             settings: null, modal: null };
 const VSTATUS = { pending: "در انتظار ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", closed: "بسته", eod: "پایان روز", window_end: "پایان بازه",
-                  cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل", trail: "حد ضرر پله‌ای" };
+                  cancelled: "لغو", expired: "منقضی", invalidated: "سناریو باطل", day_close: "بستن شبانه", trail: "حد ضرر پله‌ای" };
 const TRACK = { taken: "وارد شدم (باز)", skipped: "استفاده نکردم", closed: "بسته شد", pending: "-" };
 const REAL_ST = { open: "پوزیشن باز", pending: "Limit در انتظار", closed: "بسته شد", unfilled: "پر نشد", not_sent: "معامله نشد", unknown: "نامعلوم" };
 const REAL_WHY = { sl: "حد ضرر", tp: "حد سود", robot: "ربات بست", manual: "دستی بسته شد", stop_out: "کمبود مارجین" };
@@ -701,7 +701,7 @@ function trackCell(s) {
 function needsAction(s) {
   if (byRobot(s)) return false;
   // the user is in (taken) but the virtual trade is over -> close the real one
-  if (s.track_status === "taken" && ["tp", "sl", "closed", "eod", "window_end", "invalidated", "trail"].includes(s.virtual_status)) return true;
+  if (s.track_status === "taken" && ["tp", "sl", "closed", "eod", "window_end", "invalidated", "day_close", "trail"].includes(s.virtual_status)) return true;
   const p = posFor(s); return !!(p && (p.action === "sl_hit" || p.action === "tp_hit"));
 }
 // R-step trail moved the virtual SL/TP and the user has not confirmed the new level yet ("انجام شد")
@@ -956,7 +956,7 @@ async function ackMove(s) {
     actual_sl: s.cur_sl, actual_tp: s.cur_tp != null ? s.cur_tp : s.actual_tp, actual_exit: s.actual_exit,
     actual_pnl_usd: s.actual_pnl_usd, note: s.note || "" });
 }
-const EXIT_FA = { TP: "حد سود", SL: "حد ضرر", TRAIL: "حد ضرر جابه‌جاشده", INVALIDATED: "سناریو باطل", END_OF_DATA: "پایان روز", WINDOW_END: "پایان بازه", MANUAL: "خروج دستی" };
+const EXIT_FA = { TP: "حد سود", SL: "حد ضرر", TRAIL: "حد ضرر جابه‌جاشده", INVALIDATED: "سناریو باطل", DAY_CLOSE: "بستن شبانه", END_OF_DATA: "پایان روز", WINDOW_END: "پایان بازه", MANUAL: "خروج دستی" };
 // a short, useful line per history event (the full journal text stays as a tooltip)
 function evText(e, x) {
   const side = (x.side || "").toUpperCase(); const kind = x.kind === "MARKET" ? "Market" : (x.kind || "");
@@ -1075,7 +1075,7 @@ function renderSettingsPresets(st) {
   const sel = $("preset"); if (sel.options.length || !st.live_presets) return;
   for (const k of st.live_presets) { const o = document.createElement("option"); o.value = k; o.textContent = presetName(k); o.title = k; sel.appendChild(o); }
   if (S.settings && S.settings.preset && st.live_presets.includes(S.settings.preset)) sel.value = S.settings.preset;
-  else sel.value = st.live_presets[st.live_presets.length - 1];
+  else sel.value = st.live_presets.includes("XAU-Blocks-Mix") ? "XAU-Blocks-Mix" : st.live_presets[st.live_presets.length - 1];
   presetHint();
 }
 function presetName(k) { const n = ((S.status || {}).preset_names_fa || {})[k]; return n || k; }
@@ -1400,7 +1400,7 @@ document.addEventListener("click", unlockSound, { once: true });
 
 // ------------------------------------------------------------------ backtest menu (user 2026-12-18)
 // categorical palette (validated reference order, light surface); a preset keeps its slot = its place in the live list
-const SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
+const SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647", "#8a5a2b", "#6b7785"];
 const BT = { tab: "run", polling: null, lastJob: null };
 function livePresets() { return (S.status && S.status.live_presets) || []; }
 function presetColor(p) { const i = livePresets().indexOf(p); return SERIES[(i < 0 ? 7 : i) % SERIES.length]; }
