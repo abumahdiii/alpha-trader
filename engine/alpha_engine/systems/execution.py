@@ -59,6 +59,14 @@ next fill bar (before that bar's SL/TP checks), with the action's reason; ignore
 Stop-loss move (:class:`~alpha_engine.systems.orders.ModifyPosition`): tightens the SL of an open position, never
 loosens it. Requested during a fill bar it is applied at the END of that bar (acts from the next one).
 
+Automatic management (P12, ``PlaceOrder.manage``, :class:`~alpha_engine.systems.orders.Management`): break-even with a
+locked profit, partial close and price/ATR trailing, checked after a fill bar's exits with the current levels (never on
+the entry bar). SL moves go through the :class:`~alpha_engine.systems.orders.ModifyPosition` path at the end of the bar
+(act from the next bar, never backwards); a partial close is done at the bar's close and reported as a
+:class:`~alpha_engine.systems.orders.PartialClosed` event plus a ``PARTIAL`` trade record. A
+:class:`~alpha_engine.systems.orders.ClosePartial` action closes part of a position at the open of the next fill bar.
+The open volume of a position (``PositionView.volume``) is its CURRENT volume.
+
 Live minute updates (:meth:`SystemSession.advance`): the fill bars of the decision bar that is still forming may
 be processed as soon as they close (exits, fills, expiries) -- they come before that decision bar's decision in
 the batch order too, so the trades are the same as one batch ``sync``.
@@ -78,6 +86,7 @@ exits at the open 3790.00 (gap) with reason TP.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -92,11 +101,13 @@ from .base import BarContext, LoadedInput, RunSpec, TradingSystem
 from .orders import (
     CANCEL_END_OF_DATA,
     EXIT_END_OF_DATA,
+    EXIT_PARTIAL,
     EXIT_SL,
     EXIT_TRAIL,
     Action,
     CancelOrder,
     Cancelled,
+    ClosePartial,
     ClosePosition,
     Event,
     Exited,
@@ -105,6 +116,7 @@ from .orders import (
     Modified,
     ModifyPosition,
     OrderView,
+    PartialClosed,
     PlaceOrder,
     PositionView,
     TradeRecord,
@@ -172,13 +184,17 @@ class _OpenPosition:
     best_r: float = 0.0  # best favourable excursion after the entry bar, in R (trail only)
     reached_r: float = 0.0  # last trail step applied
     trail_steps: int = 0
+    volume: float = 0.0  # CURRENT open volume (the order's volume until a partial close)
+    best_px: float | None = None  # P12: best favourable price after the entry bar (management rules only)
+    be_done: bool = False
+    partial_done: bool = False
 
     def current_risk_usd(self, contract_size: float) -> float | None:
         """Gross USD still at risk at the current SL (0 when it is at/beyond the entry)."""
         if self.sl is None:
             return None
         sign = side_sign(self.order.side)
-        return max(0.0, (self.entry_price - self.sl) * sign) * contract_size * self.order.volume
+        return max(0.0, (self.entry_price - self.sl) * sign) * contract_size * self.volume
 
 
 def _day(ns: int):  # noqa: ANN202 - datetime.date
@@ -208,8 +224,10 @@ class SystemSession:
         self._decision_cursor_ns = self._start_ns  # decision bars with open < this are done
         self._last_decision_close_ns: int | None = None
         self._pending_closes: dict[int, tuple[str, int]] = {}  # position id -> (reason, first fill bar open ns)
+        self._pending_partials: list[tuple[ClosePartial, int]] = []  # (action, first fill bar open ns)
         self._in_bar = False  # a fill bar is being processed
         self._pending_sl: list[ModifyPosition] = []  # SL moves requested during the current fill bar
+        self._be_pending: set[int] = set()  # P12: positions whose break-even move is queued in ``_pending_sl``
         # trail groups: group -> (member position ids, best favourable price since the members last changed)
         self._group_best: dict[str, tuple[tuple[int, ...], float]] = {}
         self._last_bar: tuple[int, float] | None = None  # (open ns, close) of the last processed fill bar
@@ -252,7 +270,7 @@ class SystemSession:
     def position_views(self) -> tuple[PositionView, ...]:
         return tuple(
             PositionView(position_id=p.position_id, order_id=p.order.order_id, side=p.order.side,
-                         volume=p.order.volume, entry_time=_ts(p.entry_ns), entry_price=p.entry_price,
+                         volume=p.volume, entry_time=_ts(p.entry_ns), entry_price=p.entry_price,
                          sl=p.sl, tp=p.tp, tag=p.order.tag, ref=p.order.ref)
             for p in self._positions.values())
 
@@ -458,6 +476,14 @@ class SystemSession:
                                      action.reason)
                 elif self._dev:
                     logger.debug("close ignored: position %d is not open", action.position_id)
+            elif isinstance(action, ClosePartial):
+                if action.position_id in self._positions:
+                    self._pending_partials.append((action, live_from_ns))
+                    if self._dev:
+                        logger.debug("partial close requested for position %d: %s lot at %s (%s)", action.position_id,
+                                     action.volume, _ts(at_ns), action.reason)
+                elif self._dev:
+                    logger.debug("partial close ignored: position %d is not open", action.position_id)
             elif isinstance(action, ModifyPosition):
                 if self._in_bar:
                     self._pending_sl.append(action)
@@ -546,12 +572,17 @@ class SystemSession:
                 del self._pending_closes[pid]
                 self._close(pos, t, float(o), close_req[0], False)
                 continue
+            if self._pending_partials:
+                self._requested_partials(pos, t, float(o))
             hit = self._exit_check(pos, o, h, l)
             if hit is not None:
                 price, reason, ambiguous = hit
                 self._close(pos, t, price, reason, ambiguous)
-            elif pos.order.trail is not None:
-                self._trail(pos, t, h, l)
+            else:
+                if pos.order.trail is not None:
+                    self._trail(pos, t, h, l)
+                if pos.order.manage is not None and pos.order.manage.active and pid in self._positions:
+                    self._manage(pos, t, h, l, c)
         # 2) fills
         for oid in list(self._orders):
             working = self._orders.get(oid)
@@ -587,6 +618,11 @@ class SystemSession:
             old = best.get(m.position_id)
             if old is None or (m.sl - old.sl) * side_sign(pos_m.order.side) > 0:
                 best[m.position_id] = m
+        for pid_be in self._be_pending:
+            pos_be = self._positions.get(pid_be)
+            if pos_be is not None:
+                pos_be.be_done = True  # its break-even move (or a tighter one) is applied below; once per position
+        self._be_pending = set()
         for m in best.values():
             self._move_sl(m, t)
         self._last_bar = (t, float(c))
@@ -650,7 +686,7 @@ class SystemSession:
         pos = _OpenPosition(position_id=self._next_position_id, order=order, placed_ns=working.placed_ns,
                             activated_ns=working.activated_ns, entry_ns=t, entry_price=float(price), sl=sl, tp=tp,
                             spread_price=spread_price, spread_source=source, gap_fill=gap, entry_seq=self._seq,
-                            initial_risk_usd=risk, initial_sl=sl, initial_tp=tp)
+                            initial_risk_usd=risk, initial_sl=sl, initial_tp=tp, volume=float(order.volume))
         self._next_position_id += 1
         self._positions[pos.position_id] = pos
         self.max_concurrent = max(self.max_concurrent, len(self._positions))
@@ -699,11 +735,11 @@ class SystemSession:
             # one signal's open legs: weighted entry / initial SL; the excursion counts only bars since the members
             # last changed (a new leg moves the average: older highs/lows are not measured from it)
             members = [p for p in self._positions.values() if p.order.trail_group == group and p.initial_sl is not None]
-            vol = sum(p.order.volume for p in members)
+            vol = sum(p.volume for p in members)
             if vol <= EPS:
                 return
-            entry = sum(p.entry_price * p.order.volume for p in members) / vol
-            r_dist = abs(entry - sum(p.initial_sl * p.order.volume for p in members) / vol)  # type: ignore[operator]
+            entry = sum(p.entry_price * p.volume for p in members) / vol
+            r_dist = abs(entry - sum(p.initial_sl * p.volume for p in members) / vol)  # type: ignore[operator]
             ids = tuple(sorted(p.position_id for p in members))
             seen = self._group_best.get(group)
             best_price = h if buy else l
@@ -746,19 +782,24 @@ class SystemSession:
         ambiguous = bool(ambiguous)  # numpy comparisons yield numpy.bool_
         price = float(price)
         order = pos.order
-        gross, spread_cost, comm, net = self.costs.pnl(order.side, pos.entry_price, price, order.volume,
+        partly = abs(pos.volume - order.volume) > EPS  # a partial close took some volume earlier
+        gross, spread_cost, comm, net = self.costs.pnl(order.side, pos.entry_price, price, pos.volume,
                                                        pos.spread_price)
+        risk = pos.initial_risk_usd
+        if partly and risk is not None:
+            risk = risk * pos.volume / order.volume
         self._seq += 1
         trade = TradeRecord(
             trade_id=len(self.trades) + 1, order_id=order.order_id, tag=order.tag, ref=order.ref, side=order.side,
-            volume=order.volume, placed_at=_ts(pos.placed_ns),
+            volume=pos.volume, placed_at=_ts(pos.placed_ns),
             activated_at=None if pos.activated_ns is None else _ts(pos.activated_ns),
             entry_time=_ts(pos.entry_ns), entry_price=pos.entry_price, sl=pos.sl, tp=pos.tp, exit_time=_ts(t),
             exit_price=float(price), exit_reason=reason, gross_pnl=gross, spread_cost=spread_cost, commission=comm,
             net_pnl=net, ambiguous=ambiguous, gap_fill=pos.gap_fill, entry_spread_price=pos.spread_price,
             spread_source=pos.spread_source,  # type: ignore[arg-type]
-            entry_seq=pos.entry_seq, exit_seq=self._seq, meta=dict(order.meta), initial_risk_usd=pos.initial_risk_usd,
-            initial_sl=pos.initial_sl, initial_tp=pos.initial_tp,
+            entry_seq=pos.entry_seq, exit_seq=self._seq,
+            meta={**dict(order.meta), "rest_after_partial": True} if partly else dict(order.meta),
+            initial_risk_usd=risk, initial_sl=pos.initial_sl, initial_tp=pos.initial_tp,
             max_favorable_r=round(pos.best_r, 4) if order.trail is not None else None, trail_steps=pos.trail_steps)
         self.trades.append(trade)
         balance_before = self.balance
@@ -774,9 +815,166 @@ class SystemSession:
         if self._dev:
             logger.debug("exit %s %s @ %.5f reason=%s ambiguous=%s gross=%.2f net=%.2f tag=%s ref=%s",
                          order.order_id, order.side, price, reason, ambiguous, gross, net, order.tag, order.ref)
+        if self._pending_partials:
+            self._pending_partials = [x for x in self._pending_partials if x[0].position_id != pos.position_id]
+        if order.manage_group is not None and reason == order.tp_reason:
+            self._be_after_tp(pos)
         self._emit(Exited(order_id=order.order_id, position_id=pos.position_id, time=_ts(t), price=float(price),
                           reason=reason, side=order.side, tag=order.tag, ref=order.ref, net_pnl=net,
                           ambiguous=ambiguous), t)
+
+    # ------------------------------------------------------------------------- P12 automatic management
+    def _requested_partials(self, pos: _OpenPosition, t: int, o: float) -> None:
+        """``ClosePartial`` actions that are due for ``pos``: closed at the bar OPEN (before its SL/TP checks)."""
+        due = [(a, ns) for a, ns in self._pending_partials if a.position_id == pos.position_id and ns <= t]
+        if not due:
+            return
+        self._pending_partials = [x for x in self._pending_partials if x not in due]
+        for action, _ in due:
+            if pos.position_id not in self._positions:
+                return
+            self._close_part(pos, t, o, float(action.volume), action.reason, float(action.min_lot))
+
+    def _close_part(self, pos: _OpenPosition, t: int, price: float, volume: float, reason: str, min_lot: float,
+                    step: float = 0.01) -> bool:
+        """Close ``volume`` lots of ``pos`` at ``price``; False (nothing done) when it would leave < ``min_lot``."""
+        volume = round(math.floor(volume / step + 1e-9) * step, 8)
+        rest = round(pos.volume - volume, 8)
+        if volume < min_lot - EPS or rest < min_lot - EPS:
+            if self._dev:
+                logger.debug("partial close of %s pos %d skipped: %.2f of %.2f lot leaves too little (min %.2f)",
+                             pos.order.order_id, pos.position_id, volume, pos.volume, min_lot)
+            return False
+        order = pos.order
+        gross, spread_cost, comm, net = self.costs.pnl(order.side, pos.entry_price, float(price), volume,
+                                                       pos.spread_price)
+        self._seq += 1
+        risk = None if pos.initial_risk_usd is None else pos.initial_risk_usd * volume / order.volume
+        self.trades.append(TradeRecord(
+            trade_id=len(self.trades) + 1, order_id=order.order_id, tag=order.tag, ref=order.ref, side=order.side,
+            volume=volume, placed_at=_ts(pos.placed_ns),
+            activated_at=None if pos.activated_ns is None else _ts(pos.activated_ns),
+            entry_time=_ts(pos.entry_ns), entry_price=pos.entry_price, sl=pos.sl, tp=pos.tp, exit_time=_ts(t),
+            exit_price=float(price), exit_reason=reason, gross_pnl=gross, spread_cost=spread_cost, commission=comm,
+            net_pnl=net, ambiguous=False, gap_fill=pos.gap_fill, entry_spread_price=pos.spread_price,
+            spread_source=pos.spread_source,  # type: ignore[arg-type]
+            entry_seq=pos.entry_seq, exit_seq=self._seq, meta={**dict(order.meta), "partial": True},
+            initial_risk_usd=risk, initial_sl=pos.initial_sl, initial_tp=pos.initial_tp,
+            max_favorable_r=round(pos.best_r, 4) if order.trail is not None else None, trail_steps=pos.trail_steps))
+        pos.volume = rest
+        balance_before = self.balance
+        self.balance += net
+        stop = self.guard.on_exit(_day(t), net, balance_before)
+        if stop is not None:
+            for oid in list(self._orders):
+                self._cancel(oid, t, CANCEL_ACCOUNT_GUARD)
+        if self._dev:
+            logger.debug("partial close %s pos %d at %s: %.2f lot @ %.5f (%s) net %.2f, %.2f lot left", order.order_id,
+                         pos.position_id, _ts(t), volume, price, reason, net, rest)
+        self._emit(PartialClosed(order_id=order.order_id, position_id=pos.position_id, time=_ts(t), price=float(price),
+                                 volume=volume, remaining=rest, reason=reason, side=order.side, tag=order.tag,
+                                 ref=order.ref, net_pnl=net), t)
+        return True
+
+    def _group_members(self, group: str | None, pos: _OpenPosition) -> list[_OpenPosition]:
+        if group is None:
+            return [pos]
+        return [p for p in self._positions.values() if p.order.manage_group == group and p.initial_sl is not None
+                and p.order.manage is not None]
+
+    def _be_level(self, pos: _OpenPosition, members: list[_OpenPosition]) -> tuple[float, float, float]:
+        """``(entry, R, SL)`` of the break-even move: own entry, or the members' volume-weighted entry (group)."""
+        m = pos.order.manage
+        assert m is not None and pos.initial_sl is not None
+        vol = sum(p.volume for p in members)
+        entry = sum(p.entry_price * p.volume for p in members) / vol
+        r_dist = abs(entry - sum(p.initial_sl * p.volume for p in members) / vol)  # type: ignore[operator]
+        lock = m.be_lock * r_dist if m.be_lock_in_r else m.be_lock
+        sign = side_sign(pos.order.side)
+        return entry, r_dist, round(entry + sign * lock, self.costs.digits)
+
+    def _queue_be(self, members: list[_OpenPosition], sl: float, reached_r: float, level: float, close: float | None,
+                  t: int) -> bool:
+        """Queue the break-even SL for ``members`` (end of bar). False when it is not behind the market (``close``)."""
+        sign = side_sign(members[0].order.side)
+        if close is not None and (close - sl) * sign <= EPS:
+            if self._dev:
+                logger.debug("break-even %.5f not set at %s: the close %.5f is not beyond it (retried next bar)", sl,
+                             _ts(t), close)
+            return False
+        for p in members:
+            if p.be_done:
+                continue
+            action = ModifyPosition(p.position_id, sl, reached_r=reached_r, level=level)
+            if self._in_bar:
+                self._pending_sl.append(action)
+                self._be_pending.add(p.position_id)
+            else:
+                p.be_done = True
+                self._move_sl(action, t)
+        return True
+
+    def _be_after_tp(self, closed: _OpenPosition) -> None:
+        """A position closed at its take-profit: the other open members of its group get the break-even SL."""
+        group = closed.order.manage_group
+        if group is None:
+            return
+        others = [p for p in self._group_members(group, closed)
+                  if p.order.manage is not None and p.order.manage.be_after_tp and not p.be_done]
+        if not others:
+            return
+        t = int(self._last_bar[0]) if self._last_bar is not None else self._start_ns
+        if others[0].order.manage.be_group:  # type: ignore[union-attr]
+            _, _, sl = self._be_level(others[0], others)
+            self._queue_be(others, sl, 0.0, float(closed.tp or sl), None, t)
+        else:
+            for p in others:
+                _, _, sl = self._be_level(p, [p])
+                self._queue_be([p], sl, 0.0, float(closed.tp or sl), None, t)
+        if self._dev:
+            logger.debug("break-even after the TP of %s: %d member(s) of %s", closed.order.order_id, len(others), group)
+
+    def _manage(self, pos: _OpenPosition, t: int, h: float, l: float, c: float) -> None:  # noqa: E741
+        """P12 rules of one surviving position after the exits of bar ``t`` (see :class:`Management`)."""
+        m = pos.order.manage
+        assert m is not None
+        if t <= pos.entry_ns or pos.initial_sl is None:
+            return  # never on the entry bar
+        buy = pos.order.side == "buy"
+        sign = 1 if buy else -1
+        bar_best = h if buy else l
+        pos.best_px = bar_best if pos.best_px is None else (max(pos.best_px, h) if buy else min(pos.best_px, l))
+        best = pos.best_px
+        r_own = abs(pos.entry_price - pos.initial_sl)
+        digits = self.costs.digits
+        # 1) partial close at the bar close, once the trigger was reached
+        if m.partial and not pos.partial_done:
+            trigger = (pos.entry_price + sign * m.partial_at_r * r_own if m.partial_at_r is not None
+                       else pos.entry_price + sign * float(m.partial_at_price or 0.0))
+            if (best - trigger) * sign >= -EPS and (m.partial_at_r is None or r_own > EPS):
+                pos.partial_done = True
+                self._close_part(pos, t, float(c), pos.volume * m.partial_share, EXIT_PARTIAL, m.min_lot, m.lot_step)
+        if pos.position_id not in self._positions:
+            return
+        # 2) break-even with a locked profit, once the trigger (R) was reached
+        if m.be_trigger_r is not None and not pos.be_done and pos.position_id not in self._be_pending:
+            members = self._group_members(pos.order.manage_group, pos) if m.be_group else [pos]
+            members = [p for p in members if p.position_id not in self._be_pending]
+            if members:
+                entry, r_dist, sl = self._be_level(pos, members)
+                group_best = best if not m.be_group else (max if buy else min)(
+                    [p.best_px if p.best_px is not None else p.entry_price for p in members] + [bar_best])
+                if r_dist > EPS and (group_best - entry) * sign >= m.be_trigger_r * r_dist - EPS:
+                    self._queue_be(members, sl, float(m.be_trigger_r),
+                                   round(entry + sign * m.be_trigger_r * r_dist, digits), float(c), t)
+        # 3) price-distance trailing (fixed $ or ATR-based distances)
+        if m.trailing and (best - pos.entry_price) * sign >= float(m.trail_start or 0.0) - EPS:
+            new_sl = round(best - sign * float(m.trail_distance or 0.0), digits)
+            improve = math.inf if pos.sl is None else (new_sl - pos.sl) * sign
+            if improve > EPS and improve >= m.trail_min_move - EPS and (c - new_sl) * sign > EPS:
+                reached = (best - pos.entry_price) * sign / r_own if r_own > EPS else 0.0
+                self._pending_sl.append(ModifyPosition(pos.position_id, new_sl, reached_r=round(reached, 4),
+                                                       level=round(best, digits)))
 
 
 __all__ = ["EPS", "SystemSession", "time_ns"]

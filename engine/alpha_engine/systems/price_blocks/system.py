@@ -57,6 +57,16 @@ touch a limit that is already in the terminal:
   is withdrawn when a filled leg 1 closes (same rule as the edge2 ladder);
 * after a fill everything is the Live 3 management (trail, invalidation exit, one result per signal).
 
+Version 16 (P12, user 2026-12-23: "fully automatic"), all off by default and in every preset:
+
+* ``ladder_split`` (risk-based volume only): ``equal_risk`` / ``equal_lots`` / ``custom`` (lot weights ``ladder_w1..3``)
+  share the signal's ``risk_pct`` over the legs that are actually placed (edge2, edge_mid3, step2, pending) so the total
+  planned risk stays the configured risk (:mod:`alpha_engine.systems.ladder_split`); ``preset`` = the old shares;
+* automatic break-even with a locked profit (``be_trigger`` r / tp / r_or_tp, ``be_lock`` in $ / pips / R, ``be_scope``
+  single / group), partial close (``partial_close`` r / price, ``partial_share``) and a price or ATR trail
+  (``trail_kind``) -- executed by the core (:class:`~alpha_engine.systems.orders.Management`) and in live trading through
+  the same events (``Modified``, ``PartialClosed``) under the one session permission.
+
 Worked example (balance 2500, risk 2 % = 50 USD, share 0.4, block 3801/3800, sl_buffer 2.5): close 3803.20 (2.20
 <= 3.00 from 3801) -> buy limit 3801.00, SL 3797.50, 20 USD / (3.50 x 100) = 0.057 -> 0.05 lot; buy limit 3800.00,
 SL 3797.50, 30 USD / (2.50 x 100) = 0.12 lot. A later close 3806.10 (5.10 > 5.00) with nothing filled withdraws both.
@@ -99,11 +109,14 @@ from ..orders import (
     Exited,
     Expired,
     Filled,
+    Management,
     Modified,
     ModifyPosition,
+    PartialClosed,
     PlaceOrder,
     RTrail,
 )
+from ..ladder_split import SPLIT_MODES, split_volumes
 from .inputs import BlockSet, PriceBlock, combine_block_sets, load_block_set
 from .state import BlockState, ExitPart, BreakDir, PriceBlocksState
 
@@ -314,6 +327,39 @@ SCHEMA = ParamSchema([
               label_fa="خروج چندبخشی: بالا رفتن حد ضرر با هر حد سود",
               description_fa="بعد از حد سود بخش اول، حد ضرر بقیه به نقطه ورود می‌رود؛ بعد از هر بخش بعدی، به حد سود "
                              "بخش قبلی"),
+    # v16 (P12, 2026-12-23): automatic management + how a multi-leg entry shares the signal's risk; all off by default
+    ParamSpec(name="ladder_split", type="choice", default="preset", choices=SPLIT_MODES,
+              label_fa="تقسیم حجم ورود پله‌ای",
+              description_fa="preset = سهم‌های خود هر روش (مثلا ۵۰/۵۰ یا ۴۰/۶۰)؛ equal_risk = ریسک برابر؛ equal_lots = "
+                             "لات برابر؛ custom = نسبت لات با وزن‌ها. ریسک کل سیگنال همان ریسک تنظیم‌شده می‌ماند"),
+    ParamSpec(name="ladder_w1", type="float", default=1.0, min=0.0, max=100.0, label_fa="وزن لات پله ۱ (custom)"),
+    ParamSpec(name="ladder_w2", type="float", default=1.0, min=0.0, max=100.0, label_fa="وزن لات پله ۲ (custom)"),
+    ParamSpec(name="ladder_w3", type="float", default=1.0, min=0.0, max=100.0, label_fa="وزن لات پله ۳ (custom)"),
+    ParamSpec(name="be_trigger", type="choice", default="off", choices=("off", "r", "tp", "r_or_tp"),
+              label_fa="ریسک‌فری خودکار",
+              description_fa="off = خاموش؛ r = وقتی قیمت به «ریسک‌فری در (R)» رسید؛ tp = وقتی بخش دیگری از همان سیگنال "
+                             "به حد سود خورد؛ r_or_tp = هر کدام زودتر"),
+    ParamSpec(name="be_at_r", type="float", default=1.0, min=0.05, max=100.0, label_fa="ریسک‌فری در (R)"),
+    ParamSpec(name="be_lock", type="float", default=0.0, min=0.0, max=1000.0, label_fa="سود قفل‌شده در ریسک‌فری"),
+    ParamSpec(name="be_lock_unit", type="choice", default="price", choices=("price", "pips", "r"),
+              label_fa="واحد سود قفل‌شده", description_fa="price = دلار قیمت؛ pips = پیپ (× اندازه پیپ)؛ r = ضریب R"),
+    ParamSpec(name="be_scope", type="choice", default="single", choices=("single", "group"),
+              label_fa="ریسک‌فری تکی یا گروهی",
+              description_fa="single = هر پوزیشن از ورود خودش؛ group = همه پوزیشن‌های باز سیگنال از میانگین وزنی ورود"),
+    ParamSpec(name="partial_close", type="choice", default="off", choices=("off", "r", "price"),
+              label_fa="بستن بخشی خودکار", description_fa="off = خاموش؛ r = در «بستن بخشی در» R؛ price = در همین فاصله دلاری"),
+    ParamSpec(name="partial_at", type="float", default=1.0, min=0.05, max=1000.0, label_fa="بستن بخشی در (R یا دلار)"),
+    ParamSpec(name="partial_share", type="float", default=0.5, min=0.05, max=0.95, label_fa="سهم بستن بخشی"),
+    ParamSpec(name="trail_kind", type="choice", default="off", choices=("off", "atr", "price"),
+              label_fa="حد ضرر متحرک با فاصله",
+              description_fa="off = خاموش؛ atr = شروع و فاصله ضریب ATR کندل‌های بسته M15 در لحظه سیگنال؛ price = دلار قیمت"),
+    ParamSpec(name="trail_start", type="float", default=1.0, min=0.0, max=1000.0,
+              label_fa="شروع حد ضرر متحرک (ضریب ATR یا دلار سود)"),
+    ParamSpec(name="trail_distance", type="float", default=1.0, min=0.01, max=1000.0,
+              label_fa="فاصله حد ضرر متحرک (ضریب ATR یا دلار)"),
+    ParamSpec(name="trail_atr_period", type="int", default=14, min=2, max=500, label_fa="دوره ATR (کندل M15)"),
+    ParamSpec(name="trail_min_move", type="float", default=0.10, min=0.0, max=100.0,
+              label_fa="کمترین جابه‌جایی حد ضرر متحرک (دلار)"),
     *ACCOUNT_PARAM_SPECS,
 ])
 
@@ -491,7 +537,7 @@ PRESET_HINTS_FA: dict[str, str] = {
 
 class PriceBlocksSystem(TradingSystem):
     name: ClassVar[str] = "price_blocks"
-    version: ClassVar[int] = 15
+    version: ClassVar[int] = 16
     title_fa: ClassVar[str] = "بلوک‌های قیمتی طلا"
     description_fa: ClassVar[str] = (
         "برگشت از بلوک با Limit (S1) و پولبک بعد از شکست با close کندل M15 (S2). حد ضرر و حد سود ثابت، "
@@ -701,6 +747,41 @@ class PriceBlocksSystem(TradingSystem):
             out.append(f"حد ضرر و سود پله‌ای: با هر {float(params['trail_step_r']):g}R حرکت به سود، حد ضرر به آخرین پله منهای "
                        f"{float(params['trail_lock_lag_r']):g}R می‌رود (در 0.5R = نقطه ورود)؛ {tp}. سطح جدید از کندل M1 بعد "
                        "فعال است (ترتیب high/low داخل کندل معلوم نیست). خروج با حد ضرر جابه‌جاشده: TRAIL.")
+        if _split_on(params) and (ladder != "single" or params["entry_mode"] == "pending"):
+            out.append({"equal_risk": "تقسیم حجم پله‌ها: ریسک برابر برای هر پله",
+                        "equal_lots": "تقسیم حجم پله‌ها: لات برابر برای همه پله‌ها",
+                        "custom": f"تقسیم حجم پله‌ها: نسبت لات {float(params['ladder_w1']):g} : "
+                                  f"{float(params['ladder_w2']):g} : {float(params['ladder_w3']):g}"}[params["ladder_split"]]
+                       + f"؛ جمع ریسک همه پله‌ها (تا حد ضرر هر پله، با ورود تخمینی) = {float(params['risk_pct']):g}٪ "
+                         "موجودی، و فقط با گرد شدن حجم به پایین کمتر می‌شود. پله‌ای که گذاشته نمی‌شود از تقسیم کنار می‌رود.")
+        if _manage_on(params):
+            out.append("مدیریت خودکار (نسخه ۱۶): فقط بعد از کندل ورود و بعد از بررسی حد ضرر و سود همان کندل M1؛ اگر یک کندل "
+                       "هم حد ضرر و هم شرط را لمس کند، اول حد ضرر. جابه‌جایی حد ضرر از کندل بعد فعال است و هرگز عقب نمی‌رود.")
+            if params.get("be_trigger", "off") != "off":
+                unit = {"price": "دلار", "pips": "پیپ", "r": "R"}[str(params["be_lock_unit"])]
+                when = {"r": f"وقتی قیمت به {float(params['be_at_r']):g}R رسید",
+                        "tp": "وقتی بخش دیگری از همان سیگنال به حد سود خورد",
+                        "r_or_tp": f"در {float(params['be_at_r']):g}R یا بعد از حد سود بخش دیگر، هر کدام زودتر"}[
+                    str(params["be_trigger"])]
+                out.append(f"ریسک‌فری خودکار: {when}، حد ضرر به ورود + {float(params['be_lock']):g} {unit} می‌رود "
+                           + ("(گروهی: از میانگین وزنی ورود پوزیشن‌های باز سیگنال، برای همه یکی). " if params["be_scope"] ==
+                              "group" else "(از ورود خود هر پوزیشن). ")
+                           + "اگر close کندل هنوز آن طرف این سطح نباشد، در کندل‌های بعد دوباره امتحان می‌شود.")
+            if params.get("partial_close", "off") != "off":
+                at = (f"{float(params['partial_at']):g}R" if params["partial_close"] == "r"
+                      else f"{float(params['partial_at']):g} دلار سود قیمتی")
+                out.append(f"بستن بخشی خودکار: وقتی مسیر قیمت به {at} رسید، {float(params['partial_share']) * 100:.0f}٪ حجم "
+                           "باز در close همان کندل M1 بسته می‌شود (همان قیمتی که اجرای لایو بعد از بسته شدن کندل می‌بیند)؛ "
+                           "یک بار برای هر پوزیشن، و اگر بخش یا باقی‌مانده کمتر از حداقل حجم شود انجام نمی‌شود. سود قطعی "
+                           "همان بخش در نتیجه یک سیگنال حساب می‌شود.")
+            if params.get("trail_kind", "off") != "off":
+                if params["trail_kind"] == "atr":
+                    what = (f"{float(params['trail_start']):g}× و {float(params['trail_distance']):g}× ATR "
+                            f"({int(params['trail_atr_period'])} کندل بسته M15 در لحظه سیگنال، برای همان پوزیشن ثابت)")
+                else:
+                    what = f"{float(params['trail_start']):g} و {float(params['trail_distance']):g} دلار"
+                out.append(f"حد ضرر متحرک با فاصله: شروع و فاصله {what}؛ بعد از رسیدن سود به «شروع»، حد ضرر پشت بهترین "
+                           f"قیمت با «فاصله» حرکت می‌کند، با کمترین گام {float(params['trail_min_move']):g} دلار.")
         if params["daily_loss_limit"]:
             rules = [f"{int(params[k])} {label}" for k, label in
                      (("max_consecutive_losses", "ضرر پشت‌سرهم"), ("max_daily_losses", "ضرر در یک روز UTC"))
@@ -738,6 +819,8 @@ class PriceBlocksSystem(TradingSystem):
         now = ctx.now
         actions: list[Action] = []
         state.last_balance = ctx.balance
+        if p.get("trail_kind", "off") == "atr":
+            state.last_atr = _closed_atr(ctx, int(p["trail_atr_period"]))
 
         live: list[BlockState] = []
         broke_now: set[str] = set()
@@ -916,6 +999,8 @@ class PriceBlocksSystem(TradingSystem):
             actions = actions[:n_before] + _exit_parts(state, actions[n_before:])
         elif p.get("split_enabled"):
             actions = actions[:n_before] + _split_orders(state, actions[n_before:])
+        if _manage_on(p):
+            actions = actions[:n_before] + _attach_manage(state, actions[n_before:], now)
         if cap > 0:
             state.day_signals[day_key] = used + _new_signals(actions[n_before:])
         if dev:
@@ -993,10 +1078,18 @@ class PriceBlocksSystem(TradingSystem):
         word = "Buy" if buy else "Sell"
         orders: list[PlaceOrder] = []
         signal_id: str | None = None
+        split = None
+        if _split_on(p):
+            split = _split_sizes(state, balance, [near_px - sl if buy else sl - near_px, far_px - sl if buy else sl - far_px],
+                                 [1, 2])
         for leg, (price, leg_share, where) in enumerate(((near_px, share, "لبه نزدیک"),
                                                           (far_px, 1.0 - share, "لبه دور")), 1):
             distance = price - sl if buy else sl - price
-            volume, size_meta = _size(state, balance, leg_share, distance)
+            if split is not None:
+                volume, size_meta = split[leg - 1]
+                size_meta = {**size_meta, "ladder_split": p["ladder_split"]}
+            else:
+                volume, size_meta = _size(state, balance, leg_share, distance)
             order_id = state.next_order_id("S1", b.block_id)
             signal_id = signal_id or order_id
             orders.append(PlaceOrder(
@@ -1078,6 +1171,20 @@ class PriceBlocksSystem(TradingSystem):
             size_meta["risk_usd"] = round(est_distance * state.contract_size * volume, 2)
         else:
             volume, size_meta = _size(state, balance, legs[0][0], est_distance)
+        bs.split_vols = []
+        if _split_on(p) and len(legs) > 1 and sl is not None:
+            # v16 ladder_split: the legs that WILL be placed are known now, so the signal's risk is shared over them
+            if p["entry_ladder"] == "step2":
+                dists = [est_distance, est_distance - float(p["ladder_step"]) + float(p["ladder_sl_step"])]
+                legs_n = [1, 2]
+            else:
+                cands = self._ladder_candidates(state, bs, buy, close, sl, now, count=False)
+                dists = [est_distance] + [c[3] for c in cands]
+                legs_n = [1] + [c[0] for c in cands]
+            vols = _split_sizes(state, balance, dists, legs_n)
+            volume, size_meta = vols[0]
+            bs.split_vols = [v for v, _ in vols[1:]]
+            size_meta = {**size_meta, "ladder_split": p["ladder_split"]}
         order_id = state.next_order_id(tag, b.block_id)
         bs.pending_order, bs.pending_tag = order_id, tag
         bs.signal_id, bs.group_net, bs.pyramided, bs.ladder_orders, bs.ladder_positions = order_id, 0.0, False, [], []
@@ -1112,28 +1219,15 @@ class PriceBlocksSystem(TradingSystem):
         out: list[Action] = []
         if p["entry_ladder"] == "step2":
             return self._step2_leg(state, bs, first, close, now)
-        mid = round((b.upper + b.lower) / 2, state.digits)
-        for n, (share, where) in enumerate(legs[1:], start=2):
-            price = (b.upper if buy else b.lower) if where == "edge" else mid
-            gap = float(p.get("ladder_min_gap", 0.0))
-            if where == "edge" and gap > 0 and abs(close - price) < gap - EPS:
-                # the market is already at the edge: both legs would be one entry -> put this leg deeper (v6)
-                deeper = mid if p.get("ladder_near_to", "mid") == "mid" else (b.lower if buy else b.upper)
-                room = deeper - first.sl if buy else first.sl - deeper
-                if room >= float(p["min_risk"]) - EPS:
-                    if is_dev_mode():
-                        logger.debug("[%s] %s ladder leg %d: close %.2f within %.2f of edge %.2f -> %s %.2f",
-                                     state.variant, now, n, close, gap, price, p.get("ladder_near_to"), deeper)
-                    price, where = deeper, ("mid" if p.get("ladder_near_to", "mid") == "mid" else "far")
-                    state.skip("ladder_moved_deeper")
-            if (close <= price + EPS) if buy else (close >= price - EPS):
-                state.skip("ladder_wrong_side")
-                continue
-            distance = price - first.sl if buy else first.sl - price
-            if distance < float(p["min_risk"]) - EPS:
-                state.skip("ladder_risk_out_of_range")
-                continue
-            volume, size_meta = _size(state, balance, share, distance)
+        split = list(bs.split_vols) if _split_on(p) else None
+        bs.split_vols = []
+        for k, (n, share, price, distance, where) in enumerate(
+                self._ladder_candidates(state, bs, buy, close, first.sl, now, count=True)):
+            if split is not None and k < len(split):
+                volume, size_meta = _fixed_size(state, balance, split[k], distance)
+                size_meta["ladder_split"] = p["ladder_split"]
+            else:
+                volume, size_meta = _size(state, balance, share, distance)
             order_id = state.next_order_id(f"{first.tag}L{n}", b.block_id)
             bs.ladder_orders.append(order_id)
             if is_dev_mode():
@@ -1148,6 +1242,40 @@ class PriceBlocksSystem(TradingSystem):
                 trail=first.trail,
                 reason_fa=f"پله {n} سیگنال {first.order_id}: {first.side.capitalize()} Limit در {price:.2f} "
                           f"({ {'edge': 'لبه نزدیک', 'mid': 'وسط', 'far': 'لبه دور'}[where]} بلوک {b.block_id})"))
+        return out
+
+    def _ladder_candidates(self, state: PriceBlocksState, bs: BlockState, buy: bool, close: float, sl: float,
+                           now: pd.Timestamp, *, count: bool) -> list[tuple[int, float, float, float, str]]:
+        """Extra LIMIT legs (edge / middle) that pass the placement rules: ``(leg n, risk share, price, distance to
+        the SL, where)``. ``count`` = record the skip reasons (only on the call that really places the legs)."""
+        p = state.params
+        b = bs.block
+        out: list[tuple[int, float, float, float, str]] = []
+        mid = round((b.upper + b.lower) / 2, state.digits)
+        for n, (share, where) in enumerate(_legs(state)[1:], start=2):
+            price = (b.upper if buy else b.lower) if where == "edge" else mid
+            gap = float(p.get("ladder_min_gap", 0.0))
+            if where == "edge" and gap > 0 and abs(close - price) < gap - EPS:
+                # the market is already at the edge: both legs would be one entry -> put this leg deeper (v6)
+                deeper = mid if p.get("ladder_near_to", "mid") == "mid" else (b.lower if buy else b.upper)
+                room = deeper - sl if buy else sl - deeper
+                if room >= float(p["min_risk"]) - EPS:
+                    if is_dev_mode() and count:
+                        logger.debug("[%s] %s ladder leg %d: close %.2f within %.2f of edge %.2f -> %s %.2f",
+                                     state.variant, now, n, close, gap, price, p.get("ladder_near_to"), deeper)
+                    price, where = deeper, ("mid" if p.get("ladder_near_to", "mid") == "mid" else "far")
+                    if count:
+                        state.skip("ladder_moved_deeper")
+            if (close <= price + EPS) if buy else (close >= price - EPS):
+                if count:
+                    state.skip("ladder_wrong_side")
+                continue
+            distance = price - sl if buy else sl - price
+            if distance < float(p["min_risk"]) - EPS:
+                if count:
+                    state.skip("ladder_risk_out_of_range")
+                continue
+            out.append((n, share, price, distance, where))
         return out
 
     def _step2_leg(self, state: PriceBlocksState, bs: BlockState, first: PlaceOrder, close: float,
@@ -1166,6 +1294,10 @@ class PriceBlocksSystem(TradingSystem):
             return []
         step = float(p["lot_step"])
         volume = round(max(math.floor(first.volume * float(p["ladder_ratio"]) / step + 1e-9) * step, step), 2)
+        split = _split_on(p) and bool(bs.split_vols)
+        if split:
+            volume = _fixed_size(state, state.last_balance, bs.split_vols[0], distance)[0]
+        bs.split_vols = []
         risk_usd = distance * state.contract_size * volume
         order_id = state.next_order_id(f"{first.tag}L2", bs.block.block_id)
         bs.ladder_orders.append(order_id)
@@ -1181,7 +1313,7 @@ class PriceBlocksSystem(TradingSystem):
             meta={**_meta(state, bs.block, "confirm"), "risk_usd": round(risk_usd, 2),
                   "risk_pct_actual": round(risk_usd / state.last_balance * 100.0, 3) if state.last_balance else None,
                   "risk_warning": bool(first.meta.get("risk_warning")), "signal_id": first.order_id, "leg": 2,
-                  "legs": 2, "leg_at": "step"},
+                  "legs": 2, "leg_at": "step", **({"ladder_split": p["ladder_split"]} if split else {})},
             trail=first.trail, trail_group=first.trail_group,
             reason_fa=f"پله ۲ سیگنال {first.order_id}: {first.side.capitalize()} Limit در {price:.2f} "
                       f"({float(p['ladder_step']):g}$ عمیق‌تر از پله ۱)، حد ضرر {sl:.2f}")]
@@ -1242,6 +1374,9 @@ class PriceBlocksSystem(TradingSystem):
             return []
         if isinstance(event, Modified):
             return self._pyramid(state, bs, event)
+        if isinstance(event, PartialClosed):
+            bs.group_net += event.net_pnl  # locked profit: part of the signal's one result; the block stays busy
+            return []
         if isinstance(event, (Cancelled, Expired)):
             out: list[Action] = []
             primary = bs.pending_order == event.order_id
@@ -1313,7 +1448,7 @@ class PriceBlocksSystem(TradingSystem):
             logger.debug("[%s] %s pyramid add-on of %s at %.2fR (level %.2f): %s market vol %s sl %.2f", state.variant,
                          event.time, event.order_id, event.reached_r, event.level, event.side, volume, event.sl)
         _, tp_r, tp_reason = _take_profit(state, state.last_balance, None, float(p["rr"]))
-        return [PlaceOrder(
+        order = PlaceOrder(
             order_id=order_id, kind="MARKET", side=event.side, volume=volume, sl=event.sl,
             tp_r_multiple=(tp_r if tp_r is not None else float(p["rr"])) if p["use_tp"] else None, tp_reason=tp_reason,
             tag=event.tag,
@@ -1321,7 +1456,8 @@ class PriceBlocksSystem(TradingSystem):
             meta={**_meta(state, bs.block, "confirm"), **size_meta, "signal_id": bs.signal_id or event.order_id,
                   "leg": 2, "legs": 2, "leg_at": "pyramid"},
             reason_fa=f"افزودن هرمی به سیگنال {event.order_id}: قیمت به {event.reached_r:g}R رسید، حد ضرر پله ۱ "
-                      f"در {event.sl:.2f} (بدون ریسک)")]
+                      f"در {event.sl:.2f} (بدون ریسک)")
+        return _attach_manage(state, [order], event.time) if _manage_on(p) else [order]  # type: ignore[return-value]
 
     def _daily_loss(self, state: PriceBlocksState, day: Any, net_pnl: float, time: pd.Timestamp) -> list[Action]:
         """Count one finished signal (all its legs) in the daily loss cap (variant E)."""
@@ -1557,6 +1693,109 @@ def _size(state: PriceBlocksState, balance: float, share: float, distance: float
     risk_usd = distance * state.contract_size * volume
     return volume, {"risk_usd": round(risk_usd, 2), "risk_pct_actual": round(risk_usd / balance * 100.0, 3)
                     if balance > 0 else None, "risk_share": share, "risk_warning": warning}
+
+
+def _split_on(p: Mapping[str, Any]) -> bool:
+    """v16 ladder_split applies to risk-based volumes only (a fixed ``lot`` has no risk budget to share)."""
+    return p.get("ladder_split", "preset") != "preset" and p.get("sizing") == "risk"
+
+
+def _split_sizes(state: PriceBlocksState, balance: float, distances: list[float],
+                 legs: list[int]) -> list[tuple[float, dict[str, Any]]]:
+    """Volumes (floored to the lot step, min lot with a warning) of the legs ``legs`` (1-based numbers) of one
+    signal, sharing ``risk_pct`` % of ``balance`` by ``ladder_split`` (:mod:`alpha_engine.systems.ladder_split`)."""
+    p = state.params
+    weights = [float(p[f"ladder_w{min(n, 3)}"]) for n in legs]
+    budget = balance * float(p["risk_pct"]) / 100.0
+    raw = split_volumes(budget, distances, str(p["ladder_split"]), weights, state.contract_size)
+    if is_dev_mode():
+        logger.debug("[%s] ladder split %s budget %.2f distances %s weights %s -> raw %s", state.variant,
+                     p["ladder_split"], budget, [round(d, 2) for d in distances], weights,
+                     [round(v, 4) for v in raw])
+    return [_fixed_size(state, balance, v, d) for v, d in zip(raw, distances, strict=True)]
+
+
+def _fixed_size(state: PriceBlocksState, balance: float, raw_volume: float, distance: float) -> tuple[float, dict[str, Any]]:
+    """A raw volume floored to the lot step (below the minimum lot -> the minimum with ``risk_warning``)."""
+    p = state.params
+    step, min_lot = float(p["lot_step"]), float(p["min_lot"])
+    volume = round(math.floor(raw_volume / step + 1e-9) * step, 8)
+    warning = volume < min_lot - EPS
+    if warning:
+        volume = min_lot
+        state.skip("min_lot_warning")
+    volume = round(volume, 2)
+    risk_usd = distance * state.contract_size * volume
+    return volume, {"risk_usd": round(risk_usd, 2), "risk_pct_actual": round(risk_usd / balance * 100.0, 3)
+                    if balance > 0 else None, "risk_warning": warning}
+
+
+def _manage_on(p: Mapping[str, Any]) -> bool:
+    return (p.get("be_trigger", "off") != "off" or p.get("partial_close", "off") != "off"
+            or p.get("trail_kind", "off") != "off")
+
+
+def _management(state: PriceBlocksState) -> Management | None:
+    """The v16 automatic management rules of new orders (see :class:`~alpha_engine.systems.orders.Management`).
+
+    Units: ``be_lock`` in price $, pips (x ``pip_size``) or R; ``partial_at`` in R or price $; ``trail_start`` /
+    ``trail_distance`` in price $ or in multiples of the ATR (SMA of the true range over ``trail_atr_period`` CLOSED
+    M15 bars, measured at the signal's decision close and frozen for the position). Without an ATR yet (too few bars)
+    the ATR trail is left out of that signal (``skipped_orders["trail_atr_missing"]``)."""
+    p = state.params
+    kw: dict[str, Any] = {"lot_step": float(p["lot_step"]), "min_lot": float(p["min_lot"]),
+                          "trail_min_move": float(p["trail_min_move"])}
+    be = str(p.get("be_trigger", "off"))
+    if be != "off":
+        unit = str(p["be_lock_unit"])
+        lock = float(p["be_lock"]) * (float(p["pip_size"]) if unit == "pips" else 1.0)
+        trigger = float(p["be_at_r"]) if be in ("r", "r_or_tp") else None
+        if unit == "r" and trigger is not None and lock >= trigger - EPS:
+            state.skip("be_lock_not_below_trigger")  # would put the SL at/above the trigger price: rule left out
+        else:
+            kw.update(be_trigger_r=trigger, be_after_tp=be in ("tp", "r_or_tp"), be_lock=lock,
+                      be_lock_in_r=unit == "r", be_group=p["be_scope"] == "group")
+    pc = str(p.get("partial_close", "off"))
+    if pc != "off":
+        kw["partial_share"] = float(p["partial_share"])
+        kw["partial_at_r" if pc == "r" else "partial_at_price"] = float(p["partial_at"])
+    tk = str(p.get("trail_kind", "off"))
+    if tk == "price":
+        kw.update(trail_start=float(p["trail_start"]), trail_distance=float(p["trail_distance"]))
+    elif tk == "atr":
+        atr = state.last_atr
+        if atr is None or not (atr > 0):
+            state.skip("trail_atr_missing")
+        else:
+            kw.update(trail_start=round(float(p["trail_start"]) * atr, 6),
+                      trail_distance=round(float(p["trail_distance"]) * atr, 6))
+    m = Management(**kw)
+    return m if m.active else None
+
+
+def _attach_manage(state: PriceBlocksState, actions: list[Action], now: pd.Timestamp) -> list[Action]:
+    """Give every new order the management rules and its signal group (the legs/parts of one signal on one block at
+    one decision share the group: ``meta.signal_id``, else block + decision time)."""
+    out: list[Action] = []
+    for a in actions:
+        if not isinstance(a, PlaceOrder) or a.ref not in state.by_id:
+            out.append(a)
+            continue
+        m = _management(state)
+        group = str((a.meta or {}).get("signal_id") or f"{a.ref}@{now.isoformat()}")
+        out.append(dataclasses.replace(a, manage=m, manage_group=group) if m is not None else a)
+    return out
+
+
+def _closed_atr(ctx: BarContext, period: int) -> float | None:
+    """SMA of the true range over the last ``period`` CLOSED decision bars (no look-ahead); None if too few bars."""
+    bars = ctx.bars(Timeframe.M15)
+    if len(bars) < period + 1:
+        return None
+    last = bars.iloc[-(period + 1):]
+    hi, lo, cl = last["high"].to_numpy(), last["low"].to_numpy(), last["close"].to_numpy()
+    tr = [max(hi[i] - lo[i], abs(hi[i] - cl[i - 1]), abs(lo[i] - cl[i - 1])) for i in range(1, len(hi))]
+    return float(sum(tr) / len(tr))
 
 
 def _trail(state: PriceBlocksState) -> RTrail | None:

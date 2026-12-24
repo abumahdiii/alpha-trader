@@ -4,7 +4,10 @@
 the executor process (:mod:`alpha_engine.trade_executor`) what to do. This module has no access to a terminal.
 
 * a new order is sent AT ONCE (the virtual fill is only known one minute later);
-* ``Modified`` moves the SL/TP of the real position; ``Cancelled`` / ``Expired`` / ``Exited`` leave nothing of that
+* ``Modified`` moves the SL/TP of the real position (R-step trail, break-even, price/ATR trail: all automatic);
+* ``PartialClosed`` (P12) closes the same SHARE of the real position: the executor is told the volume to KEEP
+  (real opened volume x virtual remaining / virtual volume), so a request repeated after a lost answer closes nothing
+  twice; ``Cancelled`` / ``Expired`` / ``Exited`` leave nothing of that
   order in the account (a limit is withdrawn, an open position closed). A real position that already closed at its own
   SL/TP is simply gone: later events of it are ignored;
 * not sent: an order that is already over in the same batch (data outage), one that is too old, or one whose price ran
@@ -38,7 +41,7 @@ import pandas as pd
 
 from .logging_setup import get_logger, is_dev_mode
 from .real_journal import ACCOUNT_KEYS, REASONS_FA, UNCLEAR, read_real, real_path
-from .systems.orders import Cancelled, Exited, Expired, Modified, PlaceOrder, side_sign
+from .systems.orders import Cancelled, Exited, Expired, Modified, PartialClosed, PlaceOrder, side_sign
 
 logger = get_logger(__name__)
 
@@ -157,6 +160,7 @@ class TradeBridge:
         self._base_deal = 0
         self._orders: dict[str, dict[str, Any]] = {}  # order id -> token, ticket, shift, side, state
         self._todo: dict[str, dict[str, Any]] = {}  # order id -> the move/close that still has to succeed
+        self._partials: dict[str, float] = {}  # order id -> real volume to KEEP after a virtual partial close (P12)
         self._wanted: dict[str, tuple[str, int | None]] = {}  # sent: token -> (order id, ticket), until it is closed
         self._trades: dict[str, dict[str, Any]] = {}  # order id -> last written result row
         self._alarms: set[str] = set()
@@ -350,7 +354,8 @@ class TradeBridge:
             if ref is not None and run > MAX_RUNAWAY_R * abs(ref - sl):
                 return self._skip(order, f"قیمت از لحظه سیگنال {run:.2f}$ جلو رفته است.", failed=True)
         token = "aw" + hashlib.sha256(f"{self._session}|{order.order_id}".encode()).hexdigest()[:10]
-        rec = {"token": token, "ticket": None, "shift": 0.0, "side": order.side, "state": "unknown"}
+        rec = {"token": token, "ticket": None, "shift": 0.0, "side": order.side, "state": "unknown",
+               "virtual": float(order.volume), "real": None}
         self._orders[order.order_id] = rec  # known before it is sent: a lost answer is cleaned up by its token
         answer = self._request({"op": "open", "token": token, "order_id": order.order_id, "kind": order.kind,
                                 "side": order.side, "volume": order.volume, "price": order.price, "sl": sl, "tp": tp,
@@ -364,7 +369,8 @@ class TradeBridge:
                 self._orders.pop(order.order_id)
             return self._skip(order, str(answer.get("error_fa")), alarm=True, failed=True)
         self._wanted[token] = (order.order_id, answer["ticket"])
-        rec.update(ticket=answer["ticket"], shift=answer["shift"], state=answer["state"])
+        rec.update(ticket=answer["ticket"], shift=answer["shift"], state=answer["state"],
+                   real=float(answer.get("volume") or order.volume))
         self._counts["sent"] += 1
         what = "سفارش Limit گذاشته شد" if answer["state"] == "placed" else "پوزیشن باز شد"
         tp_text = f"، TP {answer['tp']:g}" if answer.get("tp") else ""
@@ -376,11 +382,39 @@ class TradeBridge:
             return
         if isinstance(event, (Exited, Cancelled, Expired)):
             self._todo[event.order_id] = {"op": "flat"}
+            self._partials.pop(event.order_id, None)
+        elif isinstance(event, PartialClosed):
+            if self._todo.get(event.order_id, {}).get("op") == "flat":
+                return
+            rec = self._orders[event.order_id]
+            real = float(rec.get("real") or rec.get("virtual") or 0.0)
+            virtual = float(rec.get("virtual") or 0.0)
+            if real > 0 and virtual > 0:
+                self._partials[event.order_id] = round(real * float(event.remaining) / virtual, 8)
         elif isinstance(event, Modified) and self._todo.get(event.order_id, {}).get("op") != "flat":
             self._todo[event.order_id] = {"op": "modify", "sl": event.sl, "tp": event.tp}
 
     def _retry(self) -> None:
-        """Carry out every move/close that is due; what fails stays for the next poll."""
+        """Carry out every partial close, move and close that is due; what fails stays for the next poll."""
+        for order_id, keep in list(self._partials.items()):
+            rec = self._orders.get(order_id)
+            if rec is None or self._todo.get(order_id, {}).get("op") == "flat":
+                self._partials.pop(order_id, None)
+                continue
+            answer = self._request({"op": "partial", "order_id": order_id, "token": rec["token"],
+                                    "ticket": rec["ticket"], "keep": keep})
+            if not answer.get("ok"):
+                if not answer.get("retry", True):
+                    self._partials.pop(order_id, None)  # refused for good (e.g. the rest would be below the minimum)
+                if f"{order_id}partial" not in self._alarms:
+                    self._alarms.add(f"{order_id}partial")
+                    self._say("بستن بخشی انجام نشد", f"{order_id}: {answer.get('error_fa')}", True)
+                continue
+            del self._partials[order_id]
+            if answer.get("state") == "partial":
+                rec["real"] = float(answer.get("volume") or keep)
+                self._say(f"بخشی از پوزیشن بسته شد: {rec['side'].capitalize()} {answer.get('closed_volume', 0):g} لات",
+                          f"قیمت {answer.get('price', 0):g}؛ {answer.get('volume', keep):g} لات باز ماند", False)
         for order_id, job in list(self._todo.items()):
             rec = self._orders[order_id]
             answer = self._request({**job, "order_id": order_id, "token": rec["token"], "ticket": rec["ticket"],
