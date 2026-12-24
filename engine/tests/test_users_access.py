@@ -55,6 +55,16 @@ def login(client: TestClient, name: str, password: str = PASSWORD) -> dict[str, 
     return {"X-CSRF-Token": client.cookies[CSRF_COOKIE]}
 
 
+def all_routes(routes: list[Any]) -> list[Any]:
+    """Every route, also inside routers added with ``include_router`` (FastAPI >= 0.14x keeps them in an
+    ``_IncludedRouter`` entry instead of copying them into ``app.routes``)."""
+    out: list[Any] = []
+    for r in routes:
+        inner = getattr(r, "original_router", None)
+        out.extend(all_routes(list(inner.routes)) if inner is not None else [r])
+    return out
+
+
 def concrete(path: str) -> str:
     return re.sub(r"\{[^}]+\}", "1", path)
 
@@ -65,7 +75,7 @@ def test_every_registered_route_is_denied_without_the_right_role(accounts) -> No
     client, auth = accounts()
     make_user(auth.store, "boss", "admin")
     make_user(auth.store, "ali")
-    routes = [(r.path, sorted(r.methods - {"HEAD"})) for r in client.app.routes
+    routes = [(r.path, sorted(r.methods - {"HEAD"})) for r in all_routes(client.app.routes)
               if isinstance(r, (APIRoute, Route)) and r.methods]
     assert len(routes) > 60  # the whole app, P7 routes included
     public, user_ok, admin_only = [], [], []
@@ -93,7 +103,7 @@ def test_every_registered_route_is_denied_without_the_right_role(accounts) -> No
     admin_paths = {p for p, _ in admin_only}
     assert {"/", "/admin", "/admin/users", "/api/status", "/api/settings", "/api/events", "/api/consoles",
             "/api/trade/enable", "/api/session/start", "/api/telegram", "/api/backtests", "/api/admin/users",
-            "/api/admin/plans", "/api/openapi.json"} <= admin_paths
+            "/api/admin/plans", "/api/openapi.json", "/api/report", "/api/report.csv"} <= admin_paths
 
 
 def test_unlisted_paths_default_to_admin() -> None:

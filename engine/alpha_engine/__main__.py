@@ -12,6 +12,7 @@ import sys
 WORKER_FLAG = "--plugin-worker"
 PLUGIN_CHECK_FLAG = "--plugin-check"
 CONSOLE_PROBE_FLAG = "--console-probe"  # read-only account type of one running MT5 console (consoles.py)
+DEALS_READ_FLAG = "--deals-read"  # read-only deal history of one running console for the report (account_history.py)
 TRADE_WORKER_FLAG = "--trade-worker"  # order executor of a permitted live session (trade_executor.py), started by it
 
 # The sandboxed plugin worker (alpha_engine/plugins/worker.py) must start with nothing but the standard library
@@ -85,6 +86,13 @@ def main(argv: list[str] | None = None) -> int:
         from .consoles import probe_child
 
         return probe_child(args[1])
+    if args[:1] == [DEALS_READ_FLAG]:
+        if len(args) != 3:
+            print(f"usage: {DEALS_READ_FLAG} path/to/terminal64.exe FROM_EPOCH", file=sys.stderr)
+            return 2
+        from .account_history import deals_child
+
+        return deals_child(args[1], args[2])
     if args[:1] == [TRADE_WORKER_FLAG]:
         if len(args) != 2:
             print(f"usage: {TRADE_WORKER_FLAG} path/to/terminal64.exe", file=sys.stderr)

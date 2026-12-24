@@ -35,7 +35,10 @@ THIS_FILE = Path(__file__).resolve()
 VALIDATOR_FILE = Path(plugin_validator.__file__).resolve()
 EXECUTOR_FILE = (ENGINE_DIR / "alpha_engine" / "trade_executor.py").resolve()
 FAKE_TERMINAL_FILE = (ENGINE_DIR / "tests" / "fixtures" / "fake_trade_mt5.py").resolve()
-EXCLUDED_FILES = (THIS_FILE, VALIDATOR_FILE, EXECUTOR_FILE, FAKE_TERMINAL_FILE)
+# the report's read-only deal history (P2): may spell the ONE history read, nothing else (checked below)
+HISTORY_FILE = (ENGINE_DIR / "alpha_engine" / "account_history.py").resolve()
+HISTORY_ALLOWED = frozenset({"history_deals_get"})
+EXCLUDED_FILES = (THIS_FILE, VALIDATOR_FILE, EXECUTOR_FILE, FAKE_TERMINAL_FILE, HISTORY_FILE)
 EXCLUDED_DIR_NAMES = frozenset({".venv", "venv", "__pycache__", ".pytest_cache"})
 
 
@@ -100,11 +103,18 @@ def test_the_executor_is_only_imported_by_its_own_process() -> None:
 def test_exclusions_are_fixed_and_the_validator_really_owns_the_banned_list() -> None:
     """The exclusion is justified only because the validator defines the list itself."""
     assert VALIDATOR_FILE == (ENGINE_DIR / "alpha_engine" / "plugins" / "validator.py").resolve()
-    assert set(EXCLUDED_FILES) == {THIS_FILE, VALIDATOR_FILE, EXECUTOR_FILE, FAKE_TERMINAL_FILE}
+    assert set(EXCLUDED_FILES) == {THIS_FILE, VALIDATOR_FILE, EXECUTOR_FILE, FAKE_TERMINAL_FILE, HISTORY_FILE}
     assert "order_send" in {name for _, _, name in find_violations(EXECUTOR_FILE)}
     names = {name for _, _, name in find_violations(VALIDATOR_FILE)}
     assert names == set(BANNED_NAMES)  # every banned name is spelled there (and nothing else is flagged)
     assert len(BANNED_NAMES) == 12
+
+
+def test_the_deal_history_reader_only_reads_the_deal_history() -> None:
+    """``account_history.py`` is excluded from the scan above only for the read-only deal history: no order, position
+    or other history name may appear in it (that it never imports the executor is checked above)."""
+    names = {name for _, _, name in find_violations(HISTORY_FILE)}
+    assert names == HISTORY_ALLOWED
 
 
 def test_template_string_contains_no_order_api_names() -> None:

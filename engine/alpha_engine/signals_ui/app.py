@@ -31,6 +31,8 @@ orders. A live start on a closed console answers ``console_closed`` until the us
 * ``POST /api/track`` -- the user's own record of a suggestion (``live/tracking.csv``, upsert);
 * ``GET /api/summary?from=&to=`` -- per day / per ISO week, virtual vs actual;
 * ``GET /api/export.csv?from=&to=`` -- one CSV joining suggestions, outcome and tracking;
+* ``GET /api/report`` / ``GET /api/report.csv`` -- the account report (P2): date + hour-of-day filters in the page's
+  zone, virtual vs real side by side (:mod:`.report_api`; the real column reads the console's deal history read-only);
 * ``GET /api/days`` / ``GET /api/day?date=`` -- the merged journal (user 2026-12-18): live journal days, and one day's
   sessions (start/end, preset, how each ended, counts, P&L) + suggestions + raw events (no replays / backtests);
 * backtests of past days (user 2026-12-18; offline, silent, independent of the live session):
@@ -74,7 +76,7 @@ from ..users.auth import install_access
 from ..users.notify import UserFanout
 from ..users.web import install_routes, link_telegram
 from . import backtests as bt
-from . import store
+from . import report_api, store
 from .backtest_jobs import BacktestManager
 from .worker import SessionManager, StartRefused, today_utc
 
@@ -338,8 +340,10 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                probe_console: Callable[[consoles.Console], dict[str, Any]] = consoles.probe,
                launcher: consoles.ConsoleLauncher | None = None,
                telegram_factory: Callable[[BotActions], TelegramBot | None] | None = None,
+               deals_source: report_api.DealsSource | None = None,
                auth: AuthService | None = None) -> FastAPI:
     """``telegram_factory`` (tests): builds the bot from its actions; default = from ``.env`` (None when unset).
+    ``deals_source`` (tests): the console's read-only deal history for the report; default = a child process.
     ``auth``: the accounts (default: :func:`alpha_engine.users.build_auth` of ``settings``)."""
     discover_consoles = discover_consoles or discover_default  # looked up now: the tests hide this PC's consoles
     settings = settings or get_settings()
@@ -374,6 +378,10 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     # role (default admin) + CSRF in front of every route; registered before the Origin guard, so the guard (outermost)
     # still answers a foreign Origin with 403 first
     install_access(app, auth)
+
+    app.include_router(report_api.report_router(
+        settings, data_dir, system.name,
+        deals_source or report_api.default_deals_source(settings, data_dir, system.name, discover_consoles)))
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:
