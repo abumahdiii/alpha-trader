@@ -10,8 +10,10 @@ the executor process (:mod:`alpha_engine.trade_executor`) what to do. This modul
   twice; ``Cancelled`` / ``Expired`` / ``Exited`` leave nothing of that
   order in the account (a limit is withdrawn, an open position closed). A real position that already closed at its own
   SL/TP is simply gone: later events of it are ignored;
-* not sent: an order that is already over in the same batch (data outage), one that is too old, or one whose price ran
-  away since the decision. Such a signal stays virtual and the page says why;
+* not sent: an order that is already over in the same batch (data outage), one that is too old, one whose price ran
+  away since the decision, or one made after an account-discipline limit (P10, ``hold``: no NEW position for the rest
+  of that period; the open ones keep their SL/TP and automatic management). Such a signal stays virtual and the page
+  says why;
 * a move or a close that fails is tried again at every poll (the broker holds the SL meanwhile); opening is never
   repeated;
 * :meth:`finish` (session end, instant stop) withdraws all limits and closes all positions of the program. If this
@@ -144,13 +146,15 @@ class TradeBridge:
 
     def __init__(self, permission: dict[str, Any], *, symbol: str, contract_size: float, max_risk_pct: float,
                  link: Callable[[str], Any] = WorkerLink, report: Callable[[str, str, bool], None] | None = None,
-                 clock: Callable[[], pd.Timestamp] = lambda: pd.Timestamp.now(tz="UTC")) -> None:
+                 clock: Callable[[], pd.Timestamp] = lambda: pd.Timestamp.now(tz="UTC"),
+                 hold: Callable[[], str | None] | None = None) -> None:
         self._permission = permission
         self._symbol = symbol.split(".")[0]  # the app's name (XAUUSD.x) without suffix; the executor finds the console's
         self._contract_size, self._max_risk_pct = float(contract_size), float(max_risk_pct)
         self._make_link = link
         self._report = report or (lambda title, body, alarm: None)
         self._clock = clock
+        self._hold = hold  # account discipline (P10): a reason = open nothing new now
         self._lock = threading.RLock()
         self._link: Any = None
         self._restarts = 0
@@ -335,6 +339,9 @@ class TradeBridge:
               quote: tuple[float | None, pd.Timestamp | None]) -> None:
         if order.order_id in over:
             return self._skip(order, "سیگنال پیش از رسیدن داده تمام شده بود.")
+        held = self._held()
+        if held:
+            return self._skip(order, held)
         now = quote[1] if quote[1] is not None else self._clock()
         limit_s = MAX_AGE_MARKET_S if order.kind == "MARKET" else MAX_AGE_LIMIT_S
         age = (now - placed_at).total_seconds()
@@ -376,6 +383,16 @@ class TradeBridge:
         tp_text = f"، TP {answer['tp']:g}" if answer.get("tp") else ""
         self._say(f"{what}: {order.side.capitalize()} {answer['volume']:g} لات",
                   f"قیمت {answer['price']:g}، SL {answer['sl']:g}{tp_text}", False)
+
+    def _held(self) -> str | None:
+        """Account discipline: a reason when no new position may be opened; a failing check holds too (safe side)."""
+        if self._hold is None:
+            return None
+        try:
+            return self._hold()
+        except Exception:
+            logger.exception("trade bridge: discipline check failed")
+            return "بررسی حدهای انضباط حساب ممکن نشد؛ پوزیشن تازه باز نشد."
 
     def _event(self, event: Any) -> None:
         if event.order_id not in self._orders:

@@ -333,6 +333,37 @@ def test_signals_that_are_over_late_or_ran_away_are_not_traded(desk, mt5) -> Non
     assert not mt5.orders
 
 
+def test_after_a_discipline_limit_nothing_new_opens_but_open_positions_are_managed(desk, mt5) -> None:
+    """P10: once an account limit is reached the bridge sends no new order; the open position keeps its SL moves
+    and its exit. The executor's own risk gate is not involved (nothing new reaches it)."""
+    held: dict[str, Any] = {"why": None}
+    desk.bridge._hold = lambda: held["why"]
+    desk.batch(_signal(trail=RTrail()))
+    (pos,) = mt5.positions.values()
+    held["why"] = "«بعد از حد»: حد ضرر روزانه رسید"
+    desk.batch(_signal("o2"), _signal("o3", kind="LIMIT", price=3998.0))
+    assert list(mt5.positions.values()) == [pos] and not mt5.orders  # nothing new: no market, no limit
+    mt5.bid = 4003.0
+    desk.batch(_moved(4000.0))
+    assert pos.sl == 4000.0  # the open position is still managed automatically
+    desk.batch(_exit())
+    assert not mt5.positions
+    view = desk.bridge.view()
+    assert (view["sent"], view["skipped"], view["failed"]) == (1, 2, 0)
+    assert any("بعد از حد" in body and not alarm for _, body, alarm in desk.said)
+    text = (desk.dir / "real-s1.jsonl").read_text(encoding="utf-8")
+    assert '"skipped": "o2"' in text and '"skipped": "o3"' in text
+
+
+def test_a_failing_discipline_check_holds_on_the_safe_side(desk, mt5) -> None:
+    def broken() -> str | None:
+        raise RuntimeError("disk")
+
+    desk.bridge._hold = broken
+    desk.batch(_signal())
+    assert not mt5.positions and desk.bridge.view()["skipped"] == 1
+
+
 def test_a_failed_close_is_tried_again_and_announced_once(desk, mt5) -> None:
     desk.batch(_signal())
     mt5.terminal.trade_allowed = False

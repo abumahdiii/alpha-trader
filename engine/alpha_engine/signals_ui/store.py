@@ -52,6 +52,7 @@ from ..logging_setup import get_logger, is_dev_mode
 from ..real_journal import read_real, totals
 from ..systems.base import TradingSystem
 from ..systems.price_blocks.text_blocks import looks_like_blocks_text, parse_blocks_text, text_blocks_filename
+from . import discipline_rules
 
 logger = get_logger(__name__)
 
@@ -89,7 +90,12 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "telegram_summary_enabled": True, "telegram_trade_enabled": True,
                                         # the ONE MT5 console of prices, signals and orders (section 1.3, user
                                         # 2026-12-23); "" = default (xChief if found, else MT5_TERMINAL_PATH)
-                                        "console": ""}
+                                        "console": "",
+                                        # "may trade" is saved for later sessions unless the user unticks it (one
+                                        # initial permission, user 2026-12-23); the tick remembers the last choice
+                                        "trade_save_default": True,
+                                        # account discipline (P10): day/week/month loss caps and profit targets
+                                        **discipline_rules.defaults()}
 # session auto-stop rules: (enabled key, value key, min, max, integer?)
 STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
     ("stop_consec_enabled", "stop_consec_count", 1, 100, True),
@@ -101,7 +107,7 @@ STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
 TELEGRAM_FLAGS = ("telegram_signal_enabled", "telegram_action_enabled", "telegram_result_enabled",
                   "telegram_session_enabled", "telegram_summary_enabled", "telegram_trade_enabled")
 SETTINGS_FLAGS = ("day_open_risk_enabled", "no_hedge_enabled", "notify_toast_enabled", "notify_browser_enabled",
-                  "notify_sound_enabled", *TELEGRAM_FLAGS)  # plain on/off settings
+                  "notify_sound_enabled", "trade_save_default", *TELEGRAM_FLAGS)  # plain on/off settings
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc", "actual_volume")
 TRACK_NUMBERS = ("actual_entry", "actual_sl", "actual_tp", "actual_exit", "actual_pnl_usd", "actual_volume")
@@ -139,6 +145,11 @@ def blocks_dir(data_dir: Path, system: str) -> Path:
 
 def live_dir(data_dir: Path, system: str) -> Path:
     return system_dir(data_dir, system) / "live"
+
+
+def discipline_path(data_dir: Path, system: str) -> Path:
+    """The account-discipline book (P10, :mod:`.discipline_rules`)."""
+    return live_dir(data_dir, system) / "discipline.jsonl"
 
 
 def tracking_path(data_dir: Path, system: str) -> Path:
@@ -267,6 +278,7 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
         errors.append("فاصله گذاشتن Limit باید بین ۰٫۵ و ۲۰ دلار باشد.")
     if not (5.0 <= float(current["pending_near_pct"]) <= 95.0):
         errors.append("سهم حجم لبه نزدیک باید بین ۵ و ۹۵ درصد باشد.")
+    errors.extend(discipline_rules.validate(current, values))
     if errors:
         raise StoreError(errors)
     _atomic_write(ui_settings_path(data_dir, system),
@@ -547,6 +559,7 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
     contracts = _contract_sizes(folder)
     reals = {} if replay else _real_sessions(folder)
     tracking = tracking if tracking is not None else read_tracking(data_dir, system)
+    after = {} if replay else discipline_rules.book(discipline_path(data_dir, system)).after_limit()
     out: list[dict[str, Any]] = []
     for row in suggestions:
         sid, oid = row.get("session_id", ""), row.get("order_id", "")
@@ -564,6 +577,9 @@ def day_suggestions(data_dir: Path, system: str, day: dt.date, *, replay: bool =
             "track_updated_utc": track.get("updated_utc") or None, "note": track.get("note") or "",
             "track_source": "user" if track.get("status") else None, "real": None, "real_state": None,
             "real_reason": None, "real_entry_slip": None, "real_exit_slip": None,
+            # made after an account-discipline limit (P10): shown as «بعد از حد», never traded automatically
+            "after_limit": after.get((sid, oid)) or next((after[(s, oid)] for s in inherited.get((sid, oid), ())
+                                                          if (s, oid) in after), None),
         }
         for col in TRACK_NUMBERS:
             item[col] = _num(track.get(col))

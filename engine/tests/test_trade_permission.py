@@ -109,7 +109,7 @@ def test_enable_needs_the_account_the_user_confirmed(perm, world) -> None:
 
 
 def test_session_question_remember_and_forget(perm, world) -> None:
-    _enable(perm)
+    _enable(perm, save=False)  # the user unticked "save": every session asks
     permission, question = perm.session_gate("ask")
     assert permission is None and question["available"] is True and question["account"]["trade_mode"] == "demo"
     assert perm.session_gate("no") == (None, None)
@@ -123,7 +123,8 @@ def test_session_question_remember_and_forget(perm, world) -> None:
     assert perm.session_gate("ask")[1]["available"] is True
     perm.session_gate("yes", remember=True)
     perm.disable()
-    assert _enable(perm)["saved"] is False  # switching it on again does not revive the saved answer
+    assert _enable(perm, save=False)["saved"] is False  # switching it on again does not revive the saved answer
+    assert _enable(perm)["saved"] is True  # default: one initial permission is saved for the later sessions
 
 
 @pytest.mark.parametrize("answer", ["ask", "yes"])
@@ -254,9 +255,10 @@ def ui(tmp_path, make_settings, world):
     env.mgr.stop(timeout=10)
 
 
-def _turn_on(ui) -> None:
+def _turn_on(ui, **extra: Any) -> None:
     assert ui.client.post("/api/settings", json={"console": X}).status_code == 200
-    r = ui.client.post("/api/trade/enable", json={"confirmed": True, "trade_mode": "demo", "login_masked": "****5678"})
+    r = ui.client.post("/api/trade/enable", json={"confirmed": True, "trade_mode": "demo", "login_masked": "****5678",
+                                                  **extra})
     assert r.status_code == 200 and r.json()["mode"] == "may_trade" and "k1" not in r.text
 
 
@@ -283,7 +285,7 @@ def test_the_default_xchief_console_is_pinned_when_trading_is_allowed(ui) -> Non
 
 
 def test_session_asks_once_then_runs_with_the_answer(ui) -> None:
-    _turn_on(ui)
+    _turn_on(ui, save=False)
     asked = ui.start(trade="ask")
     assert asked["running"] is False and asked["trade_choice"]["available"] is True
     st = ui.start(trade="no")

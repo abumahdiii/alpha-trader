@@ -22,6 +22,8 @@ from ..logging_setup import get_logger, is_dev_mode
 from . import plans, views
 from .db import UserStore
 
+AFTER_LIMIT_TAG = "«بعد از حد» "  # = signals_ui.discipline_rules.AFTER_LIMIT_FA as the worker puts it before a title
+
 logger = get_logger(__name__)
 
 DayRows = Callable[[dt.date], list[dict[str, Any]]]
@@ -65,6 +67,7 @@ class UserFanout:
             return []
         short = event.get("short") or [event.get("title") or "", ""]
         s_title, s_body = str(short[0]), str(short[1]) if len(short) > 1 else ""
+        s_title = s_title.removeprefix(AFTER_LIMIT_TAG)  # the admin account's discipline label is not the users'
         out: list[tuple[str, str]] = []
         if kind == "order":
             newly = plans.decide(self.store, day.isoformat(), signals)

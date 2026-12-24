@@ -11,7 +11,11 @@ Rules (``.claude/rules/03_trading_safety.md`` section 1.3, user decision 2026-12
   user's responsibility. :func:`scope_error` refuses only an account whose type is unknown.
 * Switching it on needs a fresh probe of a console that is logged in and connected, and the user's confirmation of the
   account type and masked login they SAW (they must equal the probe).
-* Every live session asks once ("may this session trade?") unless the answer was saved for this account.
+* One initial permission is enough (user 2026-12-23, "fully automatic"): switching "may trade" on SAVES it for the
+  later sessions by default (``enable(save=True)``). A live session asks ("may this session trade?") only when the
+  user unticked "save", revoked the saved answer ("forget"), or the console / account changed (then the mode is off and
+  must be switched on again). Every automatic action of a permitted session (entry, SL moves, partial closes, exits)
+  rides on that one permission; the instant stop revokes everything.
 * The mode and the saved answer live in ``live/trade_permission.json`` and survive a restart of the program. They are
   switched off ONLY by the user (instant stop / "forget") or when the console or the logged-in account really changed.
   A console that cannot be read right now (closed, still starting, not yet connected to its server, the file briefly
@@ -140,8 +144,9 @@ class TradePermission:
             raise PermissionRefused("کنسول هنوز به سرور بروکر وصل نیست؛ چند لحظه بعد دوباره امتحان کنید.")
         return account
 
-    def enable(self, console: str, *, confirmed_type: str, login_masked: str) -> dict[str, Any]:
-        """Switch "may trade" on for the account now logged in to ``console`` (any broker, section 1.3)."""
+    def enable(self, console: str, *, confirmed_type: str, login_masked: str, save: bool = True) -> dict[str, Any]:
+        """Switch "may trade" on for the account now logged in to ``console`` (any broker, section 1.3). ``save``
+        (default on): the later sessions of this account trade without asking again."""
         if not console:
             raise PermissionRefused("اول کنسول را انتخاب کنید.")
         account = self._account(console)
@@ -152,9 +157,10 @@ class TradePermission:
             raise PermissionRefused("حساب کنسول با حسابی که تایید کردید فرق دارد؛ دوباره بررسی و تایید کنید.")
         with self._lock:
             self._write({"mode": MAY_TRADE, "console": console, "account_key": account["account_key"],
-                         "account": public_account(account), "saved": False,
+                         "account": public_account(account), "saved": bool(save),
                          "confirmed_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-        logger.info("trade permission: mode may_trade for %s (%s)", account["login_masked"], account["trade_mode"])
+        logger.info("trade permission: mode may_trade for %s (%s, saved=%s)", account["login_masked"],
+                    account["trade_mode"], bool(save))
         return self.view()
 
     def disable(self) -> dict[str, Any]:
@@ -171,6 +177,15 @@ class TradePermission:
             if rec is not None:
                 self._write({**rec, "saved": bool(saved)})
         return self.view()
+
+    def account_hint(self, console: str | None) -> tuple[str | None, str | None] | None:
+        """``(account key, masked login)`` of the stored "may trade" account when it belongs to ``console`` (account
+        discipline, P10: a signal-only session on that console counts for the same account); else None."""
+        with self._lock:
+            rec = self._read()
+        if rec is None or not console or consoles.path_key(console) != consoles.path_key(rec["console"]):
+            return None
+        return rec["account_key"], rec["account"].get("login_masked")
 
     def console_changed(self, console: str) -> bool:
         """The console setting is now ``console``: True when that switched the mode off (another console or none)."""
