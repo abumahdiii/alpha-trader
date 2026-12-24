@@ -8,6 +8,11 @@ Usage (from ``engine/``)::
 Several files for one input (e.g. one blocks CSV per week): repeat ``--input blocks=a.csv --input blocks=b.csv``
 or give a comma list ``--input blocks=a.csv,b.csv``; the system combines them (duplicate block ids are an error).
 
+News pause (P9, off by default): ``--news-pause 15,15`` refuses new signals from 15 minutes before to 15 minutes
+after each high-impact event of ``--news-currencies`` (default ``USD``), read from ``--calendar-file`` (repeatable;
+the import format of :mod:`alpha_engine.econ_calendar.cache`) or, without a file, from the calendar cache
+``data/calendar/``. Its provenance and refused-order count are stored in each result's ``notes["news_pause"]``.
+
 Runs every requested variant on the same cached data, writes ``trades.csv``, ``stats.csv``,
 ``breakdown_*.csv``, ``run.json`` and ``report.html`` into ``--out`` (default
 ``<data_dir>/systems/<system>/runs/<UTC timestamp>_<id>/``), copies the input files to ``inputs/`` with their
@@ -50,7 +55,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", action="append", default=[], metavar="NAME=PATH", help="system input file")
     parser.add_argument("--variants", default="Base", help="'all' or comma-separated (e.g. Base,A,F)")
     parser.add_argument("--out", default=None, help="output directory")
+    parser.add_argument("--news-pause", default=None, metavar="BEFORE,AFTER",
+                        help="news pause in minutes around high-impact events, e.g. 15,15 (default off)")
+    parser.add_argument("--news-currencies", default="USD", help="currencies of the news pause (comma list)")
+    parser.add_argument("--calendar-file", action="append", default=[], metavar="PATH",
+                        help="historical event file (.json/.csv) for the news pause; default: the calendar cache")
     return parser
+
+
+def _news_pause(args: argparse.Namespace, settings: Settings, start: pd.Timestamp, end: pd.Timestamp):  # noqa: ANN202
+    """The NewsPause of ``--news-pause`` (None = off). Raises ``ValueError`` (Persian)."""
+    if not args.news_pause:
+        return None
+    from ..econ_calendar import EconomicCalendar
+    from ..econ_calendar.pause import file_pause
+    from ..systems.news_pause import NewsPause
+
+    try:
+        before, after = (int(x) for x in args.news_pause.split(","))
+    except ValueError:
+        raise ValueError("--news-pause باید به شکل BEFORE,AFTER (دقیقه) باشد، مثلا 15,15.") from None
+    if not (0 <= before <= 240 and 0 <= after <= 240):
+        raise ValueError("دقیقه‌های --news-pause باید بین ۰ و ۲۴۰ باشند.")
+    currencies = [c.strip().upper() for c in args.news_currencies.split(",") if c.strip()] or ["USD"]
+    if args.calendar_file:
+        return file_pause([Path(p) for p in args.calendar_file], before_min=before, after_min=after,
+                          currencies=currencies)
+    cal = EconomicCalendar(settings.data_dir)  # cache + import files only: refresh() is never called here
+    s, e = start.to_pydatetime(), end.to_pydatetime()
+    events = [x for x in cal.events(s - pd.Timedelta(minutes=after), e + pd.Timedelta(minutes=before),
+                                    importance={"high"}, currencies=currencies) if not x.all_day]
+    return NewsPause.from_events(events, before_min=before, after_min=after, currencies=currencies,
+                                 source="calendar_cache", covered=cal.covered(s, e))
 
 
 def _safe_out(out: TextIO) -> TextIO:
@@ -111,12 +147,17 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
             print(f"نسخه ناشناخته: {', '.join(unknown)} (موجود: {', '.join(system.variants)})", file=out)
             return 2
 
+    try:
+        pause = _news_pause(args, settings, start, end)
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        print(f"آرگومان نامعتبر: {exc}", file=out)
+        return 2
     cache = OhlcvCache(settings.data_dir)
     try:
         loaded = load_inputs(system, {k: (v[0] if len(v) == 1 else v) for k, v in sources.items()})
         frames = load_frames(cache, symbol, system.timeframes, start, end)
         results = [run_system_backtest(system, symbol, start, end, inputs=loaded, variant=v, cache=cache,
-                                       frames=frames) for v in variants]
+                                       frames=frames, news_pause=pause) for v in variants]
     except SystemRunError as exc:
         print("اجرا انجام نشد:", file=out)
         for message in exc.messages_fa:

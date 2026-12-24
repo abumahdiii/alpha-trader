@@ -103,7 +103,9 @@ def test_every_registered_route_is_denied_without_the_right_role(accounts) -> No
     admin_paths = {p for p, _ in admin_only}
     assert {"/", "/admin", "/admin/users", "/api/status", "/api/settings", "/api/events", "/api/consoles",
             "/api/trade/enable", "/api/session/start", "/api/telegram", "/api/backtests", "/api/admin/users",
-            "/api/admin/plans", "/api/openapi.json", "/api/report", "/api/report.csv"} <= admin_paths
+            "/api/admin/plans", "/api/openapi.json", "/api/report", "/api/report.csv", "/api/calendar",
+            "/api/calendar/settings", "/api/calendar/refresh"} <= admin_paths
+    assert "/api/user/calendar" in {p for p, _ in user_ok}  # the calendar itself is public facts (P9)
 
 
 def test_unlisted_paths_default_to_admin() -> None:

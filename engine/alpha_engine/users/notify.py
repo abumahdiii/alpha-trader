@@ -6,6 +6,8 @@
 * Follow-ups of a shown signal -- the SL action (``modify``) and the result (``exit`` / ``cancel``) -- go to every
   user to whom that signal was shown, to the end, whatever the plan is by then. The result line has no dollar amount
   (that is the admin's virtual volume).
+* The economic-calendar warning (``calendar`` alert, P9): to every active user with a linked chat, whatever the
+  plan (public facts, not a signal); independent of the admin's Telegram ticks, like the other user messages.
 * Nothing else goes to users: no session start/stop, no account, no console, no real orders, no commands.
 
 Called in the live loop's event listener: it must be quick and never raise (the bot wraps it), so it reads only the
@@ -52,6 +54,10 @@ class UserFanout:
 
     def __call__(self, event: Mapping[str, Any]) -> list[tuple[str, str]]:
         kind = str(event.get("kind") or "")
+        if kind == "calendar" and event.get("alert") and self.store.exists():
+            text = f"{event.get('title') or ''}\n{event.get('body') or ''}".strip()
+            return [(u.telegram_chat_id, text) for u in self.store.users()
+                    if u.telegram_chat_id and not u.disabled and u.role == "user"]
         if not event.get("alert") or kind not in ("order", "modify", "exit", "cancel") or not self.store.exists():
             return []
         data = event.get("data") if isinstance(event.get("data"), Mapping) else {}

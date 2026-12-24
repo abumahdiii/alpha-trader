@@ -150,14 +150,15 @@ def build_live_runner(system: TradingSystem, *, preset: str, symbol: str, inputs
                       overrides: dict[str, Any] | None = None, run_from: pd.Timestamp | None = None,
                       continues: tuple[str, ...] = (), day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
                       day_start_balance: float | None = None,
-                      day_group: str | None = None) -> tuple[LiveSystemRunner, Any]:
+                      day_group: str | None = None, entry_filter: Any = None) -> tuple[LiveSystemRunner, Any]:
     """The runner + journal of one session, exactly as the CLI builds it (shared with the signals UI).
 
     Live: today's UTC day, started now, journal ``live/<day>/`` appended with session id ``HHMMSS``. Replay: the
     given day from ``00:00 + from_offset``, fresh journal ``live/replay-<day>/``, session id ``replay-HHMM``.
     ``day_carry_pnl`` / ``day_limit_usd`` / ``day_start_balance`` / ``day_group``: the shared daily account loss
     limit (0 = off) and the day-account group (None = this session starts its own), see
-    :class:`LiveSystemRunner`. Raises :class:`LiveRefused`. Returns ``(runner, symbol_spec or None)``."""
+    :class:`LiveSystemRunner`. ``entry_filter``: the news pause (P9; None = off). Raises :class:`LiveRefused`.
+    Returns ``(runner, symbol_spec or None)``."""
     cache = OhlcvCache(settings.data_dir)
     spec_entry = cache.read_spec(symbol)
     symbol_spec = spec_entry[0] if spec_entry else None
@@ -174,7 +175,7 @@ def build_live_runner(system: TradingSystem, *, preset: str, symbol: str, inputs
                               replay=replay_day is not None, start_mode=start_mode, overrides=overrides,
                               run_from=run_from, continues=continues, day_carry_pnl=day_carry_pnl,
                               day_limit_usd=day_limit_usd, day_start_balance=day_start_balance,
-                              day_group=day_group)
+                              day_group=day_group, entry_filter=entry_filter)
     return runner, symbol_spec
 
 

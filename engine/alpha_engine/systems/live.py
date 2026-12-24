@@ -76,6 +76,7 @@ from ..data.symbols import SymbolSpec
 from ..logging_setup import get_logger, is_dev_mode
 from ..strategy.params import params_hash
 from .account import CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_NO_HEDGE, CANCEL_RISK_BUDGET, STOP_DAY_LOSS
+from .news_pause import CANCEL_NEWS_PAUSE, EntryFilter
 from .base import LoadedInput, RunSpec, TradingSystem
 from .execution import SystemSession
 from .orders import (
@@ -115,6 +116,7 @@ CANCEL_REASONS_FA = {
     CANCEL_RISK_BUDGET: "سقف ریسک پوزیشن‌های باز",
     CANCEL_DAY_RISK: "ضرر احتمالی روز به حد توقف روزانه می‌رسید",
     CANCEL_NO_HEDGE: "منع هج: پوزیشن باز در جهت مخالف",
+    CANCEL_NEWS_PAUSE: "توقف خبری: نزدیک رویداد مهم اقتصادی",
     CANCEL_END_OF_DATA: "پایان روز",
     CANCEL_WINDOW_END: "پایان بازه",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
@@ -274,7 +276,8 @@ class ToastNotifier:
 
     console: ConsoleNotifier = field(default_factory=ConsoleNotifier)
     runner: Callable[[list[str]], int] = _run_hidden
-    kinds: frozenset[str] = frozenset({"order", "cancel", "exit", "stop", "start", "modify", "partial"})
+    kinds: frozenset[str] = frozenset({"order", "cancel", "exit", "stop", "start", "modify", "partial",
+                                       "calendar"})  # calendar: the economic-event warning of the page (P9)
     background: bool = True
     failures: int = 0
 
@@ -501,7 +504,7 @@ class LiveSystemRunner:
                  overrides: Mapping[str, Any] | None = None, run_from: pd.Timestamp | None = None,
                  continues: Sequence[str] = (), day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
                  day_start_balance: float | None = None, day_group: str | None = None,
-                 end_at: pd.Timestamp | None = None) -> None:
+                 end_at: pd.Timestamp | None = None, entry_filter: EntryFilter | None = None) -> None:
         if start_mode not in ("day", "now", "continue"):
             raise ValueError(f"unknown start_mode {start_mode!r}")
         if (start_mode == "continue") != (run_from is not None):
@@ -569,7 +572,9 @@ class LiveSystemRunner:
         # day-account group (user 2026-12-15): id of the first session of this account today (None = this session)
         self.day_group = str(day_group) if day_group else journal.session_id
         self.session = SystemSession(system, params, self.inputs, self.run, day_carry_pnl=self.day_carry_pnl,
-                                     day_limit_usd=self.day_limit_usd)
+                                     day_limit_usd=self.day_limit_usd, entry_filter=entry_filter)
+        # news pause (P9; None = off): runtime filter, not a parameter, so params_hash is unchanged
+        self.entry_filter = entry_filter
         self.until: pd.Timestamp | None = None
         self.warmed_up = False
         self.finished = False
@@ -605,7 +610,7 @@ class LiveSystemRunner:
         return [self._stop_why.get(d, d) for d in sorted(self._stops_seen)]
 
     def session_info(self) -> dict[str, Any]:
-        return {"system": self.system.name, "system_version": self.system.version, "preset": self.preset,
+        info = {"system": self.system.name, "system_version": self.system.version, "preset": self.preset,
                 "preset_title_fa": self.system.variant_titles_fa.get(self.preset, self.preset),
                 "symbol": self.symbol, "day": self.day.isoformat(), "mode": self.phase_live,
                 "started_at_utc": iso_z(self.started_at), "session_id": self.journal.session_id,
@@ -616,6 +621,9 @@ class LiveSystemRunner:
                 "run_start_utc": iso_z(self.run.start), "continues": list(self.continues),
                 "day_start_balance": self.day_start_balance, "day_carry_pnl": round(self.day_carry_pnl, 2),
                 "day_limit_usd": round(self.day_limit_usd, 2), "day_group": self.day_group}
+        if self.entry_filter is not None:  # news pause (P9): only when on, so older session files look the same
+            info["news_pause"] = self.entry_filter.describe()
+        return info
 
     def warm_up(self, snapshot: Snapshot) -> list[Alert]:
         """Replay the closed bars up to the start (journal-only), then announce the current picture once."""

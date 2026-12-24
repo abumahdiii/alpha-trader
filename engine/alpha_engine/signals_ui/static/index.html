@@ -213,6 +213,7 @@
       <button data-page="backtest"><span class="ico">⟲</span>بک‌تست</button>
       <button data-page="summary"><span class="ico">∑</span>خلاصه و تاریخچه</button>
       <button data-page="report" id="rpNav"><span class="ico">▤</span>گزارش</button>
+      <button data-page="calendar" id="calNav"><span class="ico">▦</span><span id="calNavText"></span><span class="badge" id="calBadge"></span></button>
       <button data-page="settings"><span class="ico">⚙</span>تنظیمات</button>
       <!-- accounts (P7): final design in P5 -->
       <button onclick="location.href='/admin/users'"><span class="ico">👤</span>کاربران و پلن‌ها</button>
@@ -362,6 +363,32 @@
         </div>
       </section>
 
+      <!-- ============ economic calendar (P9) ============ -->
+      <section class="page" id="page-calendar">
+        <div class="panel">
+          <div class="panel-h" style="flex-wrap:wrap"><h3 id="calTitle"></h3><span class="spacer"></span>
+            <label class="muted" data-cal="from"></label><input type="date" id="calFrom"><label class="muted" data-cal="to"></label><input type="date" id="calTo">
+            <select id="calImp"></select><input type="text" id="calCur" style="width:110px" class="ltr" placeholder="USD,EUR">
+            <button class="primary" id="calBtn"></button><button id="calRefresh"></button></div>
+          <div class="panel-b">
+            <div class="muted" id="calInfo" style="font-size:12.5px;margin-bottom:8px"></div>
+            <div class="tablewrap" id="calTable"></div>
+            <h3 class="sec sec-h" data-cal="settings"></h3>
+            <div class="form-grid">
+              <div class="field"><label><input type="checkbox" id="calWarn"> <span data-cal="warn"></span></label>
+                <input type="number" id="calWarnMin" min="1" max="240" step="1" style="width:70px"> <span class="muted" data-cal="minutes_before"></span></div>
+              <div class="field"><label><span data-cal="currencies"></span> <input type="text" id="calSetCur" class="ltr" style="width:120px"></label></div>
+              <div class="field"><label><input type="checkbox" id="calPause"> <span data-cal="pause"></span></label>
+                <input type="number" id="calBefore" min="0" max="240" step="1" style="width:70px"> <span class="muted" data-cal="before"></span>
+                <input type="number" id="calAfter" min="0" max="240" step="1" style="width:70px"> <span class="muted" data-cal="after"></span></div>
+            </div>
+            <p class="hint" data-cal="pause_hint"></p>
+            <div class="row" style="margin-top:8px"><button class="primary" id="calSave"></button></div>
+            <div class="muted" id="calNotes" style="font-size:12.5px;margin-top:12px"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- ============ settings ============ -->
       <section class="page" id="page-settings">
         <div class="settings">
@@ -469,6 +496,7 @@
                 <div class="field"><label><input type="checkbox" id="tgSession"> شروع و توقف جلسه</label></div>
                 <div class="field"><label><input type="checkbox" id="tgSummary"> خلاصه روز</label></div>
                 <div class="field"><label><input type="checkbox" id="tgTrade"> هشدار معامله واقعی</label></div>
+                <div class="field"><label><input type="checkbox" id="tgCalendar"> هشدار خبر مهم اقتصادی</label></div>
               </div>
               <div class="row" style="margin-top:10px"><button class="ghost" id="tgTest">پیام آزمایشی</button>
                 <span class="hint">توکن ربات و شناسه چت فقط در فایل .env هستند. فرمان‌ها: /status، /start، /stop، /panic؛ فایل بلوک .txt را هم می‌شود به ربات فرستاد.</span></div>
@@ -828,7 +856,8 @@ async function pollEvents() {
   S.lastSeq = r.events[r.events.length - 1].seq;
   S.events.push(...r.events); if (S.events.length > 3000) S.events = S.events.slice(-3000);
   renderTermJournal();
-  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify"].includes(x.kind) || (x.kind === "exit" && /باطل/.test(x.title)))) {
+  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify"].includes(x.kind) || x.kind === "calendar" || (x.kind === "exit" && /باطل/.test(x.title)))) {
+    if (e.kind === "calendar") toast(e.title + "\n" + e.body, "ok");
     if (ntOn("notify_sound_enabled")) beep();
     if (ntOn("notify_browser_enabled") && S.notify && "Notification" in window && Notification.permission === "granted") {
       try { new Notification(e.title, { body: e.body, tag: "alpha-" + e.seq }); } catch (err) { /* ignore */ } } }
@@ -1059,7 +1088,8 @@ $("displayTz").addEventListener("change", async () => {
 // notification switches (user 2026-12-18): saved at once, applied at the next alert (also mid-session)
 const NT_FIELDS = [["ntToast", "notify_toast_enabled"], ["ntBrowser", "notify_browser_enabled"], ["ntSound", "notify_sound_enabled"],
   ["tgSignal", "telegram_signal_enabled"], ["tgAction", "telegram_action_enabled"], ["tgResult", "telegram_result_enabled"],
-  ["tgSession", "telegram_session_enabled"], ["tgSummary", "telegram_summary_enabled"], ["tgTrade", "telegram_trade_enabled"]];
+  ["tgSession", "telegram_session_enabled"], ["tgSummary", "telegram_summary_enabled"], ["tgTrade", "telegram_trade_enabled"],
+  ["tgCalendar", "telegram_calendar_enabled"]];
 function ntOn(key) { return !S.settings || S.settings[key] !== false; }
 for (const [id, key] of NT_FIELDS) $(id).addEventListener("change", async () => {
   try { S.settings = await post("/api/settings", { [key]: $(id).checked });
@@ -1626,6 +1656,67 @@ $("rpNav").addEventListener("click", () => { if (!RP.last) loadReport(); });
 $("rpBtn").addEventListener("click", loadReport);
 $("rpPeriod").addEventListener("change", () => { if (RP.last) $("rpPeriods").innerHTML = rpPeriods(RP.last); });
 $("rpCsv").addEventListener("click", () => { window.location.href = `/api/report.csv?${rpQuery()}`; });
+</script>
+<script>
+"use strict";
+// Economic calendar (P9). Every user-facing text of this view is here, so P5 can add the English catalogue.
+const CAL_TEXT = { fa: {
+  nav: "تقویم اقتصادی", title: "تقویم اقتصادی", from: "از", to: "تا", show: "نمایش", refresh: "به‌روزرسانی از سایت",
+  imp_hm: "مهم و متوسط", imp_high: "فقط مهم", imp_all: "همه", time: "زمان", currency: "ارز", importance: "اهمیت", event: "رویداد",
+  forecast: "پیش‌بینی", previous: "قبلی", actual: "واقعی", high: "مهم", medium: "متوسط", low: "کم", holiday: "تعطیل",
+  all_day: "کل روز", none: "رویدادی در این بازه نیست.", next: "خبر مهم بعدی", in_min: (m) => m >= 60 ? `${Math.floor(m / 60)} ساعت و ${m % 60} دقیقه دیگر` : `${m} دقیقه دیگر`,
+  no_next: "خبر مهمی در هفته پیش رو ثبت نشده است.", source: "منبع", last_ok: "آخرین دریافت", offline: "دریافت نشد؛ از داده ذخیره‌شده استفاده می‌شود",
+  never: "هنوز دریافت نشده", zone: "ساعت‌ها به وقت", settings: "هشدار و توقف خبری", warn: "هشدار پیش از خبر مهم", minutes_before: "دقیقه قبل",
+  currencies: "ارزها", pause: "توقف سیگنال تازه نزدیک خبر مهم", before: "دقیقه قبل تا", after: "دقیقه بعد",
+  pause_hint: "توقف خبری پیش‌فرض خاموش است. وقتی روشن باشد، سیگنال تازه در این بازه صادر نمی‌شود؛ سفارش‌ها و پوزیشن‌های قبلی دست نمی‌خورند. در بک‌تست هم همین اعمال می‌شود.",
+  save: "ذخیره", saved: "تنظیمات تقویم ذخیره شد.", refreshed: "تقویم به‌روز شد.", past: "گذشته",
+} };
+const CAL_LANG = "fa";
+function ct(k) { return (CAL_TEXT[CAL_LANG] || CAL_TEXT.fa)[k]; }
+const CAL = { last: null, filled: false };  // filled: the settings inputs were set once (a reload never overwrites edits)
+function calZone() { const z = tzName(); if (z !== "local") return z; try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "local"; } catch (e) { return "local"; } }
+function calInit() {
+  $("calNavText").textContent = ct("nav"); $("calTitle").textContent = ct("title");
+  for (const el of document.querySelectorAll("[data-cal]")) el.textContent = ct(el.dataset.cal);
+  $("calBtn").textContent = ct("show"); $("calRefresh").textContent = ct("refresh"); $("calSave").textContent = ct("save");
+  $("calImp").innerHTML = [["high,medium", ct("imp_hm")], ["high", ct("imp_high")], ["", ct("imp_all")]].map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join("");
+  const d = new Date(); $("calFrom").value = d.toISOString().slice(0, 10); d.setUTCDate(d.getUTCDate() + 6); $("calTo").value = d.toISOString().slice(0, 10);
+}
+function calQuery() {
+  const q = new URLSearchParams({ from: $("calFrom").value, to: $("calTo").value, tz: calZone() });
+  if ($("calImp").value) q.set("importance", $("calImp").value); if ($("calCur").value.trim()) q.set("currencies", $("calCur").value.trim());
+  return q.toString();
+}
+function calRow(e) {
+  const imp = e.holiday ? ct("holiday") : ct(e.importance); const cls = e.importance === "high" ? "neg" : (e.importance === "medium" ? "" : "faint");
+  return `<tr${e.minutes_to < 0 ? ' class="faint"' : ""}><td class="ltr">${esc(e.all_day ? e.day_local + " · " + ct("all_day") : e.time_local)}</td><td class="ltr">${esc(e.currency)}</td>
+    <td class="${cls}">${esc(imp)}</td><td class="ltr" style="text-align:left">${esc(e.title)}</td><td class="ltr num">${esc(e.forecast || "-")}</td>
+    <td class="ltr num">${esc(e.previous || "-")}</td><td class="ltr num">${esc(e.actual || "-")}</td></tr>`;
+}
+function calRender(r) {
+  CAL.last = r; const st = r.status || {}; const info = [`${ct("zone")} ${esc(TZ_FA[r.tz] || r.tz)}`];
+  info.push(r.next_high ? `${ct("next")}: <b class="ltr">${esc(r.next_high.time_local)}</b> ${esc(r.next_high.currency)} <span class="ltr">${esc(r.next_high.title)}</span> (${esc(ct("in_min")(Math.max(0, r.next_high.minutes_to)))})` : ct("no_next"));
+  info.push(`${ct("source")}: Forex Factory · ${ct("last_ok")}: ${st.last_ok_utc ? `<span class="ltr">${esc(dhmZ(st.last_ok_utc))}</span>` : ct("never")}${st.last_error_fa ? " · " + esc(ct("offline")) + ": " + esc(st.last_error_fa) : ""}`);
+  $("calInfo").innerHTML = info.join("<br>");
+  $("calTable").innerHTML = r.events.length ? `<table class="grid"><tr><th>${ct("time")}</th><th>${ct("currency")}</th><th>${ct("importance")}</th><th>${ct("event")}</th><th>${ct("forecast")}</th><th>${ct("previous")}</th><th>${ct("actual")}</th></tr>${r.events.map(calRow).join("")}</table>` : `<div class="empty">${ct("none")}</div>`;
+  const s = r.settings || {}; if (CAL.filled) { calBadge(r); return; } CAL.filled = true; $("calWarn").checked = !!s.warn_enabled; $("calWarnMin").value = s.warn_minutes ?? 15; $("calSetCur").value = (s.currencies || ["USD"]).join(",");
+  $("calPause").checked = !!s.pause_enabled; $("calBefore").value = s.pause_before_min ?? 15; $("calAfter").value = s.pause_after_min ?? 15;
+  $("calNotes").innerHTML = (st.notes_fa || []).map((n) => `<div>• ${esc(n)}</div>`).join("");
+  calBadge(r);
+}
+// the menu badge: minutes to the next high-impact event, during its last hour
+function calBadge(r) { const m = r.next_high ? r.next_high.minutes_to : null; $("calBadge").textContent = m != null && m >= 0 && m <= 60 ? String(m) : ""; }
+async function loadCalendar() { try { calRender(await api(`/api/calendar?${calQuery()}`)); } catch (e) { toast(e.message, "err"); } }
+calInit();
+$("calNav").addEventListener("click", loadCalendar);
+$("calBtn").addEventListener("click", loadCalendar);
+$("calRefresh").addEventListener("click", async () => { try { await post("/api/calendar/refresh"); toast(ct("refreshed"), "ok"); } catch (e) { toast(e.message, "err"); } loadCalendar(); });
+$("calSave").addEventListener("click", async () => {
+  try { await post("/api/calendar/settings", { warn_enabled: $("calWarn").checked, warn_minutes: Number($("calWarnMin").value), currencies: $("calSetCur").value,
+      pause_enabled: $("calPause").checked, pause_before_min: Number($("calBefore").value), pause_after_min: Number($("calAfter").value) });
+    toast(ct("saved"), "ok"); CAL.filled = false; loadCalendar(); } catch (e) { toast(e.message, "err"); }
+});
+loadCalendar(); setInterval(loadCalendar, 60000);
 </script>
 </body>
 </html>

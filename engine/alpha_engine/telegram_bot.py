@@ -17,8 +17,9 @@ type name; the redaction filter of :mod:`alpha_engine.logging_setup` knows the t
 Outgoing (:meth:`TelegramBot.on_event`, subscribed to the page's :class:`~alpha_engine.signals_ui.worker.EventLog`,
 i.e. the same stream that drives the Windows and browser alerts): short Persian texts for a new signal, the
 "اقدام: SL" action, each signal's result (exit / cancel / expiry), session start/stop with the reason, auto-stops,
-the day summary and real-order alarms. Each kind has a tick in the settings page (``telegram_*_enabled``, read at
-every event so a change applies at once). Replays never go to Telegram.
+the day summary, real-order alarms and the economic-calendar warnings (P9). Each kind has a tick in the settings page
+(``telegram_*_enabled``, read at every event so a change applies at once). Replays never go to Telegram (a calendar
+warning does: it is about the real clock, whatever session runs).
 
 Delivery never touches the live loop: :meth:`TelegramBot.on_event` only formats and appends to a bounded queue
 (oldest dropped when full); a sender thread posts it with timeouts, and on a network error / HTTP 5xx / 429 retries
@@ -74,7 +75,8 @@ _ANY_TOKEN_RE = re.compile(r"bot\d{3,}:[A-Za-z0-9_-]+")
 # settings-page tick of each outgoing kind
 FLAG_KEYS = {"signal": "telegram_signal_enabled", "action": "telegram_action_enabled",
              "result": "telegram_result_enabled", "session": "telegram_session_enabled",
-             "summary": "telegram_summary_enabled", "trade": "telegram_trade_enabled"}
+             "summary": "telegram_summary_enabled", "trade": "telegram_trade_enabled",
+             "calendar": "telegram_calendar_enabled"}
 HELP_FA = ("فرمان‌ها:\n"
            "/status وضعیت جلسه\n"
            "/start [پریست] [continue|fresh] [new] شروع جلسه لایو (پیش‌فرض: آخرین پریست و فایل بلوک صفحه)\n"
@@ -241,6 +243,8 @@ def format_event(event: Mapping[str, Any], info: Mapping[str, Any] | None = None
         return "summary", f"{title}\n{body}".strip()
     if kind == "trade" and event.get("alert"):
         return "trade", f"معامله واقعی: {title}" + (f"\n{body}" if body else "")
+    if kind == "calendar" and event.get("alert"):  # economic-event warning (P9), not tied to a session
+        return "calendar", f"{title}\n{body}".strip()
     if kind in ("session", "error") and event.get("ended_reason"):
         return "session", f"پایان جلسه: {title}"
     if kind == "session":
@@ -417,7 +421,7 @@ class TelegramBot:
             if event.get("kind") in ("log", None):
                 return
             info = self.actions.session_info()
-            if info.get("mode") == "replay":
+            if info.get("mode") == "replay" and event.get("kind") != "calendar":  # a warning is about the real clock
                 return
             out = format_event(event, info)
             if out is not None:
