@@ -10,6 +10,8 @@ fingerprint per timeframe, cost model, assumptions).
 
 from __future__ import annotations
 
+from collections import Counter
+
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -283,6 +285,11 @@ def run_system_backtest(
     notes["guard_refused_orders"] = session.guard_refused
     if news_pause is not None:
         notes["news_pause"] = {**news_pause.describe(), "refused_orders": session.pause_refused}
+        if hasattr(news_pause, "review"):  # P13: the AI news layer's own counts, by cancel reason
+            notes["ai_news"] = {"refused_orders": session.ai_refused, "reduced_orders": session.ai_reduced,
+                                "reasons": dict(sorted(Counter(
+                                    e.reason for e in session.events if type(e).__name__ == "Cancelled"
+                                    and str(getattr(e, "reason", "")).startswith("ai_")).items()))}
         if not news_pause.describe().get("covered", True):
             assumptions.append("برای بخشی از این بازه رویداد تقویم اقتصادی در دست نبود؛ توقف خبری آنجا اثری نداشت.")
     result = SystemRunResult(

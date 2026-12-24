@@ -504,9 +504,37 @@
                 <div class="field"><label><input type="checkbox" id="tgTrade"> هشدار معامله واقعی</label></div>
                 <div class="field"><label><input type="checkbox" id="tgCalendar"> هشدار خبر مهم اقتصادی</label></div>
                 <div class="field"><label><input type="checkbox" id="tgDiscipline"> هشدار انضباط حساب</label></div>
+                <div class="field"><label><input type="checkbox" id="tgAi"> تصمیم هوش مصنوعی اخبار</label></div>
               </div>
               <div class="row" style="margin-top:10px"><button class="ghost" id="tgTest">پیام آزمایشی</button>
                 <span class="hint">توکن ربات و شناسه چت فقط در فایل .env هستند. فرمان‌ها: /status، /start، /stop، /panic؛ فایل بلوک .txt را هم می‌شود به ربات فرستاد.</span></div>
+            </div>
+          </div>
+          <!-- AI news analysis (P13); final design comes with P5 -->
+          <div class="panel" id="aiPanel">
+            <div class="panel-h"><h3 data-ai="title"></h3><span class="spacer"></span><span class="muted" id="aiState"></span></div>
+            <div class="panel-b">
+              <p class="hint" data-ai="hint"></p>
+              <div class="form-grid">
+                <div class="field"><label><input type="checkbox" id="aiEnabled"> <span data-ai="enabled"></span></label></div>
+                <div class="field"><label data-ai="provider"></label><select id="aiProvider"><option value="anthropic">Claude (Anthropic)</option><option value="gemini">Gemini (Google)</option><option value="openai">OpenAI-compatible</option></select></div>
+                <div class="field"><label data-ai="model"></label><input type="text" id="aiModel" class="ltr" style="width:200px"></div>
+                <div class="field" id="aiBaseRow"><label data-ai="base_url"></label><input type="text" id="aiBase" class="ltr" style="width:260px" placeholder="https://api.openai.com/v1"></div>
+                <div class="field"><label data-ai="key"></label><span class="muted ltr" id="aiKeyState"></span>
+                  <input type="password" id="aiKey" class="ltr" style="width:220px" autocomplete="off"><button class="ghost" id="aiKeySave"></button><button class="ghost" id="aiKeyClear"></button></div>
+                <div class="field"><label data-ai="mode"></label><select id="aiMode"><option value="shadow"></option><option value="apply"></option></select></div>
+                <div class="field"><label><input type="checkbox" id="aiMorning"> <span data-ai="morning"></span></label><input type="time" id="aiMorningTime"></div>
+                <div class="field"><label><input type="checkbox" id="aiEvents"> <span data-ai="events"></span></label>
+                  <input type="number" id="aiBefore" min="5" max="240" style="width:70px"> <span class="muted" data-ai="before"></span>
+                  <input type="number" id="aiAfter" min="1" max="240" style="width:70px"> <span class="muted" data-ai="after"></span></div>
+                <div class="field"><label data-ai="cap"></label><input type="number" id="aiCap" min="0" max="100" step="0.05" style="width:90px"> <span class="muted" id="aiSpent"></span></div>
+                <div class="field"><label data-ai="feeds"></label><input type="text" id="aiFeeds" class="ltr" style="width:340px" placeholder="https://.../rss"></div>
+              </div>
+              <p class="hint" data-ai="safety"></p>
+              <div class="row" style="margin-top:8px"><button class="primary" id="aiSave"></button><button class="ghost" id="aiTest"></button><button class="ghost" id="aiRun"></button></div>
+              <div class="muted" id="aiEffect" style="font-size:12.5px;margin-top:10px"></div>
+              <h3 class="sec sec-h" data-ai="latest"></h3>
+              <div class="tablewrap" id="aiTable"></div>
             </div>
           </div>
         </div>
@@ -534,7 +562,7 @@ const REAL_ST = { open: "پوزیشن باز", pending: "Limit در انتظار
 const REAL_WHY = { sl: "حد ضرر", tp: "حد سود", robot: "ربات بست", manual: "دستی بسته شد", stop_out: "کمبود مارجین" };
 const TZ_FA = { "Asia/Tehran": "تهران", "Europe/London": "لندن", "UTC": "UTC", "America/New_York": "نیویورک", local: "ساعت ویندوز" };
 const KINDS = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", stop: "توقف", start: "شروع",
-                summary: "خلاصه", session: "جلسه", trade: "معامله واقعی", error: "خطا", log: "سیستم" };
+                summary: "خلاصه", session: "جلسه", trade: "معامله واقعی", error: "خطا", log: "سیستم", ai: "هوش مصنوعی اخبار" };
 const MT5 = { connected: "MT5 وصل", disconnected: "MT5 قطع", connecting: "اتصال…", not_used: "بازپخش (بدون MT5)", error: "خطای MT5" };
 
 // ------------------------------------------------------------------ helpers
@@ -867,8 +895,8 @@ async function pollEvents() {
   S.lastSeq = r.events[r.events.length - 1].seq;
   S.events.push(...r.events); if (S.events.length > 3000) S.events = S.events.slice(-3000);
   renderTermJournal();
-  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify", "discipline"].includes(x.kind) || x.kind === "calendar" || (x.kind === "exit" && /باطل/.test(x.title)))) {
-    if (e.kind === "calendar") toast(e.title + "\n" + e.body, "ok");
+  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify", "discipline"].includes(x.kind) || x.kind === "calendar" || (x.kind === "ai" && x.alert) || (x.kind === "exit" && /باطل/.test(x.title)))) {
+    if (e.kind === "calendar" || e.kind === "ai") toast(e.title + "\n" + e.body, "ok");
     if (ntOn("notify_sound_enabled")) beep();
     if (ntOn("notify_browser_enabled") && S.notify && "Notification" in window && Notification.permission === "granted") {
       try { new Notification(e.title, { body: e.body, tag: "alpha-" + e.seq }); } catch (err) { /* ignore */ } } }
@@ -1114,7 +1142,7 @@ const NT_FIELDS = [["ntToast", "notify_toast_enabled"], ["ntBrowser", "notify_br
   ["tgSignal", "telegram_signal_enabled"], ["tgAction", "telegram_action_enabled"], ["tgResult", "telegram_result_enabled"],
   ["tgSession", "telegram_session_enabled"], ["tgSummary", "telegram_summary_enabled"], ["tgTrade", "telegram_trade_enabled"],
   ["tgCalendar", "telegram_calendar_enabled"],
-  ["tgDiscipline", "telegram_discipline_enabled"]];
+  ["tgDiscipline", "telegram_discipline_enabled"], ["tgAi", "telegram_ai_enabled"]];
 function ntOn(key) { return !S.settings || S.settings[key] !== false; }
 for (const [id, key] of NT_FIELDS) $(id).addEventListener("change", async () => {
   try { S.settings = await post("/api/settings", { [key]: $(id).checked });
@@ -1746,6 +1774,77 @@ $("calSave").addEventListener("click", async () => {
     toast(ct("saved"), "ok"); CAL.filled = false; loadCalendar(); } catch (e) { toast(e.message, "err"); }
 });
 loadCalendar(); setInterval(loadCalendar, 60000);
+</script>
+<script>
+"use strict";
+// AI news analysis (P13): admin only. Every text is here (P5 adds English). The key is write-only: the API never returns it.
+const AI_TEXT = { fa: {
+  title: "هوش مصنوعی اخبار", enabled: "روشن", provider: "ارائه‌دهنده", model: "مدل", base_url: "آدرس پایه (OpenAI-compatible)",
+  key: "کلید API", key_save: "ذخیره کلید", key_clear: "حذف کلید", key_set: "تنظیم‌شده", key_unset: "تنظیم نشده", from_env: "از .env",
+  mode: "حالت", shadow: "فقط سایه (ثبت، بدون اعمال)", apply: "اعمال (فقط محتاط‌تر)", morning: "تحلیل صبح، ساعت", events: "برای هر خبر مهم:",
+  before: "دقیقه قبل و", after: "دقیقه بعد از انتشار", cap: "سقف هزینه روزانه ($)", feeds: "فیدهای RSS (با کاما)",
+  hint: "مدل تقویم اقتصادی و تیتر اخبار را می‌خواند و فقط می‌تواند سیستم را محتاط‌تر کند. تا کلید API تنظیم نشود هیچ کاری نمی‌کند.",
+  safety: "سقف ایمنی در کد است، نه در متن پرامپت: فقط توقف سیگنال تازه، کاهش ریسک (حداکثر ×۱)، رد یک جهت، یا پریست کم‌ریسک‌تر برای جلسه بعد (ترتیب: مبتدی/محتاط < شاهین/ترکیبی < کمین < حرفه‌ای < صبور < پرریسک). پوزیشن‌های باز دست نمی‌خورند. جلسه در حال اجرا پریست خود را نگه می‌دارد. اگر مدل در دسترس نبود یا جواب نامعتبر داد، سیستم مثل همیشه کار می‌کند. فیدها منبع تاییدنشده‌اند.",
+  save: "ذخیره", test: "تست اتصال", run: "تحلیل همین الان", latest: "آخرین تحلیل‌ها", saved: "تنظیمات هوش مصنوعی ذخیره شد.",
+  time: "زمان", kind: "نوع", status: "وضعیت", decision: "تصمیم", reason: "دلیل", cost: "هزینه", none: "هنوز تحلیلی ثبت نشده است.",
+  off: "خاموش (کلید تنظیم نشده)", on_shadow: "روشن — سایه", on_apply: "روشن — اعمال", spent: (a, b) => `امروز ${a}$ از ${b}$`,
+  effect: "اثر فعلی", shadow_effect: "اثر سایه (اگر اعمال می‌شد)", next: "اجرای بعدی",
+  st: { ok: "انجام شد", invalid: "پاسخ نامعتبر", error: "خطا", skipped: "انجام نشد" },
+  kinds: { morning: "صبح", pre: "پیش از خبر", post: "بعد از خبر", manual: "دستی", test: "تست" },
+} };
+function at_(k) { return AI_TEXT.fa[k]; }
+const AI = { s: null, filled: false };
+function aiInit() {
+  for (const el of document.querySelectorAll("[data-ai]")) { const t = at_(el.dataset.ai); if (typeof t === "string") el.textContent = t; }
+  $("aiMode").options[0].textContent = at_("shadow"); $("aiMode").options[1].textContent = at_("apply");
+  $("aiKeySave").textContent = at_("key_save"); $("aiKeyClear").textContent = at_("key_clear");
+  $("aiSave").textContent = at_("save"); $("aiTest").textContent = at_("test"); $("aiRun").textContent = at_("run");
+}
+function aiModelKey() { return $("aiProvider").value + "_model"; }
+function aiFill(s) {
+  AI.s = s; $("aiEnabled").checked = !!s.enabled; $("aiProvider").value = s.provider; $("aiModel").value = s[aiModelKey()] || "";
+  $("aiBase").value = s.openai_base_url || ""; $("aiMode").value = s.mode; $("aiMorning").checked = !!s.morning_enabled;
+  $("aiMorningTime").value = s.morning_time; $("aiEvents").checked = !!s.events_enabled; $("aiBefore").value = s.before_min;
+  $("aiAfter").value = s.after_min; $("aiCap").value = s.daily_cost_cap_usd; $("aiFeeds").value = (s.feeds || []).join(", ");
+  $("aiBaseRow").style.display = s.provider === "openai" ? "" : "none";
+}
+function aiEff(e) { return esc(e.text_fa || "-"); }
+function aiRender(st, rows) {
+  const k = (st.keys || {})[$("aiProvider").value] || {};
+  $("aiKeyState").textContent = k.set ? `${at_("key_set")} ${k.masked || ""}${k.source === "env" ? " (" + at_("from_env") + ")" : ""}` : at_("key_unset");
+  $("aiState").textContent = !st.configured ? at_("off") : (st.mode === "apply" ? at_("on_apply") : at_("on_shadow"));
+  $("aiSpent").textContent = at_("spent")(Number(st.spent_today_usd || 0).toFixed(4), st.cap_usd);
+  const nxt = (st.next_runs || [])[0];
+  $("aiEffect").innerHTML = `${at_("effect")}: ${aiEff(st.effect || {})} · ${at_("shadow_effect")}: ${aiEff(st.shadow_effect || {})}`
+    + (nxt ? ` · ${at_("next")}: ${esc(at_("kinds")[nxt.kind] || nxt.kind)} <span class="ltr">${esc(dhmZ(nxt.due_utc))}</span>` : "")
+    + (st.last_error_fa ? `<br>${esc(st.last_error_fa)}` : "");
+  $("aiTable").innerHTML = rows.length ? `<table class="grid"><tr><th>${at_("time")}</th><th>${at_("kind")}</th><th>${at_("status")}</th><th>${at_("decision")}</th><th>${at_("reason")}</th><th>${at_("cost")}</th></tr>`
+    + rows.map((r) => { const d = r.decision || {}; const what = r.status === "ok" ? [d.pause ? "توقف" : "", d.risk_scale < 1 ? "ریسک ×" + d.risk_scale : "", d.refuse ? (d.refuse === "buy" ? "رد خرید" : "رد فروش") : "", d.preset ? "پریست کمتر" : ""].filter(Boolean).join("، ") || "بدون اثر" : "-";
+      return `<tr><td class="ltr">${esc(dhmZ(r.time_utc))}</td><td>${esc(at_("kinds")[r.kind] || r.kind)}${r.mode === "shadow" && r.status === "ok" ? " (سایه)" : ""}</td><td>${esc(at_("st")[r.status] || r.status)}</td>
+        <td>${esc(what)}</td><td>${esc(r.reason_fa || r.error_fa || "")}</td><td class="ltr num">${esc(Number(r.cost_usd || 0).toFixed(4))}</td></tr>`; }).join("") + "</table>"
+    : `<div class="empty">${at_("none")}</div>`;
+}
+async function aiLoad() {
+  try { const [st, s, a] = await Promise.all([api("/api/ai"), api("/api/ai/settings"), api("/api/ai/analyses?limit=15")]);
+    if (!AI.filled) { aiFill(s); AI.filled = true; } aiRender(st, a.analyses || []); } catch (e) { /* not admin, or the engine is away */ }
+}
+aiInit();
+$("aiProvider").addEventListener("change", () => { if (AI.s) $("aiModel").value = AI.s[aiModelKey()] || ""; $("aiBaseRow").style.display = $("aiProvider").value === "openai" ? "" : "none"; aiLoad(); });
+$("aiSave").addEventListener("click", async () => {
+  try { const body = { enabled: $("aiEnabled").checked, provider: $("aiProvider").value, mode: $("aiMode").value, morning_enabled: $("aiMorning").checked,
+      morning_time: $("aiMorningTime").value, events_enabled: $("aiEvents").checked, before_min: Number($("aiBefore").value), after_min: Number($("aiAfter").value),
+      daily_cost_cap_usd: Number($("aiCap").value), feeds: $("aiFeeds").value, [aiModelKey()]: $("aiModel").value.trim() };
+    if ($("aiProvider").value === "openai") body.openai_base_url = $("aiBase").value.trim();
+    aiFill(await post("/api/ai/settings", body)); toast(at_("saved"), "ok"); aiLoad(); } catch (e) { toast(e.message, "err"); }
+});
+$("aiKeySave").addEventListener("click", async () => {
+  const key = $("aiKey").value.trim(); if (!key) return;
+  try { await post("/api/ai/key", { provider: $("aiProvider").value, key }); $("aiKey").value = ""; toast(at_("key_set"), "ok"); aiLoad(); } catch (e) { toast(e.message, "err"); }
+});
+$("aiKeyClear").addEventListener("click", async () => { try { await post("/api/ai/key/clear", { provider: $("aiProvider").value }); aiLoad(); } catch (e) { toast(e.message, "err"); } });
+$("aiTest").addEventListener("click", async () => { try { const r = await post("/api/ai/test", { provider: $("aiProvider").value }); toast(r.message_fa + (r.latency_ms != null ? ` (${r.latency_ms} ms)` : ""), r.ok ? "ok" : "err"); aiLoad(); } catch (e) { toast(e.message, "err"); } });
+$("aiRun").addEventListener("click", async () => { try { const r = await post("/api/ai/run"); toast(r.reason_fa || r.error_fa || "-", r.status === "ok" ? "ok" : "err"); aiLoad(); } catch (e) { toast(e.message, "err"); } });
+aiLoad(); setInterval(aiLoad, 60000);
 </script>
 </body>
 </html>

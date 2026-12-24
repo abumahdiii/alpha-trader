@@ -8,7 +8,8 @@ Usage (from ``engine/``)::
     .venv\\Scripts\\python.exe -m alpha_engine.tools.weekly_report --promote        # challenger -> champion
     .venv\\Scripts\\python.exe -m alpha_engine.tools.weekly_report --challenger "grid:step2|trail|sweep|cap0|nostop"
 
-No MT5 connection: cached bars + the day block files (``data/systems/price_blocks/blocks/``) only. Logic, rules and
+No MT5 connection: cached bars + the day block files (``data/systems/price_blocks/blocks/``) only. Extra section (P13): the AI news layer "with AI" vs
+"without AI" over the week's live signals (:func:`alpha_engine.ai_news.measure.compare`; empty without reviews). Logic, rules and
 the worked example: :mod:`alpha_engine.systems.weekly`. Outputs: ``<data_dir>/systems/price_blocks/weekly/<label>_
 <monday>/report.html`` + ``report.json``; the ledger is ``weekly/ledger.json``.
 
@@ -28,6 +29,7 @@ from typing import TextIO
 
 import pandas as pd
 
+from ..ai_news import measure as ai_measure
 from ..config import Settings, get_settings
 from ..logging_setup import configure_logging, get_logger, is_dev_mode
 from ..systems import weekly as W
@@ -169,6 +171,12 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
         report["search"] = W.search(srows, [w.label for w, _ in weeks], W.SearchCriteria(),
                                     ledger["roles"]["champion"])
 
+    try:  # P13: the AI news layer on the same week's LIVE signals (forward test + shadow)
+        report["ai_news"] = ai_measure.compare(settings.data_dir, "price_blocks", week.start.date(),
+                                               (week.end - pd.Timedelta(days=1)).date())
+    except (OSError, ValueError) as exc:
+        report["ai_news"] = {"error": type(exc).__name__}
+
     out_dir = Path(args.out) if args.out else base / "weekly" / f"{week.label}_{week.start.date()}"
     W.write_report(out_dir, report)
 
@@ -187,6 +195,9 @@ def run(argv: Sequence[str] | None = None, *, settings: Settings | None = None, 
         s = report["search"]
         print(f"  جست‌وجو: جمع هفته‌های کنار {s['lowo_total']:.2f}؛ رقیب پیشنهادی: "
               f"{W._name(s['proposal']) if s['proposal'] else 'ندارد'}", file=out)
+    if "total" in report.get("ai_news", {}):
+        for line in ai_measure.lines_fa(report["ai_news"]):
+            print("  " + line, file=out)
     print(f"گزارش: {out_dir / 'report.html'}", file=out)
     return 0
 

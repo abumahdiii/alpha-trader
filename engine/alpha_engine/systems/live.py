@@ -76,7 +76,7 @@ from ..data.symbols import SymbolSpec
 from ..logging_setup import get_logger, is_dev_mode
 from ..strategy.params import params_hash
 from .account import CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_NO_HEDGE, CANCEL_RISK_BUDGET, STOP_DAY_LOSS
-from .news_pause import CANCEL_NEWS_PAUSE, EntryFilter
+from .news_pause import CANCEL_AI_DIRECTION, CANCEL_AI_MIN_VOLUME, CANCEL_AI_PAUSE, CANCEL_NEWS_PAUSE, EntryFilter
 from .base import LoadedInput, RunSpec, TradingSystem
 from .execution import SystemSession
 from .orders import (
@@ -117,6 +117,9 @@ CANCEL_REASONS_FA = {
     CANCEL_DAY_RISK: "ضرر احتمالی روز به حد توقف روزانه می‌رسید",
     CANCEL_NO_HEDGE: "منع هج: پوزیشن باز در جهت مخالف",
     CANCEL_NEWS_PAUSE: "توقف خبری: نزدیک رویداد مهم اقتصادی",
+    CANCEL_AI_PAUSE: "هوش مصنوعی اخبار: توقف سیگنال تازه",
+    CANCEL_AI_DIRECTION: "هوش مصنوعی اخبار: این جهت فعلا رد می‌شود",
+    CANCEL_AI_MIN_VOLUME: "هوش مصنوعی اخبار: حجم کم‌شده کمتر از حداقل لات بود",
     CANCEL_END_OF_DATA: "پایان روز",
     CANCEL_WINDOW_END: "پایان بازه",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
@@ -622,7 +625,12 @@ class LiveSystemRunner:
                 "day_start_balance": self.day_start_balance, "day_carry_pnl": round(self.day_carry_pnl, 2),
                 "day_limit_usd": round(self.day_limit_usd, 2), "day_group": self.day_group}
         if self.entry_filter is not None:  # news pause (P9): only when on, so older session files look the same
-            info["news_pause"] = self.entry_filter.describe()
+            desc = dict(self.entry_filter.describe())
+            ai = desc.pop("ai", None)  # the AI news layer (P13) wraps the pause: its own key
+            if desc.get("enabled", True):
+                info["news_pause"] = desc
+            if ai:
+                info["ai_news"] = ai
         return info
 
     def warm_up(self, snapshot: Snapshot) -> list[Alert]:

@@ -132,6 +132,8 @@ EVENTS = {  # flag kind -> one page event of that kind
                  "body": "17:00 — USD Non-Farm Employment Change"},  # economic-event warning (P9)
     "discipline": {"kind": "discipline", "alert": True, "title": "نزدیک حد ضرر هفتگی",
                    "body": "-80.00$ از +100.00$ (80.0٪)."},  # account discipline (P10)
+    "ai": {"kind": "ai", "alert": True, "title": "هوش مصنوعی اخبار (پیش از خبر مهم): توقف سیگنال تازه",
+           "body": "پیش از NFP محتاط باشید."},  # AI news decision (P13)
 }
 
 
