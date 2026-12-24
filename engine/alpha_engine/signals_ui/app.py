@@ -18,6 +18,8 @@ Endpoints (JSON unless noted):
 * ``GET /api/trade``, ``POST /api/trade/enable`` / ``off`` / ``forget`` -- the work mode (signal only / may trade) and the
   saved session permission (:mod:`alpha_engine.trade_permission`). ``off`` is the instant stop: it also closes what the
   running session has open in the account (:mod:`alpha_engine.trade_bridge`);
+* ``GET /api/discipline`` -- account discipline (P10, :mod:`.discipline`): day / week / month loss caps and profit
+  targets of the running session's account (else of the console's account, read only);
 * ``GET /api/telegram`` (bot state: configured, running, queue, last error; never the token) /
   ``POST /api/telegram/test`` (queue a test message) -- the Telegram bot (:mod:`alpha_engine.telegram_bot`; on only
   with ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID`` in ``.env``). Its commands use the same start / stop / instant-stop
@@ -81,7 +83,9 @@ from ..users.notify import UserFanout
 from ..users.web import install_routes, link_telegram
 from . import backtests as bt
 from . import calendar_api, report_api, store
+from . import discipline
 from .backtest_jobs import BacktestManager
+from .discipline_rules import DisciplineSettings
 from .worker import SessionManager, StartRefused, today_utc
 
 logger = get_logger(__name__)
@@ -108,13 +112,14 @@ class StartRequest(BaseModel):
     day_account: str = Field(default="ask", min_length=1, max_length=64)
     # may this live session trade? "no" (default) = signal only, "ask" = answer with trade_choice unless saved
     trade: Literal["no", "ask", "yes"] = "no"
-    trade_remember: bool = False  # with "yes": save the permission for later sessions of the same account
+    # with "yes": save the permission for later sessions of the same account (None = the remembered tick, default on)
+    trade_remember: bool | None = None
     open_console: bool = False  # the user confirmed: open the closed console, wait for its login, then start
 
     model_config = {"populate_by_name": True}
 
 
-class SettingsRequest(BaseModel):
+class SettingsRequest(DisciplineSettings):  # + the account-discipline limits (P10)
     preset: str | None = None
     blocks_file: str | None = None
     display_tz: str | None = None
@@ -151,6 +156,7 @@ class SettingsRequest(BaseModel):
     telegram_trade_enabled: bool | None = None
     telegram_calendar_enabled: bool | None = None  # calendar warnings (P9)
     console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = the default
+    trade_save_default: bool | None = None  # the "save for later sessions" tick (one initial permission)
 
 
 class TradeEnableRequest(BaseModel):
@@ -159,6 +165,7 @@ class TradeEnableRequest(BaseModel):
     confirmed: bool
     trade_mode: str = Field(max_length=20)
     login_masked: str = Field(max_length=40)
+    save: bool | None = None  # save for later sessions (None = the remembered tick, default on)
 
 
 class ConsoleProbeRequest(BaseModel):
@@ -244,6 +251,9 @@ class StatusResponse(BaseModel):
     # shared daily account loss limit: {enabled, pct, base, limit_usd, carry_pnl, session_pnl, used_usd, left_usd,
     # stopped}; used_usd > 0 = loss of the day so far (earlier sessions + this one, closed)
     day_guard: dict[str, Any] = {"enabled": False}
+    # account discipline (P10): {enabled, account, zone, warn_pct, held, reasons_fa, rows: [{period, rule, label_fa,
+    # key, start_utc, end_utc, unit, value, base, limit_usd, pnl, used, progress, state: ok|warn|reached, latched}]}
+    discipline: dict[str, Any] = {"enabled": False}
 
 
 class BlocksUploadResponse(BaseModel):
@@ -490,7 +500,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                            replay_date=req.replay_date, from_time=req.from_, symbol=req.symbol, overrides=overrides,
                            resume=req.resume,
                            day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None,
-                           day_account=req.day_account, trade_gate=console_gate, console=console)
+                           day_account=req.day_account, trade_gate=console_gate, console=console,
+                           account_hint=permission.account_hint(console) if req.mode == "live" else None)
         if mgr.trade_permission is not None and permission.view()["mode"] != MAY_TRADE:
             mgr.revoke_trade()  # switched off in the instant between the gate and the start
             return mgr.status()
@@ -502,10 +513,23 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         permission.disable()
         return mgr.revoke_trade()
 
+    def _save_tick(explicit: bool | None) -> bool:
+        """The "save for later sessions" tick: the user's choice now (remembered for the next time), else the last one
+        (default on: one initial permission is enough)."""
+        if explicit is None:
+            return bool(store.read_ui_settings(data_dir, system.name).get("trade_save_default", True))
+        try:
+            store.write_ui_settings(data_dir, system.name, {"trade_save_default": bool(explicit)})
+        except store.StoreError:
+            if is_dev_mode():
+                logger.debug("signals ui: save tick not remembered (settings unreadable)")
+        return bool(explicit)
+
     @app.post("/api/session/start", response_model=StatusResponse)
     def start(req: StartRequest) -> dict[str, Any]:
+        remember = _save_tick(req.trade_remember) if req.trade == "yes" else False
         try:
-            return start_session(req, lambda: permission.session_gate(req.trade, remember=req.trade_remember))
+            return start_session(req, lambda: permission.session_gate(req.trade, remember=remember))
         except StartRefused as exc:
             raise _bad(exc.messages_fa, exc.status_code) from None
 
@@ -581,7 +605,7 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         picked = _console(saved)["console"]
         try:
             view = permission.enable(picked.path if picked else "", confirmed_type=req.trade_mode,
-                                     login_masked=req.login_masked)
+                                     login_masked=req.login_masked, save=_save_tick(req.save))
         except PermissionRefused as exc:
             raise _bad([exc.message_fa]) from None
         if not saved["console"]:  # the default console is pinned: a later default can never move the permission
@@ -639,7 +663,23 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         except store.StoreError as exc:
             raise _bad(exc.messages_fa) from None
         replaced = bool(row.pop("replaced"))
+        mgr.discipline_touch()  # a reported result counts for the account's limits
         return {"ok": True, "replaced": replaced, "row": row}
+
+    @app.get("/api/discipline")
+    def discipline_view() -> dict[str, Any]:
+        """Limits of the running live session's account; without one, of the account the next session on the console
+        would count for (read only: no warning is given from here)."""
+        st = mgr.status()
+        if st["running"] and st.get("mode") == "live":
+            return st["discipline"]
+        saved = store.read_ui_settings(data_dir, system.name)
+        picked = _console(saved)["console"]
+        path = picked.path if picked else None
+        hint = permission.account_hint(path)
+        return {**discipline.preview(data_dir, system.name, discipline.account_key(hint[0] if hint else None, path),
+                                     saved, float(saved.get("initial_balance") or 1000.0)),
+                "account_fa": (hint[1] if hint else None) or "حساب این کنسول (فقط سیگنال)"}
 
     @app.get("/api/summary", response_model=SummaryResponse, response_model_by_alias=True)
     def summary(from_: str | None = Query(default=None, alias="from"), to: str | None = None) -> dict[str, Any]:

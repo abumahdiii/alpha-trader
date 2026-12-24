@@ -76,7 +76,8 @@ _ANY_TOKEN_RE = re.compile(r"bot\d{3,}:[A-Za-z0-9_-]+")
 FLAG_KEYS = {"signal": "telegram_signal_enabled", "action": "telegram_action_enabled",
              "result": "telegram_result_enabled", "session": "telegram_session_enabled",
              "summary": "telegram_summary_enabled", "trade": "telegram_trade_enabled",
-             "calendar": "telegram_calendar_enabled"}
+             "calendar": "telegram_calendar_enabled",
+             "discipline": "telegram_discipline_enabled"}  # account discipline warnings (P10)
 HELP_FA = ("فرمان‌ها:\n"
            "/status وضعیت جلسه\n"
            "/start [پریست] [continue|fresh] [new] شروع جلسه لایو (پیش‌فرض: آخرین پریست و فایل بلوک صفحه)\n"
@@ -241,6 +242,8 @@ def format_event(event: Mapping[str, Any], info: Mapping[str, Any] | None = None
         return "session", s_title + (f"\n{s_body}" if s_body else "")
     if kind == "summary" and event.get("alert"):
         return "summary", f"{title}\n{body}".strip()
+    if kind == "discipline" and event.get("alert"):
+        return "discipline", "انضباط حساب: " + title + (f"\n{body}" if body else "")
     if kind == "trade" and event.get("alert"):
         return "trade", f"معامله واقعی: {title}" + (f"\n{body}" if body else "")
     if kind == "calendar" and event.get("alert"):  # economic-event warning (P9), not tied to a session

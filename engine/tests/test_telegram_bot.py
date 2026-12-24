@@ -130,6 +130,8 @@ EVENTS = {  # flag kind -> one page event of that kind
     "trade": {"kind": "trade", "alert": True, "title": "سفارش واقعی رد شد", "body": "retcode 10019"},
     "calendar": {"kind": "calendar", "alert": True, "title": "خبر مهم تا 15 دقیقه دیگر: USD",
                  "body": "17:00 — USD Non-Farm Employment Change"},  # economic-event warning (P9)
+    "discipline": {"kind": "discipline", "alert": True, "title": "نزدیک حد ضرر هفتگی",
+                   "body": "-80.00$ از +100.00$ (80.0٪)."},  # account discipline (P10)
 }
 
 
@@ -482,9 +484,10 @@ def tg(tmp_path, make_settings):
     mgr.stop(timeout=10)
 
 
-def _turn_on(tg) -> None:
+def _turn_on(tg, **extra: Any) -> None:
     assert tg.client.post("/api/settings", json={"console": X}).status_code == 200
-    r = tg.client.post("/api/trade/enable", json={"confirmed": True, "trade_mode": "demo", "login_masked": "****5678"})
+    r = tg.client.post("/api/trade/enable", json={"confirmed": True, "trade_mode": "demo", "login_masked": "****5678",
+                                                  **extra})
     assert r.status_code == 200 and r.json()["mode"] == "may_trade"
 
 
@@ -496,7 +499,7 @@ def test_start_from_telegram_trades_only_with_a_saved_permission(tg) -> None:
     assert "در حال اجراست" in status and "حالت: فقط سیگنال" in status and "اجازه معامله: خاموش" in status
     assert "یک جلسه در حال اجراست" in tg.say("/start")  # one session at a time, as on the page
     tg.stop()
-    _turn_on(tg)  # "may trade" on but NOT saved: Telegram never answers the question with yes
+    _turn_on(tg, save=False)  # "may trade" on, "save" UNticked: Telegram never answers the question with yes
     reply = tg.say("/start")
     assert "فقط سیگنال" in reply and "ذخیره نشده" in reply
     assert tg.mgr.trade_permission is None and FakeBridge.made == []

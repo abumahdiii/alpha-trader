@@ -443,6 +443,12 @@
                 <div class="field"><label><input type="checkbox" id="noHedge"> منع هج: خرید و فروش هم‌زمان ممنوع</label>
                   <span class="hint">وقتی پوزیشنی در یک جهت باز است، سیگنال Market جهت مخالف پیشنهاد نمی‌شود و Limit جهت مخالف به‌جای پر شدن لغو می‌شود. برای حساب‌هایی که هج را ممنوع کرده‌اند.</span></div>
               </div>
+              <h4 style="margin:18px 0 4px;font-size:13.5px">انضباط حساب (روزانه، هفتگی، ماهانه)</h4>
+              <span class="hint muted" style="font-size:12px">همه جلسه‌های همین حساب با هم (نتیجه واقعی، وگرنه مجازی). دوره‌ها به منطقه زمانی «نمایش»؛ هفته از دوشنبه. درصد از موجودی اول دوره. بعد از رسیدن به هر حد، سیگنال‌ها با برچسب «بعد از حد» می‌آیند و معامله خودکار تا پایان همان دوره پوزیشن تازه‌ای باز نمی‌کند (پوزیشن‌های باز با SL/TP خود ادامه دارند).</span>
+              <div class="form-grid" style="margin-top:10px" id="discGrid"></div>
+              <div class="form-grid" style="margin-top:6px">
+                <div class="field"><label>هشدار نزدیک شدن (درصد حد)</label><input type="number" id="discWarn" min="10" max="99" step="5"></div>
+              </div>
               <div class="row" style="margin-top:14px"><button id="saveSettings">ذخیره</button>
                 <span class="hint">تغییر از جلسه بعد اعمال می‌شود (توقف و شروع دوباره).</span></div>
             </div>
@@ -497,6 +503,7 @@
                 <div class="field"><label><input type="checkbox" id="tgSummary"> خلاصه روز</label></div>
                 <div class="field"><label><input type="checkbox" id="tgTrade"> هشدار معامله واقعی</label></div>
                 <div class="field"><label><input type="checkbox" id="tgCalendar"> هشدار خبر مهم اقتصادی</label></div>
+                <div class="field"><label><input type="checkbox" id="tgDiscipline"> هشدار انضباط حساب</label></div>
               </div>
               <div class="row" style="margin-top:10px"><button class="ghost" id="tgTest">پیام آزمایشی</button>
                 <span class="hint">توکن ربات و شناسه چت فقط در فایل .env هستند. فرمان‌ها: /status، /start، /stop، /panic؛ فایل بلوک .txt را هم می‌شود به ربات فرستاد.</span></div>
@@ -603,6 +610,8 @@ function renderStatus(st) {
   if (st.preset) c.push(`<span class="chip" title="${esc(st.preset)} — ${esc(st.preset_title_fa || "")}">نسخه: ${esc(presetName(st.preset))}</span>`);
   const dg = st.day_guard || {};
   if (dg.enabled) c.push(`<span class="chip" title="حد ضرر روزانه حساب: ${fmt(dg.pct, 1)}٪ از ${fmt(dg.base)}"${dg.used_usd >= dg.limit_usd * 0.8 ? ' style="background:var(--sell-bg);color:var(--sell)"' : ""}>ضرر امروز (حساب ${hmZ(dg.group_started_utc)}) ${fmt(Math.max(0, dg.used_usd))}$ از ${fmt(dg.limit_usd)}$</span>`);
+  for (const r of ((st.discipline || {}).rows || []).filter((x) => x.state !== "ok"))
+    c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(r.key)}">${esc(r.label_fa)}: ${fmt(r.pnl)}$ از ${fmt(r.limit_usd)}$${r.state === "reached" ? " (رسید)" : ""}</span>`);
   if (st.daily_stop) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)">${dg.stopped ? "توقف پیشنهادها برای این حساب تا پایان روز" : "توقف پیشنهادها در این جلسه"}</span>`);
   if (st.last_error) c.push(`<span class="chip" style="background:var(--sell-bg);color:var(--sell)" title="${esc(st.last_error)}">خطا</span>`);
   $("chips").innerHTML = c.join("");
@@ -721,7 +730,8 @@ function sigRow(s) {
   const d = (v) => v == null ? "" : `<span class="sub ltr">${fmt(Math.abs(v))} فاصله</span>`;
   const status = need ? `<span class="tag act">اقدام: بستن</span>` : move ? `<span class="tag move">اقدام: SL</span>` :
     `<span class="tag ${esc(s.virtual_status)}">${esc(VSTATUS[s.virtual_status] || s.virtual_status)}</span>` +
-    (stale ? ` <span class="tag stale" title="جلسه ${esc(s.session_id)} دیگر اجرا نمی‌شود">جلسه متوقف شد</span>` : "");
+    (stale ? ` <span class="tag stale" title="جلسه ${esc(s.session_id)} دیگر اجرا نمی‌شود">جلسه متوقف شد</span>` : "") +
+    (s.after_limit ? ` <span class="tag stale" title="${esc(s.after_limit.join("، "))}">بعد از حد</span>` : "");
   const ids = `data-id="${esc(s.order_id)}" data-sid="${esc(s.session_id)}" data-date="${esc(s.date)}"`;
   return `<tr class="sigrow ${side}${need ? " need" : move ? " move" : ""}" ${ids}>
     <td>${when(s.placed_utc)}</td>
@@ -752,6 +762,7 @@ function renderActive() {
     badge.textContent = nAct; badge.className = "badge show"; }
   else if (!st.running && st.ended_reason === "day_end" && st.mode === "live") { bar.className = "alertbar show";
     bar.innerHTML = "روز تمام شد؛ فایل بلوک روز جدید را انتخاب و شروع کنید."; badge.className = "badge"; }
+  else if ((st.discipline || {}).held) { bar.className = "alertbar show bad"; bar.innerHTML = `<b>بعد از حد:</b> ${esc(st.discipline.reasons_fa.join("، "))}. سیگنال‌ها با برچسب «بعد از حد» می‌آیند و معامله خودکار تا پایان دوره پوزیشن تازه‌ای باز نمی‌کند.`; badge.className = "badge"; }
   else if (st.daily_stop && (st.day_guard || {}).stopped) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف پیشنهادها برای این حساب تا پایان روز.</b> حد ضرر روزانه حساب پر شد. برای حساب دیگر، جلسه را شروع کنید و «حساب دیگر» را انتخاب کنید."; badge.className = "badge"; }
   else if (st.daily_stop) { bar.className = "alertbar show"; bar.innerHTML = "<b>توقف پیشنهادها در این جلسه.</b> قانون توقف خودکار رسید. برای ادامه در ساعت دیگر، جلسه را متوقف و دوباره شروع کنید (شمارش از صفر)."; badge.className = "badge"; }
   else { bar.className = "alertbar"; badge.className = "badge"; }
@@ -856,7 +867,7 @@ async function pollEvents() {
   S.lastSeq = r.events[r.events.length - 1].seq;
   S.events.push(...r.events); if (S.events.length > 3000) S.events = S.events.slice(-3000);
   renderTermJournal();
-  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify"].includes(x.kind) || x.kind === "calendar" || (x.kind === "exit" && /باطل/.test(x.title)))) {
+  if (!S.first) for (const e of r.events.filter((x) => ["order", "stop", "modify", "discipline"].includes(x.kind) || x.kind === "calendar" || (x.kind === "exit" && /باطل/.test(x.title)))) {
     if (e.kind === "calendar") toast(e.title + "\n" + e.body, "ok");
     if (ntOn("notify_sound_enabled")) beep();
     if (ntOn("notify_browser_enabled") && S.notify && "Notification" in window && Notification.permission === "granted") {
@@ -1060,6 +1071,18 @@ function stopHint() {
 }
 for (const [on, , val] of STOP_FIELDS) { $(on).addEventListener("change", stopHint); $(val).addEventListener("input", stopHint); }
 $("balance").addEventListener("input", stopHint);
+// account discipline (P10): one row per period x rule (tick, number, % / $)
+const DISC = [["day", "روزانه"], ["week", "هفتگی"], ["month", "ماهانه"]].flatMap(([p, pf]) =>
+  [["loss", "حد ضرر"], ["profit", "هدف سود"]].map(([r, rf]) => ({ key: `disc_${p}_${r}`, id: `disc_${p}_${r}`, label: `${rf} ${pf}` })));
+$("discGrid").innerHTML = DISC.map((d) => `<div class="field"><label><input type="checkbox" id="${d.id}On"> ${d.label}</label>
+  <div class="row"><input type="number" id="${d.id}" min="0.01" step="0.5" style="flex:1"><select id="${d.id}Unit"><option value="pct">٪</option><option value="usd">$</option></select></div></div>`).join("");
+for (const d of DISC) $(d.id + "On").addEventListener("change", () => { $(d.id).disabled = !$(d.id + "On").checked; });
+function discLoad() { for (const d of DISC) { $(d.id + "On").checked = !!S.settings[d.key + "_enabled"];
+  if (S.settings[d.key] != null) $(d.id).value = S.settings[d.key]; $(d.id + "Unit").value = S.settings[d.key + "_unit"] || "pct";
+  $(d.id).disabled = !$(d.id + "On").checked; } $("discWarn").value = S.settings.disc_warn_pct != null ? S.settings.disc_warn_pct : 80; }
+function discBody() { const o = { disc_warn_pct: $("discWarn").value === "" ? null : Number($("discWarn").value) };
+  for (const d of DISC) { o[d.key + "_enabled"] = $(d.id + "On").checked; o[d.key] = $(d.id).value === "" ? null : Number($(d.id).value);
+    o[d.key + "_unit"] = $(d.id + "Unit").value; } return o; }
 async function loadSettings() {
   try { S.settings = await api("/api/settings"); } catch (e) { S.settings = { initial_balance: 1000, max_open_risk_pct: 10 }; }
   $("balance").value = S.settings.initial_balance; $("riskPct").value = S.settings.max_open_risk_pct; riskHint();
@@ -1074,6 +1097,7 @@ async function loadSettings() {
   $("dayOpenRisk").checked = !!S.settings.day_open_risk_enabled;
   $("noHedge").checked = !!S.settings.no_hedge_enabled;
   for (const [id, key] of NT_FIELDS) $(id).checked = ntOn(key);
+  discLoad();
   stopHint();
   $("displayTz").value = S.settings.display_tz || "Asia/Tehran"; tzHint();
 }
@@ -1089,7 +1113,8 @@ $("displayTz").addEventListener("change", async () => {
 const NT_FIELDS = [["ntToast", "notify_toast_enabled"], ["ntBrowser", "notify_browser_enabled"], ["ntSound", "notify_sound_enabled"],
   ["tgSignal", "telegram_signal_enabled"], ["tgAction", "telegram_action_enabled"], ["tgResult", "telegram_result_enabled"],
   ["tgSession", "telegram_session_enabled"], ["tgSummary", "telegram_summary_enabled"], ["tgTrade", "telegram_trade_enabled"],
-  ["tgCalendar", "telegram_calendar_enabled"]];
+  ["tgCalendar", "telegram_calendar_enabled"],
+  ["tgDiscipline", "telegram_discipline_enabled"]];
 function ntOn(key) { return !S.settings || S.settings[key] !== false; }
 for (const [id, key] of NT_FIELDS) $(id).addEventListener("change", async () => {
   try { S.settings = await post("/api/settings", { [key]: $(id).checked });
@@ -1177,6 +1202,7 @@ $("tgTest").addEventListener("click", async () => {
   try { renderTelegram(await post("/api/telegram/test")); toast("پیام آزمایشی در صف ارسال است.", "ok"); setTimeout(loadTelegram, 3000); }
   catch (e) { toast(e.message, "err"); }
 });
+function saveTick() { return !S.settings || S.settings.trade_save_default !== false; }
 async function loadTrade() { try { renderTrade(await api("/api/trade")); } catch (e) { toast(e.message, "err"); } }
 async function tradeOff() {
   toast("در حال بستن سفارش‌ها و پوزیشن‌های برنامه…");
@@ -1194,10 +1220,12 @@ async function tradeOn() {
   const type = CON_TYPE[i.trade_mode] || CON_TYPE.unknown; const demo = i.trade_mode === "demo";
   openModal("اجازه معامله", `<p style="font-size:26px;font-weight:700;margin:0;text-align:center;color:${demo ? "var(--buy)" : "var(--sell)"}">${type}</p>
     <p style="margin:0;text-align:center">${esc(i.company)}<br><span dir="ltr">${esc(i.server)} ${esc(i.login_masked || "")}</span></p>
-    <label class="choice"><input type="checkbox" id="tmOk"> بررسی کردم، این حساب <b>${type}</b> است و اجازه معامله می‌دهم.</label>`, async () => {
+    <label class="choice"><input type="checkbox" id="tmOk"> بررسی کردم، این حساب <b>${type}</b> است و اجازه معامله می‌دهم.</label>
+    <label><input type="checkbox" id="tmSave" ${saveTick() ? "checked" : ""}> برای سشن‌های بعدی هم ذخیره شود (یک اجازه برای همه کارهای خودکار)</label>`, async () => {
     if (!$("tmOk").checked) { toast("اول نوع حساب را تایید کنید.", "err"); return "keep"; }
-    renderTrade(await post("/api/trade/enable", { confirmed: true, trade_mode: i.trade_mode, login_masked: i.login_masked || "" }));
-    toast("اجازه معامله ثبت شد؛ در شروع سشن پرسیده می‌شود.", "ok");
+    const t = await post("/api/trade/enable", { confirmed: true, trade_mode: i.trade_mode, login_masked: i.login_masked || "", save: $("tmSave").checked });
+    renderTrade(t); S.settings = Object.assign({}, S.settings || {}, { trade_save_default: $("tmSave").checked });
+    toast(t.saved ? "اجازه معامله ثبت و ذخیره شد؛ سشن‌های بعدی بدون پرسش معامله می‌کنند." : "اجازه معامله ثبت شد؛ در شروع هر سشن پرسیده می‌شود.", "ok");
   }, { okText: "اجازه می‌دهم" });
 }
 $("tradeMode").addEventListener("click", async (ev) => {
@@ -1215,7 +1243,8 @@ function settingsBody() { return { preset: $("preset").value || null, blocks_fil
   pending_arm: $("pendArm").value === "" ? null : Number($("pendArm").value),
   pending_near_pct: $("pendNear").value === "" ? null : Number($("pendNear").value),
   day_open_risk_enabled: $("dayOpenRisk").checked, no_hedge_enabled: $("noHedge").checked,
-  ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])) }; }
+  ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])),
+  ...discBody() }; }
 async function saveAll() {
   try { S.settings = await post("/api/settings", settingsBody()); toast("تنظیمات ذخیره شد.", "ok"); } catch (e) { toast(e.message, "err"); }
 }
@@ -1267,12 +1296,12 @@ function askTrade(body, c) {
   const html = c.available ? `<p>این سشن روی کنسول زیر وارد معامله شود؟</p><p>${accText(c.account)}</p>
     <label class="choice"><input type="radio" name="trd" value="no" checked> <b>نه، فقط سیگنال</b></label>
     <label class="choice"><input type="radio" name="trd" value="yes"> <b>بله، اجازه معامله دارد</b></label>
-    <label><input type="checkbox" id="trdSave"> برای سشن‌های بعدی هم ذخیره شود</label>
+    <label><input type="checkbox" id="trdSave" ${saveTick() ? "checked" : ""}> برای سشن‌های بعدی هم ذخیره شود</label>
     <p class="muted" style="font-size:12px">با «بله» برنامه خودش سفارش می‌گذارد و می‌بندد. کنسول معامله باید باز و دکمه Algo Trading آن روشن باشد. سفارش باقی‌مانده از اجرای قبلی برنامه بسته می‌شود.</p>`
     : `<p><b>این سشن نمی‌تواند وارد معامله شود.</b></p><p>${esc(c.reason_fa)}</p><p>${accText(c.account)}</p><p>فقط با سیگنال شروع شود؟</p>`;
   openModal("اجازه معامله این سشن", html, async () => {
     body.trade = c.available ? document.querySelector('input[name="trd"]:checked').value : "no";
-    body.trade_remember = body.trade === "yes" && $("trdSave").checked;
+    body.trade_remember = body.trade === "yes" ? $("trdSave").checked : false;
     const r = await post("/api/session/start", body);
     if (r.trade_choice) { askTrade(body, r.trade_choice); return "keep"; }
     started(r, body);
