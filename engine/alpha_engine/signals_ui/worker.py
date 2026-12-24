@@ -18,7 +18,10 @@ attach) and the loops :func:`~alpha_engine.systems.live.run_live` / :func:`~alph
   the loss of the day's earlier sessions (:func:`~alpha_engine.signals_ui.store.day_carry`, without the sessions a
   "continue" rebuilds) is carried into the runner; a start is refused when it already used the whole limit, and the
   status reports ``day_guard`` (limit, carry, this session's closed P&L). Example: base 2500, 7 % -> 175.00; the
-  morning lost 180.00 -> an evening start is refused until the next UTC day (03:30 Tehran).
+  morning lost 180.00 -> an evening start is refused until the next UTC day (03:30 Tehran);
+* account discipline (P10, :mod:`.discipline`): every live session counts for an account; day / week / month loss
+  caps and profit targets warn (page, toast, Telegram) and, once reached, label the new suggestions «بعد از حد» and
+  hold new automatic orders for the rest of the period (``status.discipline``).
 
 The day ends at 24:00 UTC exactly as in the CLI; then the session is over (``ended_reason = "day_end"``) and a new
 day needs a new start (with that day's block file).
@@ -65,7 +68,8 @@ from ..systems.registry import default_registry
 from ..systems.runner import SystemRunError, load_inputs
 from ..tools.live_system import _parse_hm, build_live_runner, connect_live_feed, load_replay_frames
 from ..trade_bridge import TradeBridge, TradeError
-from . import store
+from . import discipline, store
+from .discipline_rules import AFTER_LIMIT_FA
 
 logger = get_logger(__name__)
 
@@ -151,6 +155,8 @@ class UiNotifier:
     # notification settings of the settings page (user 2026-12-18), read at EVERY alert so a change applies at once:
     # notify_toast_enabled (Windows toast) / notify_sound_enabled (beep); the page row is always written
     prefs: Callable[[], Mapping[str, Any]] | None = None
+    # account discipline of the live session (P10): labels suggestions made after a limit, re-checked after results
+    discipline: discipline.Monitor | None = None
 
     def _target(self) -> Notifier | None:
         target = self.inner
@@ -176,6 +182,16 @@ class UiNotifier:
         # the page keeps the full text; ``alert`` + the short text and the structured row (journal fields) are for
         # the event listeners (Telegram)
         fields: dict[str, Any] = {"alert": True}
+        monitor = self.discipline
+        if monitor is not None and kind == "order" and data is not None and data.get("order_id"):
+            labels = monitor.label(str(data["order_id"]))
+            if labels:
+                tag = f"«{AFTER_LIMIT_FA}» "
+                title = tag + title
+                body = f"{body}\n{AFTER_LIMIT_FA}: {'، '.join(labels)} — معامله خودکار انجام نمی‌شود."
+                toast = (tag + toast[0], toast[1]) if toast is not None else None
+                data = {**data, "after_limit": labels}
+                fields["after_limit"] = labels
         if toast is not None:
             fields["short"] = list(toast)
         if data is not None:
@@ -183,6 +199,8 @@ class UiNotifier:
         self.log.add(kind, title, body, session_id=self.session_id, **fields)
         target = self._target()
         if target is None:
+            if monitor is not None and kind in ("exit", "partial"):
+                monitor.evaluate(force=True)
             return
         extra: dict[str, Any] = {}
         if en is not None and accepts_en(target):
@@ -195,6 +213,9 @@ class UiNotifier:
             logger.warning("signals ui: notifier failed for %s", kind)
             if is_dev_mode():
                 logger.debug("notifier failure", exc_info=True)
+        finally:
+            if monitor is not None and kind in ("exit", "partial"):
+                monitor.evaluate(force=True)  # a result changed the P&L: warn now, not at the next page poll
 
 
 class LogStream(io.TextIOBase):
@@ -278,6 +299,7 @@ class SessionManager:
         self._bridge_factory = bridge_factory
         self._bridge: TradeBridge | None = None  # real orders of the current (or last) permitted session
         self._handler: _ErrorHandler | None = None
+        self._discipline: discipline.Monitor | None = None  # account discipline of the live session (P10)
 
     @property
     def data_dir(self) -> Path:
@@ -292,7 +314,8 @@ class SessionManager:
               overrides: dict[str, Any] | None = None, resume: str = "fresh",
               day_loss_pct: float | None = None, day_account: str = "ask",
               trade_gate: Callable[[], tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
-              console: str | None = None) -> dict[str, Any]:
+              console: str | None = None,
+              account_hint: tuple[str | None, str | None] | None = None) -> dict[str, Any]:
         """``resume`` (live only; user decision 2026-12-11): ``fresh`` = start from now; ``continue`` = continue the
         day's latest session (same orders, busy blocks, open risk, daily counts); ``ask`` = when that session left
         orders/positions open, start nothing and return ``choice_needed`` so the page can ask the user.
@@ -306,7 +329,9 @@ class SessionManager:
         the executor is started (E5) and the volumes are sized on the SMALLER of the balance setting and the real
         equity; a session whose executor does not start is refused, never silently run without trading.
         ``console`` (live only; safety rule section 1.3): the path of the ONE console the prices are read from; the
-        executor uses the permission's console, which the caller checked to be the same. None = ``MT5_TERMINAL_PATH``."""
+        executor uses the permission's console, which the caller checked to be the same. None = ``MT5_TERMINAL_PATH``.
+        ``account_hint`` (live only, P10): ``(account key, masked login)`` of the saved permission when it belongs to
+        this console: a signal-only session then counts for the same account as the trading ones."""
         with self._lock:
             if resume not in ("fresh", "continue", "ask"):
                 raise StartRefused([f"حالت شروع نامعتبر: {resume}"])
@@ -404,11 +429,13 @@ class SessionManager:
                 if question is not None:
                     return {**self.status(), "trade_choice": question}
             bridge: TradeBridge | None = None
+            monitor: list[discipline.Monitor] = []  # set below, once the session id is known
             if permission is not None:
                 bridge = self._bridge_factory(
                     permission, symbol=sym, contract_size=runner.costs.contract_size,
                     max_risk_pct=float(runner.params.get("max_open_risk_pct") or 0.0),
-                    report=lambda title, body, alarm: self._trade_report(notifier, title, body, alarm))
+                    report=lambda title, body, alarm: self._trade_report(notifier, title, body, alarm),
+                    hold=lambda: monitor[0].hold_reason() if monitor else None)
                 try:
                     balance = round(min(bridge.connect(), own_balance), 2)
                     if resume != "continue" and balance != own_balance:
@@ -429,6 +456,10 @@ class SessionManager:
                     raise
                 runner.trader = bridge
             notifier.session_id = runner.journal.session_id
+            self._discipline = None
+            if replay_day is None:
+                monitor.append(self._discipline_monitor(runner, notifier, permission, console, account_hint))
+                notifier.discipline = self._discipline = monitor[0]
             self._trade = permission
             self._bridge = bridge
             self._console = console if replay_day is None else None
@@ -456,6 +487,8 @@ class SessionManager:
                          + ("" if spec is not None else f"؛ مشخصات نماد {sym} در کش نیست (digits=2 فرض شد)"),
                          session_id=runner.journal.session_id)
             self._attach_handler()
+            if self._discipline is not None:
+                self._discipline_start(self._discipline, runner.journal.session_id)
             target = self._run_replay if frames is not None else self._run_live
             args = (runner, frames) if frames is not None else (runner,)
             self._thread = threading.Thread(target=self._guard, args=(target, *args), name="signals-session",
@@ -465,6 +498,40 @@ class SessionManager:
                 logger.debug("signals ui: session %s started (%s, %s, %s)", runner.journal.session_id, mode, preset,
                              sym)
             return self.status()
+
+    # -------------------------------------------------------------------------- discipline (P10)
+    def _discipline_monitor(self, runner: LiveSystemRunner, notifier: UiNotifier, permission: dict[str, Any] | None,
+                            console: str | None, hint: tuple[str | None, str | None] | None) -> discipline.Monitor:
+        key, shown = (permission["account_key"], permission["account"].get("login_masked")) if permission else \
+            (hint or (None, None))
+        account = discipline.account_key(key, console)
+
+        def say(title: str, body: str, short: tuple[str, str], data: Mapping[str, Any]) -> None:
+            notifier.notify(title, body, kind="discipline", toast=short, data=data)
+
+        balance = float(runner.params.get("initial_balance") or self._own_balance(runner.preset, None))
+        mon = discipline.Monitor(self.data_dir, self.system.name, account=account,
+                                 account_fa=str(shown or "حساب این کنسول (فقط سیگنال)"),
+                                 session_id=runner.journal.session_id, balance=balance,
+                                 prefs=lambda: store.read_ui_settings(self.data_dir, self.system.name), notify=say)
+        mon.register()
+        if is_dev_mode():
+            logger.debug("signals ui: discipline account %s for session %s (balance %.2f)", account,
+                         runner.journal.session_id, balance)
+        return mon
+
+    def _discipline_start(self, mon: discipline.Monitor, session_id: str) -> None:
+        view = mon.evaluate(force=True)
+        if view.get("held"):
+            self.log.add("discipline", f"«{AFTER_LIMIT_FA}»: " + "، ".join(view["reasons_fa"]),
+                         "سیگنال‌ها با برچسب می‌آیند و معامله خودکار تا پایان دوره پوزیشن تازه‌ای باز نمی‌کند.",
+                         session_id=session_id)
+
+    def discipline_touch(self) -> None:
+        """A result was reported by the user (tracking): check the limits now."""
+        mon = self._discipline
+        if mon is not None and self.running():
+            mon.evaluate(force=True)
 
     # ------------------------------------------------------------------------- shared daily limit
     def _own_balance(self, preset: str, overrides: dict[str, Any] | None) -> float:
@@ -725,6 +792,9 @@ class SessionManager:
             notifier.notify(title, body, kind="trade", toast=(title, body))
         else:
             self.log.add("trade", title, body, session_id=notifier.session_id)
+        mon = notifier.discipline
+        if mon is not None and title.startswith("نتیجه واقعی"):
+            mon.evaluate(force=True)  # a real result changed the P&L
 
     # ------------------------------------------------------------------------------------- stop
     def stop(self, timeout: float = 15.0) -> dict[str, Any]:
@@ -787,6 +857,8 @@ class SessionManager:
                        processed_until_utc=iso_z(runner.until) if runner.until is not None else None,
                        market=self.market(), overrides=dict(runner.overrides))
         out["day_guard"] = self._day_guard_view(runner)
+        mon = self._discipline
+        out["discipline"] = mon.view() if mon is not None and running else {"enabled": False}
         return out
 
 
