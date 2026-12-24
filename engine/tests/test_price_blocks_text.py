@@ -122,3 +122,19 @@ def test_txt_upload_is_converted_and_saved_as_csv(tmp_path, make_settings) -> No
         assert bad.status_code == 400 and any("قابل خواندن نیست" in m for m in bad.json()["detail"]["messages_fa"])
     finally:
         mgr.stop(timeout=10)
+
+
+def test_another_symbols_map_in_the_same_post_is_not_gold() -> None:
+    """The channel's post of 2026-12-09 also carries a EURUSD map (user sample, 2026-12-24)."""
+    post = POST + """
+📌 خطوط نقشه گنج را فقط طبق قوانین معامله کنید.
+
+یورو/دلار
+
+نقشه گنج یورو/دلار، ۲۰ آذر ۱۴۰۵ (جمعه ۱۱ دسامبر)
+
+1.09480 - 1.09500  🔵🔴
+1.09210 - 1.09230  🔵🔴
+"""
+    assert parse_blocks_text(post).csv_bytes == parse_blocks_text(POST).csv_bytes
+    assert parse_blocks_text(post + "\nادامه خطوط طلا\n3600 - 3601\n").count == parse_blocks_text(POST).count + 1

@@ -20,6 +20,8 @@ Rules:
   ``۲۰ آذر ۱۴۰۵`` (converted to Gregorian; when the text also names the Gregorian day/month, e.g.
   ``۱۱ دسامبر``, both must agree); a Gregorian ``11 دسامبر`` / ``11 December`` with the year of ``fallback_day``;
   finally ``fallback_day`` itself. The blocks are valid for that whole UTC day (``00:00`` to ``23:59``).
+* **Other symbols**: the post may also carry a map of another symbol (``یورو/دلار``). A non-block line naming one
+  switches the blocks off until a line names gold (``طلا`` / ``اونس`` / ``XAU``), so its prices never become blocks.
 * Everything else (the close-price line, titles, emojis-only lines) is ignored. A line that starts with a number
   but is not a valid block line is an error, so a typo never silently drops a block.
 
@@ -56,6 +58,10 @@ GREGORIAN_MONTHS = {
 _JALALI_RE = re.compile(rf"(\d{{1,2}})\s+({'|'.join(sorted(JALALI_MONTHS, key=len, reverse=True))})\s+(\d{{4}})")
 _GREG_RE = re.compile(rf"(\d{{1,2}})\s+({'|'.join(sorted(GREGORIAN_MONTHS, key=len, reverse=True))})(?![A-Za-z؀-ۿ])",
                       re.IGNORECASE)
+
+_GOLD_RE = re.compile(r"طلا|اونس|gold|xau", re.IGNORECASE)
+_OTHER_SYMBOL_RE = re.compile(r"یورو|پوند|نفت|نقره|بیت\s*کوین|بیتکوین|نزدک|داوجونز|\b(?:eur|gbp|btc|xag|usd/?jpy|nas100|us30|wti|brent)",
+                              re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -133,10 +139,17 @@ def parse_blocks_text(text: str, *, day: dt.date | None = None,
     norm = _normalize(text.lstrip("﻿"))
     block_day, source = _find_day(norm, day, fallback_day)
     rows: list[tuple[float, float, str]] = []
+    gold = True  # in the gold part of the post (see "Other symbols")
     for n, line in enumerate(norm.splitlines(), start=1):
         if _ISO_RE.search(line):  # a date line (2026-12-11) is not a block
             continue
         m = _BLOCK_RE.match(line)
+        if not m and _GOLD_RE.search(line):
+            gold = True
+        elif not m and _OTHER_SYMBOL_RE.search(line):
+            gold = False
+        if not gold:
+            continue
         if not m:
             if _STARTS_NUM.match(line) and not _JALALI_RE.search(line) and not _GREG_RE.search(line):
                 raise ValueError(f"خط {n} قابل خواندن نیست: «{line.strip()}» (قالب درست: 3819 - 3820 🔵).")

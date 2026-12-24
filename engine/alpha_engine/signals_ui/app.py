@@ -43,6 +43,10 @@ orders. A live start on a closed console answers ``console_closed`` until the us
   system more cautious; off until a provider key is set; default mode shadow (record only);
 * ``GET /api/days`` / ``GET /api/day?date=`` -- the merged journal (user 2026-12-18): live journal days, and one day's
   sessions (start/end, preset, how each ended, counts, P&L) + suggestions + raw events (no replays / backtests);
+* bars for the backtest days (user 2026-12-24): ``GET /api/backtests/servers`` (caches on this PC), ``GET
+  /api/backtests/coverage?from=&to=&server=`` (which days lack bars / a block file), ``POST /api/backtests/data``
+  (fill the cache of the console's own server for the chosen days, read-only child process, or ``console_closed``),
+  ``GET /api/backtests/data`` (progress);
 * backtests of past days (user 2026-12-18; offline, silent, independent of the live session):
   ``GET /api/backtests/day-info?date=`` (cache coverage + block files), ``POST /api/backtests`` (start a job: days x
   presets; 409 when one runs), ``GET /api/backtests/job``, ``POST /api/backtests/job/cancel``,
@@ -78,7 +82,10 @@ from .. import consoles
 from ..ai_news import AiNewsService
 from ..ai_news.keys import env_keys
 from ..config import Settings, get_settings
+from ..data.servers import has_series, known_servers, pick_backtest_server
+from ..data.symbols import validate_symbol_name
 from ..econ_calendar import EconomicCalendar
+from ..fetch_bars import BarsFetcher, FetchError
 from ..logging_setup import get_logger, is_dev_mode
 from ..telegram_bot import BotActions, TelegramBot, create_bot
 from ..trade_permission import MAY_TRADE, PermissionRefused, TradePermission
@@ -192,6 +199,13 @@ class BacktestRequest(BaseModel):
     blocks_file: str | None = Field(default=None, max_length=200)
     symbol: str | None = None
     server: str | None = Field(default=None, max_length=100)  # whose cache (None = xChief if cached, else SGB)
+
+
+class BarsFetchRequest(BaseModel):
+    from_date: str
+    to_date: str | None = None
+    symbol: str | None = None
+    server: str | None = Field(default=None, max_length=100)  # must be the console's server when given
 
 
 class TrackRequest(BaseModel):
@@ -368,7 +382,7 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                telegram_factory: Callable[[BotActions], TelegramBot | None] | None = None,
                deals_source: report_api.DealsSource | None = None,
                auth: AuthService | None = None, calendar: EconomicCalendar | None = None,
-               ai: AiNewsService | None = None) -> FastAPI:
+               ai: AiNewsService | None = None, fetcher: BarsFetcher | None = None) -> FastAPI:
     """``telegram_factory`` (tests): builds the bot from its actions; default = from ``.env`` (None when unset).
     ``deals_source`` (tests): the console's read-only deal history for the report; default = a child process.
     ``auth``: the accounts (default: :func:`alpha_engine.users.build_auth` of ``settings``).
@@ -379,6 +393,7 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
     btm = backtests or BacktestManager(settings, mgr.system)
+    bars = fetcher or BarsFetcher(settings.data_dir)
     launch = launcher or consoles.ConsoleLauncher(discover=discover_consoles, probe=probe_console)
     bot: TelegramBot | None = None
     cal = calendar or default_calendar(settings)
@@ -394,6 +409,7 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         ai_news.stop()
         cal.stop()
         btm.cancel()
+        bars.stop()
         mgr.stop(timeout=10.0)
         if bot is not None:
             mgr.log.unsubscribe(bot.on_event)
@@ -852,6 +868,53 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             return bt.day_info(data_dir, system, symbol or btm.default_symbol, store.parse_day(date), _tz(), server)
         except (store.StoreError, bt.BacktestError) as exc:
             raise _bad(exc.messages_fa) from None
+
+    @app.get("/api/backtests/servers")
+    def backtest_servers() -> dict[str, Any]:
+        """Broker servers with cached bars; ``default`` = the one a backtest reads when none is chosen."""
+        rows = known_servers(data_dir)
+        default, _ = pick_backtest_server(data_dir, btm.default_symbol, system.timeframes, None)
+        return {"servers": [{"server": r["server"], "ready": has_series(data_dir, r["server"], btm.default_symbol,
+                                                                        system.timeframes)} for r in rows],
+                "default": default}
+
+    @app.get("/api/backtests/coverage")
+    def backtest_coverage(from_: str = Query(alias="from"), to: str | None = None, symbol: str | None = None,
+                          server: str | None = None) -> dict[str, Any]:
+        try:
+            d0 = store.parse_day(from_)
+            return bt.coverage(data_dir, system, symbol or btm.default_symbol, d0,
+                               store.parse_day(to) if to else d0, server or None)
+        except (store.StoreError, bt.BacktestError) as exc:
+            raise _bad(exc.messages_fa) from None
+
+    @app.post("/api/backtests/data")
+    def backtest_fetch(req: BarsFetchRequest) -> dict[str, Any]:
+        """Fetch the chosen days from THE console (settings page) into the cache of its own server. A closed console
+        is only reported (``console_closed``): the page asks the user and opens it with ``/api/consoles/launch``."""
+        picked = _console(store.read_ui_settings(data_dir, system.name))
+        if picked["missing"]:
+            raise _bad(["کنسول انتخاب‌شده روی سیستم پیدا نشد؛ در تنظیمات کنسول را دوباره انتخاب کنید."])
+        console = picked["console"]
+        if console is None:
+            raise _bad(["هیچ کنسول MT5 انتخاب نشده است؛ در تنظیمات کنسول را انتخاب کنید."])
+        if not console.running:
+            return {**bars.status(), "console_closed": {"path": console.path, "name": console.name}}
+        try:
+            d0 = store.parse_day(req.from_date)
+            d1 = store.parse_day(req.to_date) if req.to_date else d0
+            return bars.start(console, symbol=validate_symbol_name(req.symbol or btm.default_symbol),
+                              timeframes=system.timeframes, start=d0, end=d1, server=req.server or None)
+        except store.StoreError as exc:
+            raise _bad(exc.messages_fa) from None
+        except FetchError as exc:
+            raise _bad([exc.message_fa], exc.status_code) from None
+        except ValueError:
+            raise _bad(["نام نماد نامعتبر است."]) from None
+
+    @app.get("/api/backtests/data")
+    def backtest_fetch_status() -> dict[str, Any]:
+        return bars.status()
 
     @app.post("/api/backtests")
     def backtest_start(req: BacktestRequest) -> dict[str, Any]:
