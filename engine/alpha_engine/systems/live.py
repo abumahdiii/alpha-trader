@@ -85,6 +85,7 @@ from .orders import (
     CANCEL_WINDOW_END,
     EXIT_END_OF_DATA,
     EXIT_WINDOW_END,
+    EXIT_DAY_CLOSE,
     EXIT_INVALIDATED,
     EXIT_MANUAL,
     EXIT_PARTIAL,
@@ -124,9 +125,11 @@ CANCEL_REASONS_FA = {
     CANCEL_WINDOW_END: "پایان بازه",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
     "moved_away": "قیمت از بلوک دور شد",
+    "day_close": "بستن شبانه",
 }
 EXIT_REASONS_FA = {EXIT_TP: "حد سود", EXIT_SL: "حد ضرر", EXIT_MANUAL: "خروج دستی", EXIT_END_OF_DATA: "پایان روز (مجازی)",
                    EXIT_WINDOW_END: "پایان بازه",
+                   EXIT_DAY_CLOSE: "بستن شبانه",
                    EXIT_INVALIDATED: "سناریو باطل شد", EXIT_TRAIL: "حد ضرر جابه‌جاشده",
                    EXIT_PARTIAL: "بستن بخشی"}
 # Params the user may change for a live session (settings page); everything else is the preset.
@@ -587,6 +590,7 @@ class LiveSystemRunner:
         self._stops_seen: set[str] = set()
         self._stop_why: dict[str, str] = {}  # UTC day -> Persian stop reason (backtest summaries)
         self._announced: set[str] = set()
+        self._part_alerts: set[tuple[Any, ...]] = set()  # one alert per entry, not per TP part
         self._closed_net = 0.0  # running net of the exits drained so far (for "جمع امروز")
         self._prefix = "[بازپخش] " if replay else ""
         self.last_bid: float | None = None
@@ -869,6 +873,22 @@ class LiveSystemRunner:
             note = (note + "؛ " if note else "") + "تقریبی، از قیمت فعلی"
         return sl, tp, note
 
+    def _first_of_parts(self, order: PlaceOrder | None, what: str, time: Any, reason: str = "") -> bool:
+        """The TP parts of one entry (``meta.part_root``, six take-profits) act together: only the first of the same
+        kind, bar and reason is announced; the others are journal rows only. True for every other order."""
+        root = order.meta.get("part_root") if order is not None and order.meta else None
+        if root is None:
+            return True
+        key = (root, what, str(time), reason)
+        if key in self._part_alerts:
+            return False
+        self._part_alerts.add(key)
+        return True
+
+    def _parts_of(self, order: PlaceOrder) -> list[PlaceOrder]:
+        root = order.meta.get("part_root") if order.meta else None
+        return [] if root is None else [o for o, _ in self.session.placed_log if o.meta and o.meta.get("part_root") == root]
+
     def _on_placed(self, order: PlaceOrder, placed_at: pd.Timestamp, phase: str, snapshot: Snapshot) -> Alert | None:
         side = order.side.capitalize()
         bid, ask = snapshot.bid, snapshot.ask
@@ -907,6 +927,11 @@ class LiveSystemRunner:
                             else "؛ حد سود ندارد") + ". هر جابه‌جایی جدا اعلام می‌شود."
                          + (" R از میانگین ورود پله‌های پرشده حساب می‌شود و حد ضرر جدید برای همه پله‌های باز یکی است."
                             if order.trail_group else ""))
+        parts = sorted(self._parts_of(order), key=lambda o: o.tp_r_multiple or 0.0)
+        if len(parts) > 1:
+            steps = [f"{o.volume:g} لات → {_fmt_price(self._levels(o, ref)[1], self.digits)}" for o in parts]
+            lines.append(f"این ورود {len(parts)} بخش دارد (کل {sum(o.volume for o in parts):g} لات)؛ حد سودها: "
+                         + "، ".join(steps) + ". بعد از حد سود اول، حد ضرر بقیه به نقطه ورود می‌رود و جدا اعلام می‌شود.")
         if order.reason_fa:
             lines.append(f"دلیل: {order.reason_fa}")
         if late:
@@ -927,11 +952,14 @@ class LiveSystemRunner:
             if sibling is not None:
                 short_body = (f"دو Limit: {_fmt_price(order.price, self.digits)} و "
                               f"{_fmt_price(sibling.price, self.digits)}" + (" (با تاخیر)" if late else ""))
+        if len(parts) > 1:
+            short_body += f" | {sum(o.volume for o in parts):g} لات در {len(parts)} حد سود"
         alert = Alert("order", title, "\n".join(lines), phase, toast=(short_title, short_body),
                       en=f"ENTRY {side.upper()} {self.symbol} {where} SL {_fmt_price(sl, self.digits)} TP "
                          f"{_fmt_price(tp, self.digits)} vol {order.volume:g} {order.tag} block {order.ref} "
                          f"id {order.order_id}{' (late)' if late else ''}")
         self._announced.add(order.order_id)
+        notify = phase != "warmup" and self._first_of_parts(order, "order", placed_at)
         self.journal.suggestion({
             "phase": phase, "order_id": order.order_id, "placed_utc": iso_z(placed_at), "strategy": order.tag,
             "block": order.ref, "side": order.side, "kind": order.kind, "entry_price": order.price,
@@ -942,8 +970,8 @@ class LiveSystemRunner:
         self._emit_alert(alert, journal_row={"event": "order", "time_utc": iso_z(placed_at), "order_id": order.order_id,
                                              "strategy": order.tag, "block": order.ref, "side": order.side,
                                              "kind": order.kind, "price": order.price, "sl": sl, "tp": tp,
-                                             "volume": order.volume})
-        return alert if phase != "warmup" else None
+                                             "volume": order.volume}, notify=notify)
+        return alert if notify else None
 
     def _on_event(self, event: Event, phase: str) -> Alert | None:
         orders = self._orders_by_id()
@@ -953,6 +981,8 @@ class LiveSystemRunner:
                                     "side": order.side if order else getattr(event, "side", None),
                                     "kind": order.kind if order else None,
                                     "volume": order.volume if order else None}
+        first = self._first_of_parts(order, type(event).__name__, event.time, getattr(event, "reason", ""))
+        loud = phase != "warmup" and first
         if isinstance(event, Filled):
             text = (f"ورود مجازی {event.side.capitalize()} {self.symbol} در {_fmt_price(event.price, self.digits)} "
                     f"({event.time:%H:%M} UTC)، SL {_fmt_price(event.sl, self.digits)}، TP "
@@ -962,8 +992,9 @@ class LiveSystemRunner:
                              f"({event.time:%H:%M} UTC) SL {_fmt_price(event.sl, self.digits)} TP "
                              f"{_fmt_price(event.tp, self.digits)} {event.tag} block {event.ref} (virtual)")
             self._emit_alert(alert, journal_row={**base_row, "event": "fill", "price": event.price, "sl": event.sl,
-                                                 "tp": event.tp, "reason": "gap_fill" if event.gap_fill else ""})
-            return alert if phase != "warmup" else None
+                                                 "tp": event.tp, "reason": "gap_fill" if event.gap_fill else ""},
+                             notify=loud)
+            return alert if loud else None
         if isinstance(event, Exited):
             self._closed_net += event.net_pnl
             day_net = self._closed_net
@@ -981,6 +1012,17 @@ class LiveSystemRunner:
             else:
                 short = (f"{self._prefix}خروج {event.side.capitalize()} {self.symbol} — {reason}",
                          f"{event.net_pnl:+.2f}$")
+            if event.reason == EXIT_DAY_CLOSE:
+                body = "ساعت بستن شبانه رسید؛ پوزیشن را همین الان در قیمت بازار ببندید.\n" + body
+                short = (f"{self._prefix}همین الان ببندید: {event.side.capitalize()} {self.symbol}", "بستن شبانه")
+            root = order.meta.get("part_root") if order is not None and order.meta else None
+            same = [t for t in self.session.trades if root is not None and t.meta.get("part_root") == root
+                    and t.exit_reason == event.reason and _ts(t.exit_time) == _ts(event.time)]
+            if len(same) > 1:  # the parts of one entry that left together: one alert with their sum
+                total, lots = sum(t.net_pnl for t in same), sum(t.volume for t in same)
+                body += f"\n{len(same)} بخش این ورود با هم بسته شدند: {lots:g} لات، جمع {total:+.2f} دلار."
+                if event.reason not in (EXIT_INVALIDATED, EXIT_DAY_CLOSE):
+                    short = (short[0], f"{total:+.2f}$ ({len(same)} بخش)")
             alert = Alert("exit", title, body, phase, toast=short,
                           en=f"EXIT  {event.side.upper()} {self.symbol} @ {_fmt_price(event.price, self.digits)} "
                              f"({event.time:%H:%M} UTC) {event.reason} net {event.net_pnl:+.2f} "
@@ -988,8 +1030,8 @@ class LiveSystemRunner:
                              f"{event.ref} (virtual)")
             self._emit_alert(alert, journal_row={**base_row, "event": "exit", "price": event.price,
                                                  "net_pnl": round(event.net_pnl, 2), "reason": event.reason},
-                             notify=phase != "warmup")
-            return alert if phase != "warmup" else None
+                             notify=loud)
+            return alert if loud else None
         if isinstance(event, PartialClosed):
             # P12 automatic partial close: the profit locked by this part counts in the day like an exit
             self._closed_net += event.net_pnl
@@ -1020,6 +1062,8 @@ class LiveSystemRunner:
             title = f"{self._prefix}جابه‌جایی SL/TP {side} {self.symbol} — رسید به {event.reached_r:g}R"
             body = (f"قیمت به {_fmt_price(event.level, self.digits)} رسید ({event.time:%H:%M} UTC).\n" + "\n".join(parts)
                     + f"\n{event.tag} بلوک {event.ref} | سفارش {event.order_id}")
+            if order is not None and order.meta and order.meta.get("part_root"):
+                body += "\nبرای همه بخش‌های باز همین ورود."
             pos = next((x for x in self.session.position_views() if x.position_id == event.position_id), None)
             entry = f" ورود {_fmt_price(pos.entry_price, self.digits)}" if pos is not None else ""
             short = (f"{self._prefix}{side} {self.symbol}{entry}: {event.reached_r:g}R",
@@ -1033,8 +1077,8 @@ class LiveSystemRunner:
                              f"{_fmt_price(event.sl, self.digits)} TP {_fmt_price(event.prev_tp, self.digits)}->"
                              f"{_fmt_price(event.tp, self.digits)} {event.tag} block {event.ref} (virtual)")
             self._emit_alert(alert, journal_row={**base_row, "event": "modify", "price": event.level, "sl": event.sl,
-                                                 "tp": event.tp, "reason": f"{event.reached_r:g}R"})
-            return alert if phase != "warmup" else None
+                                                 "tp": event.tp, "reason": f"{event.reached_r:g}R"}, notify=loud)
+            return alert if loud else None
         if isinstance(event, (Cancelled, Expired)):
             expired = isinstance(event, Expired)
             reason = "expired" if expired else event.reason
@@ -1049,7 +1093,9 @@ class LiveSystemRunner:
                 title = f"{self._prefix}پیشنهاد صادر نشد"
                 body = f"سفارش {event.order_id} (بلوک {event.ref}) پذیرفته نشد: {reason_fa}."
             # an order refused before it was ever suggested (daily stop) is journal-only
-            notify = phase != "warmup" and announced
+            notify = loud and announced
+            if order is not None and announced and len(self._parts_of(order)) > 1:
+                body += "\nهمه بخش‌های این ورود با هم لغو شدند."
             what = " ".join(x for x in ((order.side.capitalize(), order.kind.capitalize()) if order is not None
                                         else ()) + (self.symbol,))
             short = (f"{self._prefix}{'منقضی' if expired else 'لغو'}: {what}",
