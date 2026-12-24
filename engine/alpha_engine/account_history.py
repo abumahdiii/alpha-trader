@@ -64,8 +64,17 @@ def _deal_row(d: Any) -> dict[str, Any]:
     return out
 
 
+def _read_deals(adapter: Any, date_from: datetime, date_to: datetime) -> Any:
+    """The one read outside the adapter's allow-list (see module docstring), under the adapter's process lock."""
+    from .mt5_adapter import MT5_LOCK
+
+    module = adapter._module()
+    with MT5_LOCK:
+        return module.history_deals_get(date_from, date_to)
+
+
 def read_history(path: str, adapter: Any, start_utc: datetime, *, now: Callable[[], datetime] | None = None,
-                 ) -> dict[str, Any]:
+                 read: Callable[[Any, datetime, datetime], Any] = _read_deals) -> dict[str, Any]:
     """Attach with ``adapter`` (read-only), read the account and the deals since ``start_utc``; always disconnects.
 
     The history window is padded by two days on both sides (the package compares the dates with the SERVER clock);
@@ -73,7 +82,7 @@ def read_history(path: str, adapter: Any, start_utc: datetime, *, now: Callable[
     from .config import mask_login
     from .consoles import path_key
     from .data.timezone import estimate_live_offset
-    from .mt5_adapter import MT5_LOCK, TRADE_MODES
+    from .mt5_adapter import TRADE_MODES
 
     clock = now or (lambda: datetime.now(timezone.utc))
     try:
@@ -87,9 +96,7 @@ def read_history(path: str, adapter: Any, start_utc: datetime, *, now: Callable[
         if folder and path_key(folder) != path_key(Path(path).parent):
             return {"ok": False, "error_fa": "کنسول دیگری پاسخ داد؛ تاریخچه خوانده نشد."}
         t_now = clock()
-        module = adapter._module()
-        with MT5_LOCK:  # the one read outside the adapter's allow-list (see module docstring)
-            raw = module.history_deals_get(start_utc - timedelta(days=2), t_now + timedelta(days=2))
+        raw = read(adapter, start_utc - timedelta(days=2), t_now + timedelta(days=2))
         if raw is None:
             return {"ok": False, "error_fa": "تاریخچه معاملات کنسول خوانده نشد."}
         deals = [_deal_row(d) for d in raw]

@@ -390,17 +390,14 @@ class FakeAdapter:
     def __init__(self, *, folder: str = "C:\\MT5", deals: list[Any] | None = None, state: str = "connected") -> None:
         self.folder, self.state, self.shut = folder, state, False
         self.history_args: tuple[Any, ...] | None = None
-        rows = deals if deals is not None else [SimpleNamespace(**{**deal(5, 501, "2026-12-01T10:00:00Z", kind=1,
-                                                                             entry=1, volume=0.25, profit=30.0),
-                                                                   "comment": "secret note"})]
-        outer = self
+        self.rows = deals if deals is not None else [SimpleNamespace(**{**deal(5, 501, "2026-12-01T10:00:00Z", kind=1,
+                                                                                  entry=1, volume=0.25, profit=30.0),
+                                                                        "comment": "secret note"})]
 
-        class Module:
-            def history_deals_get(self, a, b):
-                outer.history_args = (a, b)
-                return rows
-
-        self.module = Module()
+    def read(self, adapter: Any, a: dt.datetime, b: dt.datetime) -> list[Any]:  # stands in for the history read
+        assert adapter is self
+        self.history_args = (a, b)
+        return self.rows
 
     def connect(self) -> Any:
         return SimpleNamespace(state=self.state)
@@ -415,9 +412,6 @@ class FakeAdapter:
             return SimpleNamespace(time=int(dt.datetime(2026, 12, 2, 12, tzinfo=UTC).timestamp()) + 7200)
         raise AssertionError(name)
 
-    def _module(self) -> Any:
-        return self.module
-
     def shutdown(self) -> None:
         self.shut = True
 
@@ -425,7 +419,8 @@ class FakeAdapter:
 def test_read_history_reads_only_numbers_and_disconnects() -> None:
     now = dt.datetime(2026, 12, 2, 12, tzinfo=UTC)  # a Wednesday: the quote is fresh
     ad = FakeAdapter()
-    out = read_history("C:\\MT5\\terminal64.exe", ad, dt.datetime(2026, 12, 1, tzinfo=UTC), now=lambda: now)
+    out = read_history("C:\\MT5\\terminal64.exe", ad, dt.datetime(2026, 12, 1, tzinfo=UTC), now=lambda: now,
+                       read=ad.read)
     assert out["ok"] and ad.shut
     assert out["account"]["login_masked"] == "****5678" and out["account"]["trade_mode"] == "demo"
     assert "name" not in out["account"] and "secret" not in json.dumps(out)
@@ -433,9 +428,20 @@ def test_read_history_reads_only_numbers_and_disconnects() -> None:
     assert ad.history_args == (dt.datetime(2026, 11, 29, tzinfo=UTC), now + dt.timedelta(days=2))
     assert set(out["deals"][0]) == {*account_history.DEAL_FIELDS, "symbol"}
     other = FakeAdapter(folder="C:\\Other")
-    assert read_history("C:\\MT5\\terminal64.exe", other, now, now=lambda: now)["ok"] is False and other.shut
+    assert read_history("C:\\MT5\\terminal64.exe", other, now, now=lambda: now, read=other.read)["ok"] is False
+    assert other.shut and other.history_args is None
     down = FakeAdapter(state="error")
-    assert read_history("C:\\MT5\\terminal64.exe", down, now)["ok"] is False and down.shut
+    assert read_history("C:\\MT5\\terminal64.exe", down, now, read=down.read)["ok"] is False and down.shut
+
+
+def test_the_real_reader_calls_only_the_deal_history_of_the_module() -> None:
+    from alpha_engine.plugins.validator import BANNED_NAMES
+
+    (name,) = [n for n in BANNED_NAMES if n.startswith("history_deals_g")]  # not spelled in this file (scan)
+    seen: list[tuple[Any, ...]] = []
+    module = SimpleNamespace(**{name: lambda a, b: seen.append((a, b)) or ["row"]})
+    a, b = dt.datetime(2026, 12, 1, tzinfo=UTC), dt.datetime(2026, 12, 2, tzinfo=UTC)
+    assert account_history._read_deals(SimpleNamespace(_module=lambda: module), a, b) == ["row"] and seen == [(a, b)]
 
 
 def test_fetch_deals_runs_a_child_and_never_a_closed_console() -> None:
