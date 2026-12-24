@@ -77,7 +77,8 @@ FLAG_KEYS = {"signal": "telegram_signal_enabled", "action": "telegram_action_ena
              "result": "telegram_result_enabled", "session": "telegram_session_enabled",
              "summary": "telegram_summary_enabled", "trade": "telegram_trade_enabled",
              "calendar": "telegram_calendar_enabled",
-             "discipline": "telegram_discipline_enabled"}  # account discipline warnings (P10)
+             "discipline": "telegram_discipline_enabled",  # account discipline warnings (P10)
+             "ai": "telegram_ai_enabled"}  # AI news decisions (P13)
 HELP_FA = ("فرمان‌ها:\n"
            "/status وضعیت جلسه\n"
            "/start [پریست] [continue|fresh] [new] شروع جلسه لایو (پیش‌فرض: آخرین پریست و فایل بلوک صفحه)\n"
@@ -248,6 +249,8 @@ def format_event(event: Mapping[str, Any], info: Mapping[str, Any] | None = None
         return "trade", f"معامله واقعی: {title}" + (f"\n{body}" if body else "")
     if kind == "calendar" and event.get("alert"):  # economic-event warning (P9), not tied to a session
         return "calendar", f"{title}\n{body}".strip()
+    if kind == "ai" and event.get("alert"):  # AI news decision (P13): plain text, the reason is the model's (cleaned)
+        return "ai", f"{title}\n{body}".strip()
     if kind in ("session", "error") and event.get("ended_reason"):
         return "session", f"پایان جلسه: {title}"
     if kind == "session":
@@ -424,7 +427,7 @@ class TelegramBot:
             if event.get("kind") in ("log", None):
                 return
             info = self.actions.session_info()
-            if info.get("mode") == "replay" and event.get("kind") != "calendar":  # a warning is about the real clock
+            if info.get("mode") == "replay" and event.get("kind") not in ("calendar", "ai"):  # real-clock events
                 return
             out = format_event(event, info)
             if out is not None:

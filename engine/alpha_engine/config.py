@@ -157,6 +157,12 @@ class Settings(BaseModel):
     ssl_keyfile: Path | None = None
     users_db: Path | None = None
     session_secret: SecretStr | None = Field(default=None, repr=False)
+    # AI news analysis (P13, alpha_engine.ai_news): provider keys, only from .env / the OS environment (or the local
+    # secret file the page may write); never shown, logged or recorded. The OpenAI-compatible base URL is not secret.
+    ai_gemini_api_key: SecretStr | None = Field(default=None, repr=False)
+    ai_anthropic_api_key: SecretStr | None = Field(default=None, repr=False)
+    ai_openai_api_key: SecretStr | None = Field(default=None, repr=False)
+    ai_openai_base_url: str | None = None
     env_file: Path | None = None
     env_file_loaded: bool = False
 
@@ -221,6 +227,8 @@ class Settings(BaseModel):
             "ssl_keyfile_set": self.ssl_keyfile is not None,
             "users_db": str(self.users_db_path),
             "session_secret_set": self.session_secret is not None,
+            "ai_keys_set": [p for p in ("gemini", "anthropic", "openai")
+                            if getattr(self, f"ai_{p}_api_key") is not None],
             "env_file": str(self.env_file) if self.env_file is not None else None,
             "env_file_loaded": self.env_file_loaded,
         }
@@ -291,6 +299,11 @@ def load_settings(
         "ssl_keyfile": Path(keyfile) if keyfile else None,
         "users_db": Path(users_db) if users_db else None,
         "session_secret": SecretStr(session_secret) if session_secret else None,
+        **{f"ai_{p}_api_key": SecretStr(v) if v else None
+           for p, v in (("gemini", _clean(merged.get("AI_GEMINI_API_KEY"))),
+                        ("anthropic", _clean(merged.get("AI_ANTHROPIC_API_KEY"))),
+                        ("openai", _clean(merged.get("AI_OPENAI_API_KEY"))))},
+        "ai_openai_base_url": _clean(merged.get("AI_OPENAI_BASE_URL")),
         "env_file": path,
         "env_file_loaded": loaded,
     }

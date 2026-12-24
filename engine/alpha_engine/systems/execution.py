@@ -71,6 +71,11 @@ News pause (P9, ``entry_filter`` keyword, off by default): an order placed by ``
 lies in a pause window of the filter (:mod:`alpha_engine.systems.news_pause`) is refused (``Cancelled``, reason
 ``news_pause``); orders placed from ``on_event`` (follow-ups of an existing signal) are not affected.
 
+AI news layer (P13, optional ``review`` hook of the same filter, :class:`~alpha_engine.systems.news_pause.Verdict`):
+every new order is shown to the hook, which may refuse it (``ai_pause`` / ``ai_direction`` / ``ai_min_volume``) or
+give a SMALLER volume; a volume that is not strictly smaller (or not > 0) is ignored here, so the hook can never add
+risk. Working orders and open positions are never shown to it.
+
 Live minute updates (:meth:`SystemSession.advance`): the fill bars of the decision bar that is still forming may
 be processed as soon as they close (exits, fills, expiries) -- they come before that decision bar's decision in
 the batch order too, so the trades are the same as one batch ``sync``.
@@ -91,6 +96,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
@@ -102,7 +108,7 @@ from ..logging_setup import get_logger, is_dev_mode
 from .account import (CANCEL_ACCOUNT_GUARD, CANCEL_DAY_RISK, CANCEL_NO_HEDGE, CANCEL_RISK_BUDGET, AccountConfig,
                       DailyAccountGuard)
 from .base import BarContext, LoadedInput, RunSpec, TradingSystem
-from .news_pause import CANCEL_NEWS_PAUSE, EntryFilter
+from .news_pause import CANCEL_NEWS_PAUSE, EntryFilter, Verdict
 from .orders import (
     CANCEL_END_OF_DATA,
     EXIT_END_OF_DATA,
@@ -256,6 +262,8 @@ class SystemSession:
         self.hedge_refused = 0  # orders refused / cancelled by the "no hedging" account rule
         self.entry_filter = entry_filter  # news pause (P9); None = off
         self.pause_refused = 0  # new signals refused by the news pause
+        self.ai_refused = 0  # orders refused by the AI news layer (P13; ``review`` hook of the entry filter)
+        self.ai_reduced = 0  # orders whose volume the AI news layer made smaller
         self.max_concurrent = 0
         self.decision_bars = 0
         self.fill_bars = 0
@@ -416,6 +424,7 @@ class SystemSession:
         # news pause: only the orders of a decision (new signals) are checked; one lookup per decision
         pause = (self.entry_filter.blocked(_ts(at_ns)) if decision and self.entry_filter is not None
                  and any(isinstance(a, PlaceOrder) for a in actions) else None)
+        review = getattr(self.entry_filter, "review", None) if self.entry_filter is not None else None
         for action in actions:
             if isinstance(action, PlaceOrder):
                 if action.order_id in self._used_ids:
@@ -430,6 +439,26 @@ class SystemSession:
                     self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_NEWS_PAUSE,
                                          tag=action.tag, ref=action.ref), at_ns)
                     continue
+                if review is not None:  # P13: may only refuse or shrink, never enlarge
+                    verdict = review(action, _ts(at_ns), decision=decision,
+                                     lot_step=float(self.params.get("lot_step") or 0.01),
+                                     min_lot=float(self.params.get("min_lot") or 0.01))
+                    if isinstance(verdict, Verdict) and verdict.refuse:
+                        self.ai_refused += 1
+                        if self._dev:
+                            logger.debug("order %s refused at %s by the AI news layer: %s", action.order_id,
+                                         _ts(at_ns), verdict.refuse)
+                        self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=verdict.refuse,
+                                             tag=action.tag, ref=action.ref), at_ns)
+                        continue
+                    if (isinstance(verdict, Verdict) and verdict.volume is not None
+                            and 0 < float(verdict.volume) < action.volume - EPS):
+                        if self._dev:
+                            logger.debug("order %s volume %.2f -> %.2f by the AI news layer", action.order_id,
+                                         action.volume, float(verdict.volume))
+                        action = dataclasses.replace(action, volume=float(verdict.volume),
+                                                     meta={**action.meta, "ai_volume_from": action.volume})
+                        self.ai_reduced += 1
                 if self.guard.blocked(_day(at_ns if day_ns is None else day_ns)):
                     self.guard_refused += 1
                     if self._dev:

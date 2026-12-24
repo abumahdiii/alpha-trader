@@ -79,7 +79,9 @@ def test_engine_contains_no_order_api_names() -> None:
     for test in ("test_systems_live.py", "test_systems_optimize.py", "test_systems_block_generator.py"):
         assert ENGINE_DIR / "tests" / test in scanned
     for rel in ("trade_bridge.py", "trade_permission.py", "consoles.py", "mt5_adapter.py", "signals_ui/worker.py",
-                "econ_calendar/service.py", "econ_calendar/forexfactory.py", "systems/news_pause.py"):
+                "econ_calendar/service.py", "econ_calendar/forexfactory.py", "systems/news_pause.py",
+                "ai_news/service.py", "ai_news/filter.py", "ai_news/providers.py", "ai_news/decision.py",
+                "signals_ui/ai_api.py"):
         assert ENGINE_DIR / "alpha_engine" / rel in scanned  # only the executor itself may send orders
     assert THIS_FILE not in scanned and VALIDATOR_FILE not in scanned
     assert not any(".venv" in p.relative_to(ENGINE_DIR).parts for p in scanned)

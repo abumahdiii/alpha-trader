@@ -38,6 +38,9 @@ orders. A live start on a closed console answers ``console_closed`` until the us
 * ``GET /api/calendar`` (+ ``/api/user/calendar`` for users), ``GET``/``POST /api/calendar/settings``, ``POST
   /api/calendar/refresh`` -- the economic calendar (P9, :mod:`.calendar_api`): events in the page's zone, warnings
   before high-impact events, the optional news pause of new signals;
+* ``GET /api/ai`` (+ ``/api/ai/settings``, ``/api/ai/key``, ``/api/ai/key/clear``, ``/api/ai/test``, ``/api/ai/run``,
+  ``/api/ai/analyses``, ``/api/ai/compare``) -- the AI news analysis (P13, :mod:`.ai_api`): may only make the live
+  system more cautious; off until a provider key is set; default mode shadow (record only);
 * ``GET /api/days`` / ``GET /api/day?date=`` -- the merged journal (user 2026-12-18): live journal days, and one day's
   sessions (start/end, preset, how each ended, counts, P&L) + suggestions + raw events (no replays / backtests);
 * backtests of past days (user 2026-12-18; offline, silent, independent of the live session):
@@ -72,6 +75,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .. import consoles
+from ..ai_news import AiNewsService
+from ..ai_news.keys import env_keys
 from ..config import Settings, get_settings
 from ..econ_calendar import EconomicCalendar
 from ..logging_setup import get_logger, is_dev_mode
@@ -82,7 +87,7 @@ from ..users.auth import install_access
 from ..users.notify import UserFanout
 from ..users.web import install_routes, link_telegram
 from . import backtests as bt
-from . import calendar_api, report_api, store
+from . import ai_api, calendar_api, report_api, store
 from . import discipline
 from .backtest_jobs import BacktestManager
 from .discipline_rules import DisciplineSettings
@@ -155,6 +160,7 @@ class SettingsRequest(DisciplineSettings):  # + the account-discipline limits (P
     telegram_summary_enabled: bool | None = None
     telegram_trade_enabled: bool | None = None
     telegram_calendar_enabled: bool | None = None  # calendar warnings (P9)
+    telegram_ai_enabled: bool | None = None  # AI news decisions (P13)
     console: str | None = Field(default=None, max_length=500)  # path of a discovered console; "" = the default
     trade_save_default: bool | None = None  # the "save for later sessions" tick (one initial permission)
 
@@ -361,11 +367,14 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                launcher: consoles.ConsoleLauncher | None = None,
                telegram_factory: Callable[[BotActions], TelegramBot | None] | None = None,
                deals_source: report_api.DealsSource | None = None,
-               auth: AuthService | None = None, calendar: EconomicCalendar | None = None) -> FastAPI:
+               auth: AuthService | None = None, calendar: EconomicCalendar | None = None,
+               ai: AiNewsService | None = None) -> FastAPI:
     """``telegram_factory`` (tests): builds the bot from its actions; default = from ``.env`` (None when unset).
     ``deals_source`` (tests): the console's read-only deal history for the report; default = a child process.
     ``auth``: the accounts (default: :func:`alpha_engine.users.build_auth` of ``settings``).
-    ``calendar`` (tests): the economic calendar (default: :func:`default_calendar`; its thread runs in the lifespan)."""
+    ``calendar`` (tests): the economic calendar (default: :func:`default_calendar`; its thread runs in the lifespan).
+    ``ai`` (tests): the AI news analysis (default: from ``settings`` with the real network; its thread runs in the
+    lifespan and calls nothing until a provider key is set)."""
     discover_consoles = discover_consoles or discover_default  # looked up now: the tests hide this PC's consoles
     settings = settings or get_settings()
     mgr = manager or SessionManager(settings)
@@ -380,7 +389,9 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
             mgr.log.subscribe(bot.on_event)
             bot.start()
         cal.start()
+        ai_news.start()
         yield
+        ai_news.stop()
         cal.stop()
         btm.cancel()
         mgr.stop(timeout=10.0)
@@ -410,6 +421,31 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
     app.state.calendar = cal
     calendar_api.wire_calendar(cal, log=mgr.log, notifier=mgr.new_notifier, sessions=mgr, backtests=btm,
                                data_dir=data_dir, system=system.name)
+
+    # ------------------------------------------------------------------------------ AI news (P13)
+    def ai_context() -> dict[str, Any]:
+        """What the analysis may know about the system: the running live session's preset (else the saved one) and
+        the last bid."""
+        st = mgr.status()
+        live = bool(st.get("running")) and st.get("mode") == "live"
+        preset = st.get("preset") if live else store.read_ui_settings(data_dir, system.name).get("preset")
+        return {"preset": preset, "running": live, "price": (st.get("market") or {}).get("bid") if live else None}
+
+    def ai_announce(title: str, body: str, alert: bool, data: dict[str, Any]) -> None:
+        mgr.log.add("ai", title, body, session_id=None, alert=alert, short=[title, ""], data=data)
+
+    ai_news = ai or AiNewsService(data_dir, system=system.name, env_keys=env_keys(settings),
+                                  env_base_url=settings.ai_openai_base_url, calendar=cal, context=ai_context,
+                                  zone_name=lambda: str(store.read_ui_settings(data_dir, system.name).get("display_tz")
+                                                        or "Asia/Tehran"),
+                                  announce=ai_announce)
+    if ai is not None:  # an injected service (tests) gets the app's hooks unless it has its own
+        ai.calendar = ai.calendar if ai.calendar is not None else cal
+        ai.announce = ai.announce or ai_announce
+    app.state.ai = ai_news
+    pause_factory = mgr.entry_filter_factory
+    mgr.entry_filter_factory = lambda: ai_news.session_filter(pause_factory() if pause_factory else None)
+    app.include_router(ai_api.ai_router(ai_news, data_dir, system.name))
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:
@@ -493,6 +529,13 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                               "reason_fa": "«اجازه معامله» برای کنسول دیگری است؛ در تنظیمات دوباره تایید کنید."}
             return gate()
 
+        # P13: an applied AI decision may LOWER the preset of a NEW live session, never raise it ("continue" keeps the
+        # continued session's preset: its orders and positions belong to it)
+        if req.mode == "live" and not mgr.running() and req.resume != "continue":
+            lowered, note = ai_news.preset_for_start(req.preset)
+            if lowered != req.preset:
+                req = req.model_copy(update={"preset": lowered})
+                mgr.log.add("ai", note or "", "", alert=True, short=[note or "", ""], data={"preset": lowered})
         overrides = store.session_overrides(system, req.preset, saved,
                                             {"initial_balance": req.initial_balance,
                                              "max_open_risk_pct": req.max_open_risk_pct})

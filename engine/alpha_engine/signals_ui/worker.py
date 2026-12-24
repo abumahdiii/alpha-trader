@@ -464,6 +464,9 @@ class SessionManager:
                     raise
                 runner.trader = bridge
             notifier.session_id = runner.journal.session_id
+            bind = getattr(entry_filter, "bind_session", None)  # the AI news layer (P13) records per live session
+            if callable(bind):
+                bind(runner.journal.session_id, live=replay_day is None)
             self._discipline = None
             if replay_day is None:
                 monitor.append(self._discipline_monitor(runner, notifier, permission, console, account_hint))

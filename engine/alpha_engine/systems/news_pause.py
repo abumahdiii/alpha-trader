@@ -28,6 +28,24 @@ from typing import Any, Protocol
 import pandas as pd
 
 CANCEL_NEWS_PAUSE = "news_pause"
+# P13 (AI news analysis, :mod:`alpha_engine.ai_news`): the optional ``review`` hook of an entry filter may refuse an
+# order with one of these reasons, or make its volume SMALLER (never larger: the core ignores a larger volume)
+CANCEL_AI_PAUSE = "ai_pause"  # no new signal while the analysis says "pause"
+CANCEL_AI_DIRECTION = "ai_direction"  # the analysis refuses this direction (buy or sell) for new signals
+CANCEL_AI_MIN_VOLUME = "ai_min_volume"  # the reduced volume would be below the minimum lot: refused, never rounded up
+AI_CANCEL_REASONS = (CANCEL_AI_PAUSE, CANCEL_AI_DIRECTION, CANCEL_AI_MIN_VOLUME)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """Answer of an entry filter's optional ``review(action, at, *, decision, lot_step, min_lot)`` hook.
+
+    ``refuse``: a cancel reason (the order is refused with a ``Cancelled`` event); ``volume``: a smaller volume for
+    the order (None = unchanged). The execution core enforces "only more cautious": a volume that is not strictly
+    smaller than the order's, or not > 0, is ignored."""
+
+    refuse: str | None = None
+    volume: float | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +66,9 @@ class EntryFilter(Protocol):
     def blocked(self, at: pd.Timestamp) -> PauseWindow | None: ...
 
     def describe(self) -> dict[str, Any]: ...
+
+    # optional (P13): ``review(action, at, *, decision, lot_step, min_lot) -> Verdict | None`` for EVERY order the
+    # system places (``decision`` = placed at a decision bar close, i.e. a new signal); see :class:`Verdict`
 
 
 def _utc(value: Any) -> pd.Timestamp:
@@ -107,4 +128,5 @@ class NewsPause:
                 "windows_sha256": digest, "source": self.source, "covered": self.covered}
 
 
-__all__ = ["CANCEL_NEWS_PAUSE", "EntryFilter", "NewsPause", "PauseWindow", "windows_for"]
+__all__ = ["AI_CANCEL_REASONS", "CANCEL_AI_DIRECTION", "CANCEL_AI_MIN_VOLUME", "CANCEL_AI_PAUSE", "CANCEL_NEWS_PAUSE",
+           "EntryFilter", "NewsPause", "PauseWindow", "Verdict", "windows_for"]
