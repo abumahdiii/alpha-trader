@@ -261,6 +261,58 @@ class MarketDataService:
                          first_available)
         return out
 
+    def fill_range(self, symbol: str, timeframe: Timeframe | str, start: datetime, end: datetime) -> UpdateResult:
+        """Add the closed bars of ``[start, end]`` to the cache; cached bars are never dropped (needs MT5).
+
+        Unlike the backfill of :meth:`update` (a full refetch that REPLACES the series), this merges: brokers and
+        terminals keep a limited M1 history, so a refetch could lose older bars that are only in the cache. The
+        request is widened up to the nearest cached bar, so the series stays contiguous. Example: cache
+        2026-12-22..2026-12-23, wanted 2026-12-01..2026-12-05 -> 2026-12-01..2026-12-22 is requested."""
+        tf = Timeframe.parse(timeframe)
+        name = validate_symbol_name(symbol)
+        if self.adapter is None:
+            raise Mt5Error("no MT5 adapter")
+        self.adapter.require_connected()
+        now = pd.Timestamp(self.clock()).tz_convert("UTC")
+        lo, hi = pd.Timestamp(start).tz_convert("UTC"), min(pd.Timestamp(end).tz_convert("UTC"), now)
+        wanted_lo = lo
+        if lo >= hi:
+            raise ValueError("empty range")
+        model = self.effective_model()
+        with self.cache.lock(name, tf):
+            existing = self.cache.read(name, tf)
+            old_frame, old_meta = existing if existing else (None, None)
+            if old_frame is not None and old_frame.empty:
+                old_frame, old_meta = None, None
+            if old_frame is not None and old_meta is not None:
+                if old_meta.source != "mt5" or old_meta.offset_model != model.label:
+                    raise OffsetError(f"cache of {name} {tf.value} was written with {old_meta.source}/"
+                                      f"{old_meta.offset_model}, now {model.label}")
+                lo = min(lo, old_frame["time"].iloc[-1])
+                hi = max(hi, old_frame["time"].iloc[0])
+            result = self.adapter.fetch_rates(name, tf, lo.to_pydatetime(), hi.to_pydatetime(), model)
+            merged = merge_frames(old_frame, result.frame)
+            before = len(old_frame) if old_frame is not None else 0
+            requested = _parse_iso(old_meta.requested_start_utc) if old_meta else None
+            requested = min(wanted_lo, requested) if requested is not None else wanted_lo
+            first = iso_z(merged["time"].iloc[0]) if len(merged) else None
+            fa = _parse_iso(first)
+            short = bool(fa is not None and fa > requested + HISTORY_SHORT_SLACK)
+            if is_dev_mode():
+                logger.debug("fill %s %s: asked %s..%s (wanted from %s), %d -> %d rows, failed chunks %d", name,
+                             tf.value, iso_z(lo), iso_z(hi), iso_z(wanted_lo), before, len(merged),
+                             result.failed_chunks)
+            meta = CacheMeta(symbol=name, timeframe=tf.value, source="mt5", offset_model=model.label,
+                             first_available_utc=first, requested_start_utc=iso_z(requested),
+                             fetched_at_utc=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                             extra={"history_short": short, "last_fetch_bars": result.rows, "last_fetch_full": False})
+            if len(merged):
+                meta = self.cache.write(name, tf, merged, meta, lock=False)
+        return UpdateResult(symbol=name, timeframe=tf, full=False, rows_before=before, rows_after=len(merged),
+                            fetched=result.rows, meta=meta, history_short=short, chunks=result.chunks,
+                            empty_chunks=result.empty_chunks, failed_chunks=result.failed_chunks,
+                            dropped_forming=result.dropped_forming)
+
     # --- reads ------------------------------------------------------------------------------------
 
     @staticmethod

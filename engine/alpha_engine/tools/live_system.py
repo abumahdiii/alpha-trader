@@ -188,25 +188,13 @@ def load_replay_frames(cache: OhlcvCache, system: TradingSystem, symbol: str, da
     return frames
 
 
-def connect_live_feed(settings: Settings, system: TradingSystem, symbol: str, day: dt.date,
-                      adapter: Any = None) -> tuple[Any, Any, Mt5Feed | None]:
-    """Attach to the logged-in MT5 terminal (read-only) and build the live feed.
-
-    The bars go to the cache of the terminal's SERVER (:mod:`alpha_engine.data.servers`: the SGB server keeps the
-    legacy cache, every other server its own folder, offset fit and symbol name). ``symbol`` is the app's name; the
-    feed reads the server's name of it (mapped in ``server.json``, else found in the terminal and remembered).
-
-    Returns ``(adapter, status, feed)``; ``feed`` is None when the terminal is not connected (the caller reports
-    ``status`` and must still call ``adapter.shutdown()``)."""
+def open_market(settings: Settings, adapter: Any, server: str | None, symbol: str) -> tuple[Any, str]:
+    """``(MarketDataService, server symbol)`` of a CONNECTED terminal: the cache of its server, the server's name of
+    ``symbol`` (mapped, else found in the terminal and remembered) and its stored spec."""
     from ..data import servers
     from ..market_data import MarketDataService
-    from ..mt5_adapter import Mt5Adapter, Mt5Error
+    from ..mt5_adapter import Mt5Error
 
-    adapter = adapter or Mt5Adapter(settings)
-    status = adapter.connect()
-    if status.state != "connected":
-        return adapter, status, None
-    server = getattr(status, "server", None)
     feed_symbol = symbol
     if not servers.is_legacy(server):
         servers.register_server(settings.data_dir, server)
@@ -230,6 +218,26 @@ def connect_live_feed(settings: Settings, system: TradingSystem, symbol: str, da
         market.cache.write_spec(spec, "mt5")
     except Mt5Error as exc:
         logger.warning("symbol spec %s unavailable: %s", feed_symbol, exc)
+    return market, feed_symbol
+
+
+def connect_live_feed(settings: Settings, system: TradingSystem, symbol: str, day: dt.date,
+                      adapter: Any = None) -> tuple[Any, Any, Mt5Feed | None]:
+    """Attach to the logged-in MT5 terminal (read-only) and build the live feed.
+
+    The bars go to the cache of the terminal's SERVER (:mod:`alpha_engine.data.servers`: the SGB server keeps the
+    legacy cache, every other server its own folder, offset fit and symbol name). ``symbol`` is the app's name; the
+    feed reads the server's name of it (mapped in ``server.json``, else found in the terminal and remembered).
+
+    Returns ``(adapter, status, feed)``; ``feed`` is None when the terminal is not connected (the caller reports
+    ``status`` and must still call ``adapter.shutdown()``)."""
+    from ..mt5_adapter import Mt5Adapter
+
+    adapter = adapter or Mt5Adapter(settings)
+    status = adapter.connect()
+    if status.state != "connected":
+        return adapter, status, None
+    market, feed_symbol = open_market(settings, adapter, getattr(status, "server", None), symbol)
     return adapter, status, Mt5Feed(market, feed_symbol, system.timeframes, system.decision_timeframe, day,
                                     fill_tf=system.fill_timeframe)
 

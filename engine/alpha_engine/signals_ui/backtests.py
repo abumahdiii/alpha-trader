@@ -176,6 +176,40 @@ def day_info(data_dir: Path, system: Any, symbol: str, day: dt.date, tz: str,
     return out
 
 
+MAX_COVERAGE_DAYS = 800
+
+
+def coverage(data_dir: Path, system: Any, symbol: str, start: dt.date, end: dt.date,
+             server: str | None = None) -> dict[str, Any]:
+    """Which weekdays (Mon-Fri, UTC) of ``start..end`` lack bars (any timeframe) or a block file, in the cache a
+    backtest would read. ``first_bar``: the oldest day cached for every timeframe."""
+    from ..data.cache import OhlcvCache
+    from ..data.servers import ServerDataError, pick_backtest_server
+    from ..fetch_bars import missing_days, weekdays
+
+    if end < start:
+        raise BacktestError(["روز پایان باید بعد از روز شروع باشد."])
+    if (end - start).days >= MAX_COVERAGE_DAYS:
+        raise BacktestError([f"بازه بیشتر از {MAX_COVERAGE_DAYS} روز است."])
+    days = weekdays(start, end)
+    gone: set[str] = set()
+    firsts: list[str] = []
+    chosen = server
+    try:
+        chosen, name = pick_backtest_server(data_dir, symbol, system.timeframes, server)
+        cache = OhlcvCache(data_dir, server=chosen)
+        for tf in system.timeframes:
+            cached = cache.read(name, tf)
+            gone.update(missing_days(cached[0] if cached else None, days))
+            if cached and len(cached[0]):
+                firsts.append(cached[0]["time"].iloc[0].date().isoformat())
+    except ServerDataError:
+        gone = {d.isoformat() for d in days}
+    return {"server": chosen, "days": len(days), "missing_bars": sorted(gone),
+            "missing_blocks": [d.isoformat() for d in days if pick_blocks(data_dir, system.name, d) is None],
+            "first_bar": max(firsts) if len(firsts) == len(system.timeframes) else None}
+
+
 def utc_ts(ts: Any) -> pd.Timestamp:
     t = pd.Timestamp(ts)
     return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")

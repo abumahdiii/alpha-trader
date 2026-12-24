@@ -295,10 +295,15 @@
                 <select id="btBlocksPref"><option value="channel">متن کانال (اول)</option><option value="oi">OI / مولد (اول)</option><option value="file">یک فایل مشخص (فقط یک روز)</option></select>
                 <select id="btBlocksFile" style="display:none"></select></div>
             </div>
+            <div class="dsec" style="margin-top:12px"><h4>داده قیمت</h4>
+              <div class="row"><label class="muted" for="btServer">بروکر (سرور) داده</label><select id="btServer"></select>
+                <button id="btFetch">⬇ دریافت داده این روزها</button><span class="hint" id="btFetchState"></span></div>
+              <div class="hint" id="btCoverage" style="margin-top:6px"></div>
+              <div class="hint">داده از کنسول انتخاب‌شده در تنظیمات گرفته و در کش سرور همان کنسول ذخیره می‌شود؛ فقط خواندن قیمت، بدون هیچ سفارشی.</div></div>
             <div class="field" style="margin-top:10px"><label>استراتژی‌ها (پریست‌ها)</label><div class="checks" id="btPresets"></div></div>
             <div class="dsec" style="margin-top:12px"><h4>تنظیمات اعمال‌شده (از صفحه تنظیمات)</h4><div id="btSettings" class="kv"></div></div>
             <div class="row" style="margin-top:14px"><button class="primary" id="btRun">▶ اجرای بک‌تست</button><button class="danger" id="btCancel" disabled>لغو</button>
-              <span class="hint">بک‌تست هیچ اعلانی نمی‌فرستد و به MT5 وصل نمی‌شود؛ هم‌زمان با جلسه لایو هم اجرا می‌شود.</span></div>
+              <span class="hint">بک‌تست هیچ اعلانی نمی‌فرستد و به MT5 وصل نمی‌شود (فقط دکمه دریافت داده وصل می‌شود)؛ هم‌زمان با جلسه لایو هم اجرا می‌شود.</span></div>
             <div class="bar" style="margin-top:12px"><i id="btProg"></i></div>
             <div class="hint" id="btProgText"></div>
             <div id="btErrors"></div>
@@ -1416,7 +1421,7 @@ function checkedOf(name) { return [...document.querySelectorAll(`input[name=${na
 function btEnter() {
   if (!$("btPresets").innerHTML) { const cur = (S.settings && S.settings.preset) || livePresets()[0]; presetChecks("btPresets", "btp", cur ? [cur] : []);
     presetChecks("bcPresets", "bcp", livePresets()); $("bhPreset").innerHTML = `<option value="">همه پریست‌ها</option>` + livePresets().map((p) => `<option value="${esc(p)}">${esc(presetName(p))}</option>`).join(""); }
-  btSettingsSummary(); btDayInfo(); btPoll();
+  btSettingsSummary(); btServers().then(btDayInfo); btPoll(); btFetchPoll(true);
   if (BT.tab === "hist") loadHist(); if (BT.tab === "agg") loadAgg();
 }
 function btRerender() { btSettingsSummary(); btDayInfo(); if (BT.tab === "hist") loadHist(); if (BT.tab === "cmp" && BT.cmp) drawCompare(BT.cmp); }
@@ -1435,9 +1440,52 @@ function btSettingsSummary() {
     kv("منع هج", s.no_hedge_enabled ? "روشن" : "خاموش") + kv("منطقه زمانی", esc(tzLabel()));
   $("btTz").textContent = "به وقت " + tzLabel();
 }
+// price data of the chosen days (user 2026-12-24): which broker's cache, what is missing, fetch it from the console
+function btServer() { return $("btServer").value || null; }
+function btServerQ() { return btServer() ? "&server=" + encodeURIComponent(btServer()) : ""; }
+function btSaveServer(v) { try { localStorage.setItem("btServer", v || ""); } catch (e) { /* ignore */ } }
+async function btServers(want) {
+  let saved = want; if (saved === undefined) { try { saved = localStorage.getItem("btServer") || ""; } catch (e) { saved = ""; } }
+  try { const r = await api("/api/backtests/servers");
+    $("btServer").innerHTML = `<option value="">خودکار (${esc(r.default)})</option>` + r.servers.map((x) => `<option value="${esc(x.server)}">${esc(x.server)}${x.ready ? "" : " (ناقص)"}</option>`).join("");
+    $("btServer").value = r.servers.some((x) => x.server === saved) ? saved : ""; } catch (e) { toast(e.message, "err"); }
+}
+const shortDays = (a) => a.slice(0, 6).join("، ") + (a.length > 6 ? ` و ${a.length - 6} روز دیگر` : "");
+async function btCoverage() {
+  const a = $("btFrom").value, b = $("btTo").value || a; if (!a) return; const seq = BT.covSeq = (BT.covSeq || 0) + 1;
+  let text; try { const c = await api(`/api/backtests/coverage?from=${a}&to=${b}${btServerQ()}`);
+    text = !c.days ? "در این بازه روز معاملاتی نیست." : (c.missing_bars.length ? `⚠ داده قیمت ${c.missing_bars.length} روز از ${c.days} روز در کش نیست: ${shortDays(c.missing_bars)}` : `✔ داده قیمت هر ${c.days} روز در کش هست.`)
+      + (c.missing_blocks.length ? ` · فایل بلوک ${c.missing_blocks.length} روز نیست: ${shortDays(c.missing_blocks)}` : "");
+  } catch (e) { text = e.message; }
+  if (seq === BT.covSeq) $("btCoverage").textContent = text;
+}
+$("btServer").addEventListener("change", () => { btSaveServer($("btServer").value); btDayInfo(); });
+$("btFetch").addEventListener("click", () => btFetch(true));
+async function btFetch(askOpen) {
+  const body = { from_date: $("btFrom").value, to_date: $("btTo").value || $("btFrom").value, server: btServer() };
+  $("btFetch").disabled = true;
+  try { const r = await post("/api/backtests/data", body);
+    if (r.console_closed) { $("btFetch").disabled = false;
+      if (!askOpen || !confirm(`کنسول «${r.console_closed.name}» بسته است. برای دریافت داده باز شود؟`)) return;
+      $("btFetch").disabled = true; $("btFetchState").textContent = "در حال باز کردن کنسول و انتظار برای لاگین…";
+      await post("/api/consoles/launch", { path: r.console_closed.path }); return btFetch(false); }
+    btFetchPoll();
+  } catch (e) { $("btFetch").disabled = false; $("btFetchState").textContent = ""; toast(e.message, "err"); }
+}
+async function btFetchPoll(quiet) {
+  let r; try { r = await api("/api/backtests/data"); } catch (e) { $("btFetch").disabled = false; return; }
+  const j = r.job; $("btFetch").disabled = r.running; if (!j) return;
+  if (r.running) { $("btFetchState").textContent = `در حال دریافت از ${j.console}…` + (j.step ? ` ${j.step.timeframe} (${j.step.done + 1} از ${j.step.total})` : "");
+    clearTimeout(BT.fetching); BT.fetching = setTimeout(btFetchPoll, 1000); return; }
+  if (j.state === "error") { $("btFetchState").textContent = "✖ " + j.error_fa; if (!quiet) toast(j.error_fa, "err"); return; }
+  const x = j.result, gone = [...new Set(Object.values(x.missing).flat())].sort(), added = x.series.reduce((s, y) => s + y.added, 0);
+  $("btFetchState").textContent = `✔ ${j.from_date} تا ${j.to_date} از ${x.server}: ${fmt(added, 0)} کندل تازه.` + (gone.length ? ` ${gone.length} روز در بروکر داده ندارد (تعطیل، یا تاریخچه کنسول کوتاه است؛ قدیمی‌ترین M1: ${x.first.M1 || "-"}): ${shortDays(gone)}` : "");
+  if (quiet) return;
+  toast("دریافت داده تمام شد.", "ok"); btSaveServer(x.server); await btServers(x.server); btDayInfo();
+}
 async function btDayInfo() {
-  const day = $("btFrom").value; if (!day) return;
-  try { const i = await api(`/api/backtests/day-info?date=${day}`); BT.dayInfo = i;
+  btCoverage(); const day = $("btFrom").value; if (!day) return;
+  try { const i = await api(`/api/backtests/day-info?date=${day}${btServerQ()}`); BT.dayInfo = i;
     $("btDayInfo").textContent = i.cached ? `روز ${day}: داده از ${i.first_local_hm} تا ${i.end_local_hm}${i.first_local && i.end_local && i.first_local.slice(0, 10) !== i.end_local.slice(0, 10) ? " روز بعد" : ""} (${tzLabel()})؛ فایل بلوک: ${i.blocks.join("، ") || "ندارد"}`
       : `داده روز ${day} در کش نیست.`;
     if ($("btFull").checked && i.cached) { $("btStart").value = i.first_local_hm; $("btEnd").value = i.end_local_hm; }
@@ -1452,7 +1500,7 @@ $("btFull").addEventListener("change", () => { const on = $("btFull").checked; $
 $("btBlocksPref").addEventListener("change", () => { $("btBlocksFile").style.display = $("btBlocksPref").value === "file" ? "" : "none"; });
 $("btRun").addEventListener("click", async () => {
   const presets = checkedOf("btp"); if (!presets.length) { toast("حداقل یک استراتژی انتخاب کنید.", "err"); return; }
-  const body = { from_date: $("btFrom").value, to_date: $("btTo").value || $("btFrom").value, presets, blocks_pref: $("btBlocksPref").value };
+  const body = { from_date: $("btFrom").value, to_date: $("btTo").value || $("btFrom").value, presets, blocks_pref: $("btBlocksPref").value, server: btServer() };
   if (body.blocks_pref === "file") body.blocks_file = $("btBlocksFile").value;
   if (!$("btFull").checked) { body.start_local = $("btStart").value || null; body.end_local = $("btEnd").value || null; }
   try { await post("/api/backtests", body); toast("بک‌تست شروع شد.", "ok"); btPoll(); } catch (e) { toast(e.message, "err"); }
@@ -1562,7 +1610,7 @@ $("bcLoad").addEventListener("click", loadCompare); $("bcDay").addEventListener(
 $("bcRunMissing").addEventListener("click", async () => {
   let c; try { c = await compareRuns(); } catch (e) { toast(e.message, "err"); return; }
   const missing = c.want.filter((p) => !c.latest[p]); if (!missing.length) return loadCompare();
-  try { await post("/api/backtests", { from_date: c.day, to_date: c.day, presets: missing, blocks_pref: $("btBlocksPref").value === "oi" ? "oi" : "channel" });
+  try { await post("/api/backtests", { from_date: c.day, to_date: c.day, presets: missing, server: btServer(), blocks_pref: $("btBlocksPref").value === "oi" ? "oi" : "channel" });
     toast(`بک‌تست ${missing.length} استراتژی شروع شد؛ بعد از پایان، «نمایش» را بزنید.`, "ok"); btPoll(); BT.afterJob = loadCompare; } catch (e) { toast(e.message, "err"); }
 });
 // --------------------------------------------- line chart (cumulative P&L over local time), hover crosshair + tooltip
