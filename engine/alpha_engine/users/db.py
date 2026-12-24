@@ -351,8 +351,10 @@ class UserStore:
             raise UserError("کاربر پیدا نشد.", 404)
 
     # ------------------------------------------------------------------------------------------- sessions
-    def add_session(self, id_hash: str, user_id: int, csrf: str, expires: dt.datetime) -> None:
-        stamp = iso(now_utc())
+    def add_session(self, id_hash: str, user_id: int, csrf: str, expires: dt.datetime,
+                    now: dt.datetime | None = None) -> None:
+        """``now``: the caller's clock (the login's), also for dropping expired sessions."""
+        stamp = iso(now or now_utc())
         self._write("INSERT INTO sessions(id_hash, user_id, csrf, created_utc, expires_utc, last_seen_utc) "
                     "VALUES (?, ?, ?, ?, ?, ?)", (id_hash, int(user_id), csrf, stamp, iso(expires), stamp))
         self._write("DELETE FROM sessions WHERE expires_utc < ?", (stamp,))

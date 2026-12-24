@@ -232,7 +232,7 @@ class AuthService:
             self.store.set_password(user.id, hash_password(password))
         self.store.update(user.id, failed_count=0, locked_until_utc=None)
         sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
-        self.store.add_session(sha256(sid), user.id, csrf, now + dt.timedelta(hours=SESSION_HOURS))
+        self.store.add_session(sha256(sid), user.id, csrf, now + dt.timedelta(hours=SESSION_HOURS), now)
         if is_dev_mode():
             logger.debug("auth: login ok user_id=%d role=%s", user.id, user.role)
         return user, self.sign(user.id, sid), csrf
