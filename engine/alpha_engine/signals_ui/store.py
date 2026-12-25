@@ -80,6 +80,9 @@ UI_SETTINGS_DEFAULTS: dict[str, Any] = {"preset": None, "blocks_file": None, "in
                                         "day_open_risk_enabled": False,
                                         # account rule "no hedging" (user 2026-12-18): never buy and sell at once
                                         "no_hedge_enabled": False,
+                                        # live: no NEW entry from this local time on, open positions go on
+                                        # (user 2026-12-25)
+                                        "entry_end_enabled": False, "entry_end_local": "14:00",
                                         # notifications (user 2026-12-18): each one can be switched off entirely
                                         "notify_toast_enabled": True, "notify_browser_enabled": True,
                                         "notify_sound_enabled": True,
@@ -109,7 +112,7 @@ STOP_RULES: tuple[tuple[str, str, float, float, bool], ...] = (
 TELEGRAM_FLAGS = ("telegram_signal_enabled", "telegram_action_enabled", "telegram_result_enabled",
                   "telegram_session_enabled", "telegram_summary_enabled", "telegram_trade_enabled",
                   "telegram_calendar_enabled", "telegram_ai_enabled")
-SETTINGS_FLAGS = ("day_open_risk_enabled", "no_hedge_enabled", "notify_toast_enabled", "notify_browser_enabled",
+SETTINGS_FLAGS = ("day_open_risk_enabled", "no_hedge_enabled", "entry_end_enabled", "notify_toast_enabled", "notify_browser_enabled",
                   "notify_sound_enabled", "trade_save_default", *TELEGRAM_FLAGS)  # plain on/off settings
 TRACK_COLUMNS = ("date", "session_id", "order_id", "status", "actual_entry", "actual_sl", "actual_tp",
                  "actual_exit", "actual_pnl_usd", "note", "updated_utc", "actual_volume")
@@ -260,6 +263,12 @@ def write_ui_settings(data_dir: Path, system: str, values: Mapping[str, Any]) ->
                 errors.append(f"مقدار {key} باید {kind} بین {lo:g} و {hi:g} باشد.")
                 continue
             current[key] = int(num) if integer else num
+    if values.get("entry_end_local") is not None:
+        hm = str(values["entry_end_local"])
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", hm):
+            current["entry_end_local"] = hm
+        else:
+            errors.append("ساعت پایان سیگنال جدید باید به شکل HH:MM باشد.")
     if values.get("display_tz") is not None:
         if values["display_tz"] in DISPLAY_TZS:
             current["display_tz"] = values["display_tz"]
@@ -672,7 +681,7 @@ def continue_candidate(data_dir: Path, system: str, day: dt.date, *, preset: str
     return {"session_id": sid, "started_at_utc": info.get("started_at_utc"),
             "run_start_utc": info.get("run_start_utc"), "continues": [*(info.get("continues") or []), sid],
             "open": len(pending), "preset": info.get("preset"), "continuable": not reasons, "reasons_fa": reasons,
-            "day_group": session_group(sid, info)}
+            "day_group": session_group(sid, info), "entries_until_utc": info.get("entries_until_utc")}
 
 
 def _suggestion_pnl(row: Mapping[str, Any]) -> tuple[float, str]:

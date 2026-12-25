@@ -83,9 +83,11 @@ class BacktestManager:
     # ------------------------------------------------------------------------------------------ public
     def start(self, *, from_date: str, to_date: str | None, presets: Sequence[str], start_local: str | None = None,
               end_local: str | None = None, blocks_pref: str = "channel", blocks_file: str | None = None,
-              symbol: str | None = None, server: str | None = None) -> dict[str, Any]:
+              symbol: str | None = None, server: str | None = None, keep_open: bool = False) -> dict[str, Any]:
         """``server``: whose cached prices are replayed (None = an xChief server with data, else the legacy SGB cache;
-        :func:`~alpha_engine.data.servers.pick_backtest_server`). Every run records it in ``meta.json``."""
+        :func:`~alpha_engine.data.servers.pick_backtest_server`). Every run records it in ``meta.json``.
+        ``keep_open`` (user 2026-12-25): the end hour only ends NEW entries; open positions run on to their SL/TP or
+        the end of the trading day (False = they are closed at the end hour)."""
         with self._lock:
             if self.running():
                 raise bt.BacktestError(["یک بک‌تست در حال اجراست؛ صبر کنید تا تمام شود یا آن را لغو کنید."], 409)
@@ -127,6 +129,8 @@ class BacktestManager:
             saved = store.read_ui_settings(self.data_dir, self.system.name)
             tz = str(saved.get("display_tz") or "Asia/Tehran")
             bt.zone(tz)  # validates
+            if keep_open and not end_local:
+                raise bt.BacktestError(["برای باز ماندن پوزیشن‌ها بعد از ساعت پایان، ساعت پایان را مشخص کنید."])
             for hm in (start_local, end_local):
                 if hm:
                     bt._parse_hm(hm)
@@ -137,13 +141,14 @@ class BacktestManager:
                          "current": None, "bar": 0, "bars": 0, "run_ids": [], "errors": [], "started_utc":
                          now.strftime("%Y-%m-%dT%H:%M:%SZ"), "finished_utc": None, "tz": tz,
                          "request": {"from_date": d0.isoformat(), "to_date": d1.isoformat(), "presets": presets,
-                                     "start_local": start_local, "end_local": end_local,
+                                     "start_local": start_local, "end_local": end_local, "keep_open": keep_open,
                                      "blocks_pref": blocks_pref, "blocks_file": blocks_file, "symbol": sym,
                                      "server": data_server, "data_symbol": data_symbol}}
             self._cancel.clear()
             self._thread = threading.Thread(target=self._run_job, name="backtest-job",
                                             args=(queue, saved, tz, sym, start_local, end_local, blocks_pref,
-                                                  blocks_file, job_id, data_server, data_symbol), daemon=True)
+                                                  blocks_file, job_id, data_server, data_symbol, keep_open),
+                                            daemon=True)
             self._thread.start()
             if is_dev_mode():
                 logger.debug("backtest job %s: %d day(s) x %d preset(s), window %s..%s %s, blocks %s, data %s/%s",
@@ -168,7 +173,8 @@ class BacktestManager:
     # ------------------------------------------------------------------------------------------ internals
     def _run_job(self, queue: list[tuple[dt.date, str]], saved: dict[str, Any], tz: str, symbol: str,
                  start_local: str | None, end_local: str | None, blocks_pref: str, blocks_file: str | None,
-                 job_id: str, data_server: str | None = None, data_symbol: str | None = None) -> None:
+                 job_id: str, data_server: str | None = None, data_symbol: str | None = None,
+                 keep_open: bool = False) -> None:
         assert self._job is not None
         try:
             for day, preset in queue:
@@ -178,7 +184,7 @@ class BacktestManager:
                 self._job.update(current={"day": day.isoformat(), "preset": preset}, bar=0, bars=0)
                 run_id = self.run_one(day, preset, saved=saved, tz=tz, symbol=symbol, start_local=start_local,
                                       end_local=end_local, blocks_pref=blocks_pref, blocks_file=blocks_file,
-                                      job_id=job_id, server=data_server, data_symbol=data_symbol)
+                                      job_id=job_id, server=data_server, data_symbol=data_symbol, keep_open=keep_open)
                 self._job["run_ids"].append(run_id)
                 self._job["done"] += 1
             else:
@@ -202,7 +208,8 @@ class BacktestManager:
     def run_one(self, day: dt.date, preset: str, *, saved: dict[str, Any], tz: str, symbol: str,
                 start_local: str | None, end_local: str | None, blocks_pref: str = "channel",
                 blocks_file: str | None = None, job_id: str | None = None,
-                now: pd.Timestamp | None = None, server: str | None = None, data_symbol: str | None = None) -> str:
+                now: pd.Timestamp | None = None, server: str | None = None, data_symbol: str | None = None,
+                keep_open: bool = False) -> str:
         """Run and save one (day, preset); returns its run id (status done / failed / cancelled). ``server`` /
         ``data_symbol``: the cache read (None = the legacy SGB cache and ``symbol`` itself)."""
         cache = OhlcvCache(self.data_dir, server=server)
@@ -220,11 +227,14 @@ class BacktestManager:
         key_parts: dict[str, Any] = {**overrides, "day_loss_pct": day_loss_pct}
         if pause_info is not None:  # only then: the settings keys of runs without the pause stay as before
             key_parts["news_pause"] = [pause_info["before_min"], pause_info["after_min"], pause_info["currencies"]]
+        if keep_open:  # only then: other runs keep their settings key
+            key_parts["keep_open"] = True
         meta: dict[str, Any] = {
             "run_id": run_id, "job_id": job_id, "status": "running", "created_utc": bt._iso(now),
             "system": self.system.name, "system_version": self.system.version, "preset": preset,
             "preset_name_fa": self.system.preset_names_fa.get(preset), "symbol": symbol, "day": day.isoformat(),
-            "tz": tz, "start_local": start_local, "end_local": end_local, "signal_only": True,
+            "tz": tz, "start_local": start_local, "end_local": end_local, "keep_open": keep_open,
+            "signal_only": True,
             "settings_snapshot": {k: saved.get(k) for k in store.UI_SETTINGS_DEFAULTS if k not in ("preset", "blocks_file",
                                                                                                "console")},
             "overrides": overrides, "settings_key": _settings_key(key_parts), "news_pause": pause_info,
@@ -248,6 +258,9 @@ class BacktestManager:
             if not m1.empty:
                 default = (bt.utc_ts(m1["time"].iloc[0]), bt.utc_ts(m1["time"].iloc[-1]) + pd.Timedelta(minutes=1))
             start_utc, end_utc = bt.local_window(day, start_local, end_local, tz, default=default)
+            entries_until = end_utc if keep_open else None
+            if keep_open:  # the run itself goes on to the end of the trading day
+                end_utc = max(end_utc, default[1])
             spec_entry = cache.read_spec(data_symbol)
             journal = Journal(folder, SESSION_ID, fresh=True)
             balance = float(overrides.get("initial_balance") or 1000.0)
@@ -256,11 +269,13 @@ class BacktestManager:
                                       symbol_spec=spec_entry[0] if spec_entry else None, replay=True,
                                       start_mode="now", overrides=overrides, end_at=end_utc,
                                       day_limit_usd=balance * day_loss_pct / 100.0 if day_loss_pct else 0.0,
-                                      day_start_balance=balance if day_loss_pct else None, entry_filter=pause)
+                                      day_start_balance=balance if day_loss_pct else None, entry_filter=pause,
+                                      entries_until=entries_until)
             meta.update(blocks_file=name, blocks_sha256=inputs["blocks"].sha256, params=runner.params,
                         params_hash=runner.params_hash, costs=runner.costs.to_dict(), start_utc=bt._iso(start_utc),
                         end_utc=bt._iso(end_utc), start_local_resolved=bt.fmt_local(start_utc, tz),
-                        end_local_resolved=bt.fmt_local(end_utc, tz))
+                        end_local_resolved=bt.fmt_local(end_utc, tz),
+                        entries_until_utc=bt._iso(entries_until) if entries_until is not None else None)
             run_replay(runner, ReplayFeed(frames, self.system.decision_timeframe, day),
                        should_stop=self._cancel.is_set, progress=self._progress)
             cancelled = not runner.finished

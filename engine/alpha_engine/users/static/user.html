@@ -91,7 +91,7 @@ const I18N = { fa: {
   exit: "قیمت خروج", saved: "ذخیره شد.", new_signal: "سیگنال تازه", linked: "تلگرام وصل است.", not_linked: "تلگرام وصل نیست.",
   tg_off: "ربات تلگرام روی سرور روشن نیست.", tg_send: (c, t) => `این را به ربات بفرستید (تا ${t}):\n${c}`,
   vol: (v, r) => `${v} لات (ریسک ${r}$)`, total: (t) => `سیگنال ${t.signals} | مجازی بسته ${t.virtual_closed}، برد ${t.virtual_wins}، سود/زیان ${t.virtual_pnl}$ | گرفته‌شده ${t.taken}، بسته ${t.actual_closed}، سود/زیان واقعی ${t.actual_pnl}$`,
-  st: { pending: "منتظر ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", trail: "حد ضرر پله‌ای", eod: "پایان روز", window_end: "پایان بازه",
+  st: { pending: "منتظر ورود", open: "باز", tp: "حد سود", sl: "حد ضرر", trail: "حد ضرر پله‌ای", eod: "پایان روز", window_end: "پایان بازه", entry_end: "پایان ساعت سیگنال جدید",
         invalidated: "باطل شد", closed: "بسته", expired: "منقضی", cancelled: "لغو" } } };
 const L = I18N.fa;
 const $ = (id) => document.getElementById(id);

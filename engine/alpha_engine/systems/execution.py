@@ -67,6 +67,10 @@ the entry bar). SL moves go through the :class:`~alpha_engine.systems.orders.Mod
 :class:`~alpha_engine.systems.orders.ClosePartial` action closes part of a position at the open of the next fill bar.
 The open volume of a position (``PositionView.volume``) is its CURRENT volume.
 
+End of new entries (``entries_until`` keyword, off by default, user 2026-12-25): from that time on every working order
+is withdrawn and every new order is refused (``Cancelled``, reason ``entry_end``), follow-ups of open signals included;
+open positions are untouched and keep running to their own SL / TP / trail until the end of the run.
+
 News pause (P9, ``entry_filter`` keyword, off by default): an order placed by ``on_bar_close`` whose decision close
 lies in a pause window of the filter (:mod:`alpha_engine.systems.news_pause`) is refused (``Cancelled``, reason
 ``news_pause``); orders placed from ``on_event`` (follow-ups of an existing signal) are not affected.
@@ -111,6 +115,7 @@ from .base import BarContext, LoadedInput, RunSpec, TradingSystem
 from .news_pause import CANCEL_NEWS_PAUSE, EntryFilter, Verdict
 from .orders import (
     CANCEL_END_OF_DATA,
+    CANCEL_ENTRY_END,
     EXIT_END_OF_DATA,
     EXIT_PARTIAL,
     EXIT_SL,
@@ -217,7 +222,7 @@ class SystemSession:
 
     def __init__(self, system: TradingSystem, params: Mapping[str, Any], inputs: Mapping[str, LoadedInput],
                  run: RunSpec, *, day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
-                 entry_filter: EntryFilter | None = None) -> None:
+                 entry_filter: EntryFilter | None = None, entries_until: pd.Timestamp | None = None) -> None:
         self.system = system
         self.params = dict(params)
         self.run = run
@@ -227,6 +232,8 @@ class SystemSession:
         self.state = system.new_state(self.params, inputs, run)
         self._start_ns = int(run.start.value)
         self._end_ns = int(run.end.value)
+        self._entries_until_ns = None if entries_until is None else int(pd.Timestamp(entries_until).value)
+        self.entry_end_refused = 0  # orders refused / withdrawn because the end time of new entries was reached
         self._orders: dict[str, _WorkingOrder] = {}
         self._used_ids: set[str] = set()
         self._positions: dict[int, _OpenPosition] = {}
@@ -406,6 +413,7 @@ class SystemSession:
     # ----------------------------------------------------------------------------------- internals
     def _decide(self, i: int, d_open: int, d_close: int, dec: _Bars, dec_frame: pd.DataFrame,
                 frames: Mapping[Timeframe, pd.DataFrame], close_ns: Mapping[Timeframe, np.ndarray]) -> None:
+        self._withdraw_after_entry_end(d_close)
         now = _ts(d_close)
         bar = {"time": _ts(d_open), "open": float(dec.o[i]), "high": float(dec.h[i]), "low": float(dec.l[i]),
                "close": float(dec.c[i]), "spread": int(dec.spread[i])}
@@ -431,6 +439,13 @@ class SystemSession:
                     raise ValueError(f"duplicate order_id {action.order_id!r}")
                 self._used_ids.add(action.order_id)
                 self.orders_placed += 1
+                if self._entries_over(at_ns):
+                    self.entry_end_refused += 1
+                    if self._dev:
+                        logger.debug("order %s refused at %s: end of new entries", action.order_id, _ts(at_ns))
+                    self._emit(Cancelled(order_id=action.order_id, time=_ts(at_ns), reason=CANCEL_ENTRY_END,
+                                         tag=action.tag, ref=action.ref), at_ns)
+                    continue
                 if pause is not None:
                     self.pause_refused += 1
                     if self._dev:
@@ -592,6 +607,17 @@ class SystemSession:
         self._emit(Cancelled(order_id=order_id, time=_ts(at_ns), reason=reason, tag=working.order.tag,
                              ref=working.order.ref), at_ns)
 
+    def _entries_over(self, ns: int) -> bool:
+        return self._entries_until_ns is not None and ns >= self._entries_until_ns
+
+    def _withdraw_after_entry_end(self, at_ns: int) -> None:
+        """From the end time of new entries on nothing may fill any more: withdraw every working order."""
+        if self._orders and self._entries_over(at_ns):
+            for oid in list(self._orders):
+                if oid in self._orders:
+                    self.entry_end_refused += 1
+                    self._cancel(oid, at_ns, CANCEL_ENTRY_END)
+
     def _emit(self, event: Event, at_ns: int) -> None:
         self.events.append(event)
         actions = self.system.on_event(self.state, event) or []
@@ -600,6 +626,7 @@ class SystemSession:
 
     def _fill_bar(self, t: int, o: float, h: float, l: float, c: float, spread_points: int) -> None:  # noqa: E741
         self.fill_bars += 1
+        self._withdraw_after_entry_end(t)  # before the bar: an order must not fill at or after the end time
         self._in_bar = True
         # 0) expiries
         for oid in list(self._orders):

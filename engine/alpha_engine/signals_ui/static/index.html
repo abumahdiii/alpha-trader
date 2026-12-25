@@ -290,6 +290,7 @@
               <div class="field"><label>تا روز (برای یک روز، همان روز)</label><input type="date" id="btTo"></div>
               <div class="field"><label><input type="checkbox" id="btFull" checked> کل روز معاملاتی (از اولین تا آخرین ساعت معاملاتی)</label>
                 <div class="row"><input type="time" id="btStart" disabled><span class="muted">تا</span><input type="time" id="btEnd" disabled><span class="hint" id="btTz"></span></div>
+                <label><input type="checkbox" id="btKeepOpen" disabled> بعد از ساعت پایان فقط سیگنال جدید قطع شود؛ پوزیشن‌های باز تا حد ضرر یا سود ادامه پیدا کنند</label>
                 <span class="hint" id="btDayInfo"></span></div>
               <div class="field"><label>فایل بلوک هر روز</label>
                 <select id="btBlocksPref"><option value="channel">متن کانال (اول)</option><option value="oi">OI / مولد (اول)</option><option value="file">یک فایل مشخص (فقط یک روز)</option></select>
@@ -442,6 +443,11 @@
                   <span class="hint" id="dayLossHint"></span></div>
                 <div class="field"><label><input type="checkbox" id="dayOpenRisk"> سیگنالی که اگر حد ضرر بخورد ضرر روز را از سقف رد می‌کند پیشنهاد نشود</label>
                   <span class="hint">ریسک پوزیشن‌های باز و خود سیگنال هم حساب می‌شود (برای حد ضرر جلسه و حد ضرر روزانه).</span></div>
+              </div>
+              <h4 style="margin:18px 0 4px;font-size:13.5px">ساعت پایان سیگنال</h4>
+              <div class="form-grid" style="margin-top:6px">
+                <div class="field"><label><input type="checkbox" id="entryEndOn"> بعد از این ساعت سیگنال جدید نده</label><input type="time" id="entryEnd">
+                  <span class="hint">به منطقه زمانی «نمایش». سفارش‌های در انتظار لغو می‌شوند و پوزیشن‌های باز تا حد ضرر یا سود دنبال می‌شوند؛ برای همین جلسه را تا بسته شدن آن‌ها باز نگه دارید. از شروع جلسه بعدی اعمال می‌شود. برای بک‌تست، ساعت پایان را در صفحه بک‌تست بدهید.</span></div>
               </div>
               <h4 style="margin:18px 0 4px;font-size:13.5px">قوانین حساب</h4>
               <div class="form-grid" style="margin-top:6px">
@@ -976,7 +982,7 @@ function evText(e, x) {
   }
 }
 const CANCEL_FA = { breakout: "شکست بلوک", trend_filter: "فیلتر روند", daily_loss_limit: "سقف ضرر روزانه", account_guard: "محافظ روزانه حساب",
-  risk_budget: "سقف ریسک باز", no_hedge: "منع هج", window_end: "پایان بازه", day_risk: "ضرر احتمالی روز", end_of_data: "پایان روز", loss: "حد ضرر جلسه", profit: "حد سود جلسه", day_loss: "حد ضرر روزانه حساب", first_leg_done: "پله اول بسته شد", system: "تصمیم سیستم" };
+  risk_budget: "سقف ریسک باز", no_hedge: "منع هج", window_end: "پایان بازه", entry_end: "پایان ساعت سیگنال جدید", day_risk: "ضرر احتمالی روز", end_of_data: "پایان روز", loss: "حد ضرر جلسه", profit: "حد سود جلسه", day_loss: "حد ضرر روزانه حساب", first_leg_done: "پله اول بسته شد", system: "تصمیم سیستم" };
 const COLOR_FA = { red: "قرمز", blue: "آبی" };
 const EV_FA = { order: "پیشنهاد", fill: "ورود مجازی", exit: "خروج مجازی", modify: "جابه‌جایی SL/TP", cancel: "لغو", expire: "انقضا" };
 const PARAM_FA = { entry_mode: "نوع ورود", confirm_distance: "فاصله کندل تایید ($)", sl_buffer: "حد ضرر پشت لبه بلوک ($)", rr: "حد سود (R)",
@@ -1129,6 +1135,7 @@ async function loadSettings() {
     if (S.settings[valKey] != null) $(val).value = S.settings[valKey]; }
   $("dayOpenRisk").checked = !!S.settings.day_open_risk_enabled;
   $("noHedge").checked = !!S.settings.no_hedge_enabled;
+  $("entryEndOn").checked = !!S.settings.entry_end_enabled; $("entryEnd").value = S.settings.entry_end_local || "14:00";
   for (const [id, key] of NT_FIELDS) $(id).checked = ntOn(key);
   discLoad();
   stopHint();
@@ -1276,6 +1283,7 @@ function settingsBody() { return { preset: $("preset").value || null, blocks_fil
   pending_arm: $("pendArm").value === "" ? null : Number($("pendArm").value),
   pending_near_pct: $("pendNear").value === "" ? null : Number($("pendNear").value),
   day_open_risk_enabled: $("dayOpenRisk").checked, no_hedge_enabled: $("noHedge").checked,
+  entry_end_enabled: $("entryEndOn").checked, entry_end_local: $("entryEnd").value || null,
   ...Object.fromEntries(STOP_FIELDS.flatMap(([on, onKey, val, valKey]) => [[onKey, $(on).checked], [valKey, $(val).value === "" ? null : Number($(val).value)]])),
   ...discBody() }; }
 async function saveAll() {
@@ -1441,6 +1449,8 @@ function btSettingsSummary() {
   $("btTz").textContent = "به وقت " + tzLabel();
 }
 // price data of the chosen days (user 2026-12-24): which broker's cache, what is missing, fetch it from the console
+// window of a run; with "keep open" the end hour is the end of new signals only
+function btSpan(m) { return m.entries_until_utc ? spanText(m.start_utc, m.entries_until_utc) + " <span class=\"muted\">(پوزیشن‌ها باز می‌مانند)</span>" : spanText(m.start_utc, m.end_utc); }
 function btServer() { return $("btServer").value || null; }
 function btServerQ() { return btServer() ? "&server=" + encodeURIComponent(btServer()) : ""; }
 function btSaveServer(v) { try { localStorage.setItem("btServer", v || ""); } catch (e) { /* ignore */ } }
@@ -1496,13 +1506,13 @@ async function btDayInfo() {
 }
 $("btFrom").addEventListener("change", () => { if (!$("btTo").value || $("btTo").value < $("btFrom").value) $("btTo").value = $("btFrom").value; btDayInfo(); });
 $("btTo").addEventListener("change", btDayInfo);
-$("btFull").addEventListener("change", () => { const on = $("btFull").checked; $("btStart").disabled = on; $("btEnd").disabled = on; if (on) btDayInfo(); });
+$("btFull").addEventListener("change", () => { const on = $("btFull").checked; $("btStart").disabled = on; $("btEnd").disabled = on; $("btKeepOpen").disabled = on; if (on) btDayInfo(); });
 $("btBlocksPref").addEventListener("change", () => { $("btBlocksFile").style.display = $("btBlocksPref").value === "file" ? "" : "none"; });
 $("btRun").addEventListener("click", async () => {
   const presets = checkedOf("btp"); if (!presets.length) { toast("حداقل یک استراتژی انتخاب کنید.", "err"); return; }
   const body = { from_date: $("btFrom").value, to_date: $("btTo").value || $("btFrom").value, presets, blocks_pref: $("btBlocksPref").value, server: btServer() };
   if (body.blocks_pref === "file") body.blocks_file = $("btBlocksFile").value;
-  if (!$("btFull").checked) { body.start_local = $("btStart").value || null; body.end_local = $("btEnd").value || null; }
+  if (!$("btFull").checked) { body.start_local = $("btStart").value || null; body.end_local = $("btEnd").value || null; body.keep_open = $("btKeepOpen").checked; }
   try { await post("/api/backtests", body); toast("بک‌تست شروع شد.", "ok"); btPoll(); } catch (e) { toast(e.message, "err"); }
 });
 $("btCancel").addEventListener("click", async () => { try { await post("/api/backtests/job/cancel"); } catch (e) { toast(e.message, "err"); } });
@@ -1534,7 +1544,7 @@ function histTable(rows) {
   const head = `<tr><th>روز</th><th>استراتژی</th><th>بازه (${esc(tzLabel())})</th><th>سیگنال</th><th>معامله</th><th>درصد برد</th><th>سود/زیان</th><th>بیشترین افت</th><th>توقف</th><th>وضعیت</th><th>زمان اجرا</th><th></th></tr>`;
   return `<table class="grid">${head}${rows.map((r) => { const s = r.summary || {};
     return `<tr><td class="ltr num">${esc(r.day)}</td><td>${sw(r.preset)} ${esc(presetName(r.preset))}${r.legacy ? ` <span class="tag">قدیمی</span>` : ""}</td>
-      <td>${spanText(r.start_utc, r.end_utc)}</td><td class="ltr num">${s.signals ?? "-"}</td><td class="ltr num">${s.trades ?? "-"}</td>
+      <td>${btSpan(r)}</td><td class="ltr num">${s.signals ?? "-"}</td><td class="ltr num">${s.trades ?? "-"}</td>
       <td class="ltr num">${s.win_rate != null ? fmt(s.win_rate, 1) + "%" : "-"}</td><td>${money(s.net_pnl)}</td><td class="ltr num">${s.max_dd != null ? fmt(s.max_dd) : "-"}</td>
       <td>${esc(stopText(s)) || `<span class="faint">-</span>`}</td><td title="${esc(r.error_fa || "")}">${esc(BT_STATUS[r.status] || r.status)}${r.error_fa ? `<span class="note-i">${esc(r.error_fa)}</span>` : ""}</td>
       <td>${r.created_utc ? `<span class="ltr num">${dhmZ(r.created_utc)}</span>` : "-"}</td>
@@ -1554,7 +1564,7 @@ document.addEventListener("click", async (ev) => {
     const s = d.summary || {}; const m = d.meta || {}; const kv = (k, v) => `<div><span class="k">${k}</span>${v}</div>`;
     const trades = (d.trades || []).map((t) => `<tr><td>${when(t.entry_utc)}</td><td><span class="ltr ${(t.side || "") === "buy" ? "pos" : "neg"}">${esc(t.side)}</span></td><td class="ltr num">${fmt(t.volume)}</td>
       <td class="ltr num">${fmt(t.entry_price)}</td><td>${when(t.exit_utc)}</td><td class="ltr num">${fmt(t.exit_price)}</td><td>${esc(EXIT_FA[t.exit_reason] || t.exit_reason || "")}</td><td>${money(t.net_pnl)}</td><td class="ltr num">${t.r_multiple != null ? fmt(t.r_multiple) : "-"}</td></tr>`).join("");
-    const html = `<div class="dsec"><div class="kv">${kv("روز", esc(m.day))}${kv("استراتژی", sw(m.preset) + " " + esc(presetName(m.preset)))}${kv("بازه", spanText(m.start_utc, m.end_utc))}
+    const html = `<div class="dsec"><div class="kv">${kv("روز", esc(m.day))}${kv("استراتژی", sw(m.preset) + " " + esc(presetName(m.preset)))}${kv("بازه", btSpan(m))}
       ${kv("سود/زیان", money(s.net_pnl))}${kv("معامله", s.trades)}${kv("درصد برد", s.win_rate != null ? fmt(s.win_rate, 1) + "%" : "-")}${kv("PF", s.profit_factor != null ? fmt(s.profit_factor) : "-")}
       ${kv("بیشترین افت", fmt(s.max_dd))}${kv("توقف", esc(stopText(s)) || "-")}${kv("فایل بلوک", `<span class="ltr">${esc(m.blocks_file || "-")}</span>`)}${kv("نسخه سیستم", esc(m.system_version))}</div></div>
       <div class="chartbox" id="dChart"></div>
