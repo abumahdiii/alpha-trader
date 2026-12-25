@@ -330,7 +330,8 @@ def _brief(meta: Mapping[str, Any], summary: Mapping[str, Any] | None) -> dict[s
     return {"run_id": meta.get("run_id"), "legacy": bool(meta.get("legacy")), "status": meta.get("status", "done"),
             "day": meta.get("day"), "preset": meta.get("preset"), "preset_name_fa": meta.get("preset_name_fa"),
             "system_version": meta.get("system_version"), "start_utc": meta.get("start_utc"),
-            "end_utc": meta.get("end_utc"), "created_utc": meta.get("created_utc"), "job_id": meta.get("job_id"),
+            "end_utc": meta.get("end_utc"), "entries_until_utc": meta.get("entries_until_utc"),
+            "created_utc": meta.get("created_utc"), "job_id": meta.get("job_id"),
             "blocks_file": meta.get("blocks_file"), "settings_key": meta.get("settings_key"),
             "error_fa": meta.get("error_fa"), "summary": s}
 

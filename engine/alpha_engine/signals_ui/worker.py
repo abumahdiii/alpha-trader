@@ -69,6 +69,7 @@ from ..systems.runner import SystemRunError, load_inputs
 from ..tools.live_system import _parse_hm, build_live_runner, connect_live_feed, load_replay_frames
 from ..trade_bridge import TradeBridge, TradeError
 from . import discipline, store
+from .backtests import BacktestError, local_to_utc
 from .discipline_rules import AFTER_LIMIT_FA
 
 logger = get_logger(__name__)
@@ -321,7 +322,7 @@ class SessionManager:
               overrides: dict[str, Any] | None = None, resume: str = "fresh",
               day_loss_pct: float | None = None, day_account: str = "ask",
               trade_gate: Callable[[], tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
-              console: str | None = None,
+              console: str | None = None, entry_end: tuple[str, str] | None = None,
               account_hint: tuple[str | None, str | None] | None = None) -> dict[str, Any]:
         """``resume`` (live only; user decision 2026-12-11): ``fresh`` = start from now; ``continue`` = continue the
         day's latest session (same orders, busy blocks, open risk, daily counts); ``ask`` = when that session left
@@ -337,6 +338,8 @@ class SessionManager:
         equity; a session whose executor does not start is refused, never silently run without trading.
         ``console`` (live only; safety rule section 1.3): the path of the ONE console the prices are read from; the
         executor uses the permission's console, which the caller checked to be the same. None = ``MT5_TERMINAL_PATH``.
+        ``entry_end`` (``("HH:MM", time zone)``, user 2026-12-25; None = off): from that time on no new entry, open
+        positions are followed to their SL/TP. On "continue" see :meth:`_entries_until`.
         ``account_hint`` (live only, P10): ``(account key, masked login)`` of the saved permission when it belongs to
         this console: a signal-only session then counts for the same account as the trading ones."""
         with self._lock:
@@ -372,12 +375,14 @@ class SessionManager:
                                   prefs=lambda: store.read_ui_settings(self.data_dir, self.system.name))
             now = pd.Timestamp.now(tz="UTC")
             entry_filter = self.entry_filter_factory() if self.entry_filter_factory is not None else None
+            until = self._entries_until(entry_end, replay_day or now.date())
             built: dict[str, Any] = {}  # arguments of the last build (built again with the real equity when trading)
 
             def build(**kw: Any) -> tuple[LiveSystemRunner, Any]:
                 built.clear()
                 built.update(preset=preset, symbol=sym, inputs=loaded, settings=self.settings, notifier=notifier,
-                             overrides=overrides, now=now, entry_filter=entry_filter, **kw)
+                             overrides=overrides, now=now, entry_filter=entry_filter,
+                             **{"entries_until": None if kw.get("start_mode") == "continue" else until, **kw})
                 return build_live_runner(self.system, **built)
 
             journal_day = replay_day or now.date()
@@ -389,6 +394,10 @@ class SessionManager:
                 day_guard, choice = self._day_account(pct, own_balance, journal_day, True, day_account)
                 if choice is not None:
                     return {**self.status(), "day_account_choice": choice}
+            if until is not None and until <= now and replay_day is None:
+                until_fresh, until = until, None  # maybe a "continue": built without it first, checked below
+            else:
+                until_fresh = None
             try:
                 runner, spec = build(replay_day=replay_day, from_offset=from_offset, start_mode="now",
                                      **self._day_kwargs(day_guard))
@@ -421,9 +430,13 @@ class SessionManager:
                     else:
                         day_guard = {"group": cand.get("day_group") or cand["session_id"]}
                     run_from = pd.Timestamp(cand["run_start_utc"] or cand["started_at_utc"])
+                    old = cand.get("entries_until_utc")
                     runner, spec = build(start_mode="continue", run_from=run_from, continues=tuple(cand["continues"]),
+                                         entries_until=self._continued_until(until_fresh or until, old, now),
                                          **self._day_kwargs(day_guard))
                 elif replay_day is None:
+                    if until_fresh is not None:
+                        raise StartRefused(["ساعت پایان سیگنال جدید امروز گذشته است؛ آن را در تنظیمات عوض یا خاموش کنید."])
                     day_guard, choice = self._day_account(pct, own_balance, journal_day, False, day_account)
                     if choice is not None:
                         return {**self.status(), "day_account_choice": choice}
@@ -545,6 +558,26 @@ class SessionManager:
             mon.evaluate(force=True)
 
     # ------------------------------------------------------------------------- shared daily limit
+    @staticmethod
+    def _entries_until(entry_end: tuple[str, str] | None, day: dt.date) -> pd.Timestamp | None:
+        """The end time of new entries of trading day ``day`` in UTC (same rule as the backtest page's end hour)."""
+        if entry_end is None:
+            return None
+        try:
+            return local_to_utc(day, *entry_end)
+        except BacktestError as exc:
+            raise StartRefused(exc.messages_fa) from None
+
+    @staticmethod
+    def _continued_until(new: pd.Timestamp | None, old: str | None, now: pd.Timestamp) -> pd.Timestamp | None:
+        """End time of new entries of a continued session: its past is replayed, so it must not change.
+
+        * the earlier session already reached its end time -> that time stays (nothing is added afterwards);
+        * else the current setting, but never before now (a trade of the past must not disappear)."""
+        if old is not None and pd.Timestamp(old) <= now:
+            return pd.Timestamp(old)
+        return None if new is None else max(new, now)
+
     def _own_balance(self, preset: str, overrides: dict[str, Any] | None) -> float:
         balance = (overrides or {}).get("initial_balance")
         if balance is None:

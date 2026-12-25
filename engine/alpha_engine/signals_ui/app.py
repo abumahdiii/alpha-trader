@@ -157,6 +157,8 @@ class SettingsRequest(DisciplineSettings):  # + the account-discipline limits (P
     day_loss_pct: float | None = None
     day_open_risk_enabled: bool | None = None
     no_hedge_enabled: bool | None = None  # account rule "no hedging" (user 2026-12-18)
+    entry_end_enabled: bool | None = None  # no new entry after this local time (user 2026-12-25)
+    entry_end_local: str | None = Field(default=None, max_length=5)
     notify_toast_enabled: bool | None = None  # notifications (user 2026-12-18)
     notify_browser_enabled: bool | None = None
     notify_sound_enabled: bool | None = None
@@ -195,6 +197,7 @@ class BacktestRequest(BaseModel):
     presets: list[str] = Field(min_length=1, max_length=20)
     start_local: str | None = Field(default=None, max_length=5)  # HH:MM in the settings page's time zone
     end_local: str | None = Field(default=None, max_length=5)
+    keep_open: bool = False  # after end_local: no new entry, open positions run on (user 2026-12-25)
     blocks_pref: Literal["channel", "oi", "file"] = "channel"
     blocks_file: str | None = Field(default=None, max_length=200)
     symbol: str | None = None
@@ -560,6 +563,8 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
                            resume=req.resume,
                            day_loss_pct=float(saved["day_loss_pct"]) if saved.get("day_loss_pct_enabled") else None,
                            day_account=req.day_account, trade_gate=console_gate, console=console,
+                           entry_end=((str(saved["entry_end_local"]), str(saved.get("display_tz") or "Asia/Tehran"))
+                                      if saved.get("entry_end_enabled") else None),
                            account_hint=permission.account_hint(console) if req.mode == "live" else None)
         if mgr.trade_permission is not None and permission.view()["mode"] != MAY_TRADE:
             mgr.revoke_trade()  # switched off in the instant between the gate and the start
@@ -921,6 +926,7 @@ def create_app(settings: Settings | None = None, manager: SessionManager | None 
         try:
             return btm.start(from_date=req.from_date, to_date=req.to_date, presets=req.presets,
                              start_local=req.start_local or None, end_local=req.end_local or None,
+                             keep_open=req.keep_open,
                              blocks_pref=req.blocks_pref, blocks_file=req.blocks_file, symbol=req.symbol,
                              server=req.server or None)
         except bt.BacktestError as exc:

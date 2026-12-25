@@ -82,6 +82,7 @@ from .execution import SystemSession
 from .orders import (
     CANCEL_BY_SYSTEM,
     CANCEL_END_OF_DATA,
+    CANCEL_ENTRY_END,
     CANCEL_WINDOW_END,
     EXIT_END_OF_DATA,
     EXIT_WINDOW_END,
@@ -123,6 +124,7 @@ CANCEL_REASONS_FA = {
     CANCEL_AI_MIN_VOLUME: "هوش مصنوعی اخبار: حجم کم‌شده کمتر از حداقل لات بود",
     CANCEL_END_OF_DATA: "پایان روز",
     CANCEL_WINDOW_END: "پایان بازه",
+    CANCEL_ENTRY_END: "پایان ساعت سیگنال جدید",
     CANCEL_BY_SYSTEM: "تصمیم سیستم",
     "moved_away": "قیمت از بلوک دور شد",
     "day_close": "بستن شبانه",
@@ -510,7 +512,8 @@ class LiveSystemRunner:
                  overrides: Mapping[str, Any] | None = None, run_from: pd.Timestamp | None = None,
                  continues: Sequence[str] = (), day_carry_pnl: float = 0.0, day_limit_usd: float = 0.0,
                  day_start_balance: float | None = None, day_group: str | None = None,
-                 end_at: pd.Timestamp | None = None, entry_filter: EntryFilter | None = None) -> None:
+                 end_at: pd.Timestamp | None = None, entry_filter: EntryFilter | None = None,
+                 entries_until: pd.Timestamp | None = None) -> None:
         if start_mode not in ("day", "now", "continue"):
             raise ValueError(f"unknown start_mode {start_mode!r}")
         if (start_mode == "continue") != (run_from is not None):
@@ -569,6 +572,12 @@ class LiveSystemRunner:
             run_start = max(self.day_start, floor_to(self.started_at, system.decision_timeframe))
         if self.window_end <= run_start:
             raise LiveRefused(["ساعت پایان باید بعد از ساعت شروع باشد."])
+        # end time of NEW entries (user 2026-12-25; None = off): limits are withdrawn there, open positions run on
+        # until the end of the run. Runtime only, so params_hash is unchanged.
+        self.entries_until = None if entries_until is None else floor_to(_ts(entries_until), Timeframe.M1)
+        if self.entries_until is not None and self.entries_until <= run_start:
+            raise LiveRefused(["ساعت پایان سیگنال جدید باید بعد از ساعت شروع باشد."])
+        self._entry_end_told = False
         self.run = RunSpec(symbol=symbol, start=run_start, end=self.window_end, variant=preset, costs=self.costs)
         # shared daily account loss limit (user 2026-12-15; 0 = off): the loss of this UTC day's earlier sessions
         # (carry) counts against one limit for the whole day; runtime only, so params_hash is unchanged
@@ -578,7 +587,8 @@ class LiveSystemRunner:
         # day-account group (user 2026-12-15): id of the first session of this account today (None = this session)
         self.day_group = str(day_group) if day_group else journal.session_id
         self.session = SystemSession(system, params, self.inputs, self.run, day_carry_pnl=self.day_carry_pnl,
-                                     day_limit_usd=self.day_limit_usd, entry_filter=entry_filter)
+                                     day_limit_usd=self.day_limit_usd, entry_filter=entry_filter,
+                                     entries_until=self.entries_until)
         # news pause (P9; None = off): runtime filter, not a parameter, so params_hash is unchanged
         self.entry_filter = entry_filter
         self.until: pd.Timestamp | None = None
@@ -628,6 +638,8 @@ class LiveSystemRunner:
                 "run_start_utc": iso_z(self.run.start), "continues": list(self.continues),
                 "day_start_balance": self.day_start_balance, "day_carry_pnl": round(self.day_carry_pnl, 2),
                 "day_limit_usd": round(self.day_limit_usd, 2), "day_group": self.day_group}
+        if self.entries_until is not None:
+            info["entries_until_utc"] = iso_z(self.entries_until)
         if self.entry_filter is not None:  # news pause (P9): only when on, so older session files look the same
             desc = dict(self.entry_filter.describe())
             ai = desc.pop("ai", None)  # the AI news layer (P13) wraps the pause: its own key
@@ -831,7 +843,26 @@ class LiveSystemRunner:
             if alert is not None:
                 out.append(alert)
         out.extend(self._check_stops(phase))
+        out.extend(self._check_entry_end(phase, snapshot))
         return out
+
+    def _check_entry_end(self, phase: str, snapshot: Snapshot) -> list[Alert]:
+        """One alert when the end time of new entries is reached (the session goes on for the open positions)."""
+        end = self.entries_until
+        if end is None or self._entry_end_told or self.finished:
+            return []
+        if max(snapshot.until, snapshot.fill_until or snapshot.until) < end:
+            return []
+        self._entry_end_told = True
+        n = len(self.session.position_views())
+        left = f"{n} پوزیشن باز تا حد ضرر یا حد سود خود دنبال می‌شود." if n else "پوزیشن بازی نمانده است."
+        body = ("ساعت پایان سیگنال جدید رسید؛ سفارش‌های در انتظار لغو شد و در این جلسه پیشنهاد جدیدی داده نمی‌شود. "
+                f"{left} تا وقتی پوزیشن باز دارید جلسه را متوقف نکنید.")
+        toast = (f"{self._prefix}پایان سیگنال جدید", left)
+        alert = Alert("stop", toast[0], body, phase, toast=toast,
+                      en=f"END OF NEW ENTRIES {end:%H:%M} UTC: {n} open position(s) still followed")
+        self._emit_alert(alert, journal_row={"event": "entry_end", "time_utc": iso_z(end)}, notify=phase != "warmup")
+        return [alert] if phase != "warmup" else []
 
     def _trade(self, items: Sequence[tuple[pd.Timestamp, int, int, Any]], snapshot: Snapshot) -> None:
         """Hand the new orders and events to the trade bridge; it never breaks the signal loop."""

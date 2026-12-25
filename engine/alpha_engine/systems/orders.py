@@ -52,6 +52,7 @@ EXIT_PARTIAL = "PARTIAL"  # part of a position closed by the core's partial-clos
 CANCEL_BY_SYSTEM = "system"
 CANCEL_END_OF_DATA = "end_of_data"
 CANCEL_WINDOW_END = "window_end"  # backtest window end time reached (user 2026-12-18)
+CANCEL_ENTRY_END = "entry_end"  # end time of new entries reached; open positions go on (user 2026-12-25)
 
 
 def side_sign(side: Side) -> int:
@@ -515,7 +516,7 @@ class ExecutionCosts:
 
 __all__ = [
     "ClosePartial", "EXIT_PARTIAL", "Management", "PartialClosed",
-    "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CANCEL_WINDOW_END", "EXIT_WINDOW_END", "CancelOrder", "Cancelled", "ClosePosition",
+    "Action", "CANCEL_BY_SYSTEM", "CANCEL_END_OF_DATA", "CANCEL_ENTRY_END", "CANCEL_WINDOW_END", "EXIT_WINDOW_END", "CancelOrder", "Cancelled", "ClosePosition",
     "EXIT_DAY_CLOSE", "EXIT_END_OF_DATA", "EXIT_INVALIDATED", "EXIT_MANUAL", "EXIT_SL", "EXIT_TP", "EXIT_TRAIL", "Event", "ExecutionCosts", "Exited", "Expired", "Filled", "OrderKind",
     "Modified", "ModifyPosition", "OrderView", "PlaceOrder", "PositionView", "RTrail", "Side", "TradeRecord", "side_sign",
 ]

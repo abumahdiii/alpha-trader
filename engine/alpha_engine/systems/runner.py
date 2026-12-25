@@ -220,11 +220,13 @@ def run_system_backtest(
     frames: Mapping[Timeframe, pd.DataFrame] | None = None,
     symbol_spec: SymbolSpec | None = None,
     news_pause: EntryFilter | None = None,
+    entries_until: str | pd.Timestamp | None = None,
 ) -> SystemRunResult:
     """Run one system x variant over ``[start, end)`` (UTC). Raises :class:`SystemRunError` on bad setup.
 
     ``news_pause`` (P9, default off): the entry filter of :mod:`alpha_engine.systems.news_pause`; its provenance and
-    the number of refused signals are stored in ``notes["news_pause"]``."""
+    the number of refused signals are stored in ``notes["news_pause"]``. ``entries_until`` (default off): no new entry
+    from that time on, open positions run on to ``end`` (``notes["entries_until"]``)."""
     start_ts, end_ts = utc(start), utc(end)
     if end_ts <= start_ts:
         raise SystemRunError(["پایان بازه باید بعد از شروع آن باشد."])
@@ -262,7 +264,8 @@ def run_system_backtest(
     if dev:
         logger.debug("system run %s v%d variant=%s %s %s..%s params=%s costs=%s", system.name, system.version,
                      variant_name, symbol, start_ts, end_ts, clean, costs.to_dict())
-    session = SystemSession(system, clean, loaded, run, entry_filter=news_pause)
+    session = SystemSession(system, clean, loaded, run, entry_filter=news_pause,
+                            entries_until=None if entries_until is None else utc(entries_until))
     session.sync(frames, end_ts)
     session.finish(frames, end_ts)
 
@@ -283,6 +286,8 @@ def run_system_backtest(
     notes["cancelled_orders"] = sum(1 for e in session.events if type(e).__name__ == "Cancelled")
     notes["expired_orders"] = sum(1 for e in session.events if type(e).__name__ == "Expired")
     notes["guard_refused_orders"] = session.guard_refused
+    if entries_until is not None:
+        notes["entries_until"] = {"utc": utc(entries_until).isoformat(), "refused_orders": session.entry_end_refused}
     if news_pause is not None:
         notes["news_pause"] = {**news_pause.describe(), "refused_orders": session.pause_refused}
         if hasattr(news_pause, "review"):  # P13: the AI news layer's own counts, by cancel reason
